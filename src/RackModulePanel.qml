@@ -18,14 +18,22 @@ Rectangle {
     property string midiLearnTarget: ""
     property var midiMappedParams: ({})
     property int hpUnit: 24
+    property bool isGhost: false
+    property bool isPreview: false
+
+    objectName: isGhost ? "module-ghost" : (isPreview ? "module-preview" : ("module-" + moduleData.id))
 
     signal selectRequested(string moduleId)
     signal removeRequested(string moduleId)
+    signal moduleDragStarted(var modData, Item sourceItem, real grabX, real grabY, real curX, real curY)
+    signal moduleDragMoved(Item sourceItem, real curX, real curY)
+    signal moduleDragEnded(Item sourceItem, real curX, real curY)
+    signal moduleDragCanceled()
     signal paramEdited(string moduleId, string paramId, real value, bool commit)
     signal paramDragFinished()
     signal midiLearnSelected(string moduleId, string paramId)
     signal clickedJack(string moduleId, string portId, bool isOutput)
-    signal jackDragStarted(string moduleId, string portId, bool isOutput, bool shiftHeld, Item jackItem, real localX, real localY)
+    signal jackDragStarted(string moduleId, string portId, bool isOutput, bool shiftHeld, bool ctrlHeld, Item jackItem, real localX, real localY)
     signal jackDragMoved(Item jackItem, real localX, real localY)
     signal jackDragEnded(Item jackItem, real localX, real localY)
     signal disconnectRequested(string moduleId, string portId, bool isOutput)
@@ -117,9 +125,59 @@ Rectangle {
     MouseArea {
         id: panelHoverArea
         anchors.fill: parent
+        enabled: !panel.isGhost && !panel.isPreview
         hoverEnabled: true
+        preventStealing: true
+        acceptedButtons: Qt.LeftButton
+        cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
         z: -1
-        onClicked: panel.selectRequested(panel.moduleData.id)
+
+        property real pressX: 0
+        property real pressY: 0
+        property bool leftPressed: false
+        property bool didDrag: false
+
+        onPressed: function(mouse) {
+            panel.selectRequested(panel.moduleData.id)
+            pressX = mouse.x
+            pressY = mouse.y
+            leftPressed = true
+            didDrag = false
+            mouse.accepted = true
+        }
+
+        onPositionChanged: function(mouse) {
+            if (!pressed || !leftPressed)
+                return
+            if (!didDrag) {
+                const dx = mouse.x - pressX
+                const dy = mouse.y - pressY
+                if (dx * dx + dy * dy >= 16) {
+                    didDrag = true
+                    panel.moduleDragStarted(panel.moduleData, panelHoverArea, pressX, pressY, mouse.x, mouse.y)
+                }
+            }
+            if (didDrag)
+                panel.moduleDragMoved(panelHoverArea, mouse.x, mouse.y)
+        }
+
+        onReleased: function(mouse) {
+            if (!leftPressed)
+                return
+            leftPressed = false
+            if (didDrag) {
+                didDrag = false
+                panel.moduleDragEnded(panelHoverArea, mouse.x, mouse.y)
+            }
+            mouse.accepted = true
+        }
+
+        onCanceled: {
+            if (didDrag)
+                panel.moduleDragCanceled()
+            leftPressed = false
+            didDrag = false
+        }
     }
 
     // Left 1px solid ink seam (panels sit flush side-by-side in eurorack-js)
@@ -177,7 +235,7 @@ Rectangle {
             anchors.rightMargin: 2
             anchors.top: parent.top
             anchors.topMargin: 2
-            visible: panel.selected || panelHoverArea.containsMouse || removeArea.containsMouse
+            visible: !panel.isGhost && !panel.isPreview && (panel.selected || panelHoverArea.containsMouse || removeArea.containsMouse)
             color: theme.colors.red || "#c44"
 
             Label {
@@ -198,12 +256,12 @@ Rectangle {
         }
     }
 
-    // 3px accent selection ring over the whole panel (non-intercepting)
+    // 3px accent selection ring / ghost outline over the whole panel (non-intercepting)
     Rectangle {
         anchors.fill: parent
         z: 20
-        color: "transparent"
-        border.width: panel.selected ? 3 : 0
+        color: panel.isGhost ? Qt.alpha(theme.accent, 0.14) : "transparent"
+        border.width: (panel.selected || panel.isGhost || panel.isPreview) ? 3 : 0
         border.color: theme.accent
     }
 
@@ -340,22 +398,25 @@ Rectangle {
         // Standard declarative controls for built-in and plugin modules
         ColumnLayout {
             Layout.fillWidth: true
-            spacing: 4
+            Layout.alignment: Qt.AlignHCenter
+            Layout.maximumWidth: Infinity
+            spacing: panel.moduleData.staggeredSockets ? 2 : 4
             visible: panel.moduleData.type !== "seq"
 
-            GridLayout {
+            Grid {
                 Layout.alignment: Qt.AlignHCenter
                 columns: panel.moduleData.knobs.length >= 3 && panel.moduleData.hp >= 4 ? 2 : 1
                 columnSpacing: 6
-                rowSpacing: 4
+                rowSpacing: panel.moduleData.staggeredSockets ? 2 : 4
+                horizontalItemAlignment: Grid.AlignHCenter
                 visible: panel.moduleData.knobs.length > 0
 
                 Repeater {
                     model: panel.moduleData.type === "seq" ? [] : panel.moduleData.knobs
                     delegate: RackKnob {
                         required property var modelData
+                        required property int index
                         objectName: "knob-" + panel.moduleData.id + "-" + modelData.param
-                        Layout.alignment: Qt.AlignHCenter
                         label: modelData.label
                         small: modelData.small || panel.moduleData.hp <= 2
                         minValue: modelData.min
@@ -367,6 +428,9 @@ Rectangle {
                         midiLearnMode: panel.midiLearnActive
                         midiLearning: panel.isMidiLearning(modelData.param)
                         midiMapped: panel.isMidiMapped(modelData.param)
+                        transform: Translate {
+                            y: (panel.moduleData.staggeredKnobs && (index % 2 === 1)) ? 14 : 0
+                        }
                         onValueEdited: function(v, c) { panel.paramEdited(panel.moduleData.id, modelData.param, v, c) }
                         onDragFinished: panel.paramDragFinished()
                         onLearnSelected: panel.midiLearnSelected(panel.moduleData.id, modelData.param)
@@ -486,16 +550,21 @@ Rectangle {
                     color: theme.foreground
                 }
 
-                GridLayout {
+                Grid {
                     Layout.alignment: Qt.AlignHCenter
-                    columns: panel.moduleData.hp >= 4 && panel.moduleData.outputs.length >= 3 ? 3 : (panel.moduleData.outputs.length >= 2 ? 2 : 1)
+                    Layout.bottomMargin: panel.moduleData.staggeredSockets && panel.moduleData.outputs.length >= 2 ? 8 : 0
+                    columns: panel.moduleData.staggeredSockets
+                        ? 2
+                        : (panel.moduleData.hp >= 4 && panel.moduleData.outputs.length >= 3 ? 3 : (panel.moduleData.outputs.length >= 2 ? 2 : 1))
                     columnSpacing: 2
-                    rowSpacing: 1
+                    rowSpacing: panel.moduleData.staggeredSockets ? 2 : 1
+                    horizontalItemAlignment: Grid.AlignHCenter
 
                     Repeater {
                         model: panel.moduleData.outputs
                         delegate: RackJack {
                             required property var modelData
+                            required property int index
                             moduleId: panel.moduleData.id
                             portId: modelData.port
                             label: modelData.label
@@ -505,8 +574,11 @@ Rectangle {
                             activeSource: panel.isActiveSource(modelData.port, true)
                             compatibleTarget: panel.isCompatibleTarget(modelData.port, true)
                             dropTarget: panel.isDropTarget(modelData.port, true)
+                            transform: Translate {
+                                y: (panel.moduleData.staggeredSockets && (index % 2 === 1)) ? 10 : 0
+                            }
                             onClickedJack: function(m, p, o) { panel.clickedJack(m, p, o) }
-                            onDragStarted: function(m, p, o, sh, item, lx, ly) { panel.jackDragStarted(m, p, o, sh, item, lx, ly) }
+                            onDragStarted: function(m, p, o, sh, ct, item, lx, ly) { panel.jackDragStarted(m, p, o, sh, ct, item, lx, ly) }
                             onDragMoved: function(item, lx, ly) { panel.jackDragMoved(item, lx, ly) }
                             onDragEnded: function(item, lx, ly) { panel.jackDragEnded(item, lx, ly) }
                             onDisconnectRequested: function(m, p, o) { panel.disconnectRequested(m, p, o) }
@@ -539,16 +611,21 @@ Rectangle {
                     color: theme.foreground
                 }
 
-                GridLayout {
+                Grid {
                     Layout.alignment: Qt.AlignHCenter
-                    columns: panel.moduleData.hp >= 4 && panel.moduleData.inputs.length === 3 ? 3 : (panel.moduleData.inputs.length >= 2 && panel.moduleData.hp >= 3 ? 2 : 1)
+                    Layout.bottomMargin: panel.moduleData.staggeredSockets && panel.moduleData.inputs.length >= 2 ? 8 : 0
+                    columns: panel.moduleData.staggeredSockets
+                        ? 2
+                        : (panel.moduleData.hp >= 4 && panel.moduleData.inputs.length === 3 ? 3 : (panel.moduleData.inputs.length >= 2 && panel.moduleData.hp >= 3 ? 2 : 1))
                     columnSpacing: 2
-                    rowSpacing: 1
+                    rowSpacing: panel.moduleData.staggeredSockets ? 2 : 1
+                    horizontalItemAlignment: Grid.AlignHCenter
 
                     Repeater {
                         model: panel.moduleData.inputs
                         delegate: RackJack {
                             required property var modelData
+                            required property int index
                             moduleId: panel.moduleData.id
                             portId: modelData.port
                             label: modelData.label
@@ -558,8 +635,11 @@ Rectangle {
                             activeSource: panel.isActiveSource(modelData.port, false)
                             compatibleTarget: panel.isCompatibleTarget(modelData.port, false)
                             dropTarget: panel.isDropTarget(modelData.port, false)
+                            transform: Translate {
+                                y: (panel.moduleData.staggeredSockets && (index % 2 === 1)) ? 10 : 0
+                            }
                             onClickedJack: function(m, p, o) { panel.clickedJack(m, p, o) }
-                            onDragStarted: function(m, p, o, sh, item, lx, ly) { panel.jackDragStarted(m, p, o, sh, item, lx, ly) }
+                            onDragStarted: function(m, p, o, sh, ct, item, lx, ly) { panel.jackDragStarted(m, p, o, sh, ct, item, lx, ly) }
                             onDragMoved: function(item, lx, ly) { panel.jackDragMoved(item, lx, ly) }
                             onDragEnded: function(item, lx, ly) { panel.jackDragEnded(item, lx, ly) }
                             onDisconnectRequested: function(m, p, o) { panel.disconnectRequested(m, p, o) }

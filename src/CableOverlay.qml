@@ -5,10 +5,13 @@ Canvas {
 
     property var cables: []
     property var jackItems: ({})
+    property var ghostJackItems: ({})
+    property bool moduleDragActive: false
     property int layoutRevision: 0
     property bool dimmed: false
     property string pendingKey: ""
     property string detachedCableId: ""
+    property int detachedColorIndex: 0
     property real pointerX: 0
     property real pointerY: 0
     property bool pointerActive: false
@@ -23,6 +26,7 @@ Canvas {
 
     onCablesChanged: requestPaint()
     onLayoutRevisionChanged: requestPaint()
+    onModuleDragActiveChanged: requestPaint()
     onDimmedChanged: requestPaint()
     onPendingKeyChanged: requestPaint()
     onDetachedCableIdChanged: requestPaint()
@@ -39,7 +43,11 @@ Canvas {
     }
 
     function jackCenter(key) {
-        const item = jackItems[key]
+        let item = null
+        if (moduleDragActive && ghostJackItems && ghostJackItems[key])
+            item = ghostJackItems[key]
+        else
+            item = jackItems[key]
         if (!item)
             return null
         return item.mapToItem(canvas, item.width * 0.5, item.height * 0.5)
@@ -97,8 +105,10 @@ Canvas {
 
         if (pendingKey !== "" && pointerActive) {
             const startPt = jackCenter(pendingKey)
-            if (startPt)
-                drawCatenary(ctx, startPt.x, startPt.y, pointerX, pointerY, c0, true)
+            if (startPt) {
+                const previewCol = detachedCableId !== "" ? cableColor(detachedColorIndex) : c0
+                drawCatenary(ctx, startPt.x, startPt.y, pointerX, pointerY, previewCol, true)
+            }
         }
     }
 }

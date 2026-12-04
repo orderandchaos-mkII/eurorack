@@ -116,6 +116,8 @@ public:
     Q_INVOKABLE bool removeModule(const QString &moduleId);
     Q_INVOKABLE bool moveModule(const QString &moduleId, int delta);
     Q_INVOKABLE bool moveModuleToRow(const QString &moduleId, int targetRow);
+    Q_INVOKABLE bool moveModuleTo(const QString &moduleId, int targetRow, int targetIndex);
+    Q_INVOKABLE int rowUsedHp(int row, const QString &excludeModuleId = {}) const;
     Q_INVOKABLE bool setModuleParam(const QString &moduleId, const QString &paramId, double value,
                                     bool recordUndo = true);
     Q_INVOKABLE void commitHistory();

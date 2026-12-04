@@ -470,6 +470,34 @@ private slots:
         QVERIFY(restored.midiMappings().contains("0:74"));
     }
 
+    void dspGroundworkUtilitiesWork() {
+        // Oversampler2x preserves DC unity gain after its 24-sample halfband FIR latency.
+        eurorack::Oversampler2x os;
+        double last = 0.0;
+        for (int i = 0; i < 64; ++i) {
+            const double even = os.up(1.0);
+            last = os.down(even, os.odd);
+        }
+        QVERIFY2(std::abs(last - 1.0) < 1e-4, "Oversampler2x DC response should be unity");
+
+        // Pcg32 is deterministic for identical seeds and respects bounded().
+        eurorack::Pcg32 rngA(42);
+        eurorack::Pcg32 rngB(42);
+        for (int i = 0; i < 16; ++i) {
+            QCOMPARE(rngA.nextUint32(), rngB.nextUint32());
+            const uint32_t bA = rngA.bounded(7);
+            const uint32_t bB = rngB.bounded(7);
+            QCOMPARE(bA, bB);
+            QVERIFY(bA < 7u);
+        }
+
+        // linearCircularRead wraps cleanly across negative and past-end indices.
+        const float ring[4] = {0.0f, 1.0f, 2.0f, 3.0f};
+        QCOMPARE(eurorack::linearCircularRead(ring, 4, 1.5), 1.5);
+        QCOMPARE(eurorack::linearCircularRead(ring, 4, 3.5), 1.5);
+        QCOMPARE(eurorack::linearCircularRead(ring, 4, -0.5), 1.5);
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -755,6 +783,55 @@ private slots:
         QTest::mouseMove(window, dstPt);
         QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, dstPt);
         QTRY_COMPARE(backend.cableCount(), 10);
+
+        // Shift+Drag stacks a NEW cable from an already-connected output (vco_1.ramp -> vca_1.ch2CV).
+        auto *busyOut = item(window->contentItem(), "jack-out-vco_1-ramp");
+        auto *cv2In = item(window->contentItem(), "jack-in-vca_1-ch2CV");
+        QVERIFY(busyOut && cv2In);
+        const QPoint busyPt = busyOut->mapToScene(QPointF(busyOut->width() * 0.5, busyOut->height() * 0.4)).toPoint();
+        const QPoint cv2Pt = cv2In->mapToScene(QPointF(cv2In->width() * 0.5, cv2In->height() * 0.4)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, Qt::ShiftModifier, busyPt);
+        QTest::mouseMove(window, QPoint((busyPt.x() + cv2Pt.x()) / 2, (busyPt.y() + cv2Pt.y()) / 2));
+        QTest::mouseMove(window, cv2Pt);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::ShiftModifier, cv2Pt);
+        QTRY_COMPARE(backend.cableCount(), 11);
+
+        // Real module drag-and-drop with rack-aligned shifting ghost:
+        // Drag vco_1 header left past clk_1 -> ghost appears, drop moves vco_1 to index 0 in Row 1.
+        auto *vcoPanel = item(window->contentItem(), "module-vco_1");
+        auto *clkPanel = item(window->contentItem(), "module-clk_1");
+        QVERIFY(vcoPanel && clkPanel);
+        const QPoint vcoHeader = vcoPanel->mapToScene(QPointF(vcoPanel->width() * 0.5, 10.0)).toPoint();
+        const QPoint leftOfClk = clkPanel->mapToScene(QPointF(8.0, 10.0)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, vcoHeader);
+        QTest::mouseMove(window, QPoint((vcoHeader.x() + leftOfClk.x()) / 2, vcoHeader.y()));
+        QTest::mouseMove(window, leftOfClk);
+        QTRY_VERIFY(item(window->contentItem(), "module-ghost") != nullptr);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, leftOfClk);
+        auto moduleRowAndIndex = [&](const QString &id) -> QPair<int, int> {
+            for (const QVariant &v : backend.modules()) {
+                const QVariantMap m = v.toMap();
+                if (m.value("id").toString() == id)
+                    return {m.value("row").toInt(), m.value("index").toInt()};
+            }
+            return {-1, -1};
+        };
+        QTRY_COMPARE(moduleRowAndIndex("vco_1"), qMakePair(1, 0));
+        QVERIFY(backend.undo());
+        QCOMPARE(moduleRowAndIndex("vco_1"), qMakePair(1, 2));
+
+        // Cross-row module drag: drag vco_1 down into Row 2 and verify row==2 + undo.
+        vcoPanel = item(window->contentItem(), "module-vco_1");
+        QVERIFY(vcoPanel);
+        const QPoint vcoHeader2 = vcoPanel->mapToScene(QPointF(vcoPanel->width() * 0.5, 10.0)).toPoint();
+        const QPoint row2Target(vcoHeader2.x(), vcoHeader2.y() + 410);
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, vcoHeader2);
+        QTest::mouseMove(window, QPoint(vcoHeader2.x(), vcoHeader2.y() + 200));
+        QTest::mouseMove(window, row2Target);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, row2Target);
+        QTRY_COMPARE(moduleRowAndIndex("vco_1").first, 2);
+        QVERIFY(backend.undo());
+        QCOMPARE(moduleRowAndIndex("vco_1").first, 1);
 
         // M opens the MIDI Setup dialog; Escape closes it.
         auto *midiDialog = window->findChild<QObject *>("midiDialog");

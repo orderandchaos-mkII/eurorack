@@ -417,6 +417,7 @@ QVariantList Backend::modules() const {
         mod.insert(QStringLiteral("index"), spec.index);
         mod.insert(QStringLiteral("isAudioOutput"), def->role == eurorack::ModuleRole::AudioOutput);
         mod.insert(QStringLiteral("staggeredSockets"), def->ui.staggeredSockets);
+        mod.insert(QStringLiteral("staggeredKnobs"), def->ui.staggeredKnobs);
         mod.insert(QStringLiteral("leds"), def->ui.leds);
 
         QVariantList knobs, switches, buttons, inputs, outputs;
@@ -842,6 +843,95 @@ bool Backend::moveModuleToRow(const QString &moduleId, int targetRow) {
     return true;
 }
 
+int Backend::rowUsedHp(int row, const QString &excludeModuleId) const {
+    int hp = 0;
+    for (const eurorack::ModulePlacement &m : m_topology.modules) {
+        if (m.row != row || m.id == excludeModuleId)
+            continue;
+        if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(m.type))
+            hp += def->hp;
+    }
+    return hp;
+}
+
+bool Backend::moveModuleTo(const QString &moduleId, int targetRow, int targetIndex) {
+    const int clampedRow = std::clamp(targetRow, 1, std::max(m_rowCount, 1));
+    eurorack::RackTopology next = m_topology;
+    normalizeRowIndices(next);
+
+    int movedPos = -1;
+    int oldRow = 1;
+    int oldIndex = 0;
+    int moduleHp = 0;
+    QString moduleName = moduleId;
+    for (int i = 0; i < next.modules.size(); ++i) {
+        if (next.modules[i].id == moduleId) {
+            movedPos = i;
+            oldRow = next.modules[i].row;
+            oldIndex = next.modules[i].index;
+            if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(next.modules[i].type)) {
+                moduleHp = def->hp;
+                moduleName = def->name;
+            }
+            break;
+        }
+    }
+    if (movedPos < 0)
+        return false;
+
+    QList<int> targetOrder;
+    int usedHp = 0;
+    for (int i = 0; i < next.modules.size(); ++i) {
+        if (i == movedPos || next.modules[i].row != clampedRow)
+            continue;
+        targetOrder.append(i);
+        if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(next.modules[i].type))
+            usedHp += def->hp;
+    }
+    std::sort(targetOrder.begin(), targetOrder.end(), [&](int a, int b) {
+        return next.modules[a].index < next.modules[b].index;
+    });
+
+    if (usedHp + moduleHp > eurorack::kMaxHpPerRow) {
+        setError(tr("Row %1 does not have enough space for %2.").arg(clampedRow).arg(moduleName));
+        return false;
+    }
+
+    const int clampedIdx = std::clamp(targetIndex, 0, static_cast<int>(targetOrder.size()));
+    if (oldRow == clampedRow && oldIndex == clampedIdx)
+        return true;
+
+    next.modules[movedPos].row = clampedRow;
+    targetOrder.insert(clampedIdx, movedPos);
+    for (int i = 0; i < targetOrder.size(); ++i)
+        next.modules[targetOrder[i]].index = i;
+
+    if (oldRow != clampedRow) {
+        QList<int> oldOrder;
+        for (int i = 0; i < next.modules.size(); ++i) {
+            if (next.modules[i].row == oldRow)
+                oldOrder.append(i);
+        }
+        std::sort(oldOrder.begin(), oldOrder.end(), [&](int a, int b) {
+            return next.modules[a].index < next.modules[b].index;
+        });
+        for (int i = 0; i < oldOrder.size(); ++i)
+            next.modules[oldOrder[i]].index = i;
+    }
+
+    QString err;
+    if (!m_engine.applyTopology(next, &err)) {
+        setError(err);
+        return false;
+    }
+    m_topology = next;
+    clearError();
+    pushHistorySnapshot();
+    emit rackChanged();
+    updateDirtyState();
+    return true;
+}
+
 bool Backend::applyPatchScript(const QString &source) {
     const eurorack::PatchScriptResult res = eurorack::evaluatePatchScript(source, m_registry);
     if (!res.ok) {
@@ -1116,20 +1206,36 @@ bool Backend::connectCable(const QString &fromModule, const QString &fromPort,
 bool Backend::moveCable(const QString &oldToModule, const QString &oldToPort,
                         const QString &fromModule, const QString &fromPort,
                         const QString &newToModule, const QString &newToPort) {
-    if (oldToModule == newToModule && oldToPort == newToPort)
-        return true;
     eurorack::RackTopology next = m_topology;
-    // Reject moving onto an already occupied destination input.
-    for (const eurorack::CableConnection &c : next.cables) {
+    int existingIdx = -1;
+    for (int i = 0; i < next.cables.size(); ++i) {
+        const eurorack::CableConnection &c = next.cables[i];
+        if (c.toModule == oldToModule && c.toPort == oldToPort) {
+            existingIdx = i;
+            break;
+        }
+    }
+    if (existingIdx < 0)
+        return false;
+
+    const eurorack::CableConnection &orig = next.cables[existingIdx];
+    if (orig.fromModule == fromModule && orig.fromPort == fromPort
+        && oldToModule == newToModule && oldToPort == newToPort) {
+        return true;
+    }
+
+    // Reject moving onto an already occupied destination input (other than the cable itself).
+    for (int i = 0; i < next.cables.size(); ++i) {
+        if (i == existingIdx)
+            continue;
+        const eurorack::CableConnection &c = next.cables[i];
         if (c.toModule == newToModule && c.toPort == newToPort) {
             setError(tr("That input jack already has a cable."));
             return false;
         }
     }
-    next.cables.removeIf([&](const eurorack::CableConnection &c) {
-        return c.toModule == oldToModule && c.toPort == oldToPort;
-    });
-    next.cables.append({fromModule, fromPort, newToModule, newToPort});
+
+    next.cables[existingIdx] = {fromModule, fromPort, newToModule, newToPort};
     QString err;
     if (!m_engine.applyTopology(next, &err)) {
         setError(err);

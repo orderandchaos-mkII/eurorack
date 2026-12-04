@@ -16,7 +16,7 @@ Item {
     property bool dropTarget: false
 
     signal clickedJack(string moduleId, string portId, bool isOutput)
-    signal dragStarted(string moduleId, string portId, bool isOutput, bool shiftHeld, Item jackItem, real localX, real localY)
+    signal dragStarted(string moduleId, string portId, bool isOutput, bool shiftHeld, bool ctrlHeld, Item jackItem, real localX, real localY)
     signal dragMoved(Item jackItem, real localX, real localY)
     signal dragEnded(Item jackItem, real localX, real localY)
     signal disconnectRequested(string moduleId, string portId, bool isOutput)
@@ -86,6 +86,7 @@ Item {
                 property bool leftPressed: false
                 property bool didDrag: false
                 property bool shiftDown: false
+                property bool ctrlDown: false
 
                 onEntered: root.hoveredJack(root.moduleId, root.portId, root.label, root.signalType, root.isOutput, true)
                 onExited: root.hoveredJack(root.moduleId, root.portId, root.label, root.signalType, root.isOutput, false)
@@ -101,6 +102,7 @@ Item {
                     leftPressed = true
                     didDrag = false
                     shiftDown = (mouse.modifiers & Qt.ShiftModifier) !== 0
+                    ctrlDown = (mouse.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) !== 0
                     mouse.accepted = true
                 }
 
@@ -112,7 +114,7 @@ Item {
                         const dy = mouse.y - pressY
                         if (dx * dx + dy * dy >= 16) {
                             didDrag = true
-                            root.dragStarted(root.moduleId, root.portId, root.isOutput, shiftDown, jackMouse, mouse.x, mouse.y)
+                            root.dragStarted(root.moduleId, root.portId, root.isOutput, shiftDown, ctrlDown, jackMouse, mouse.x, mouse.y)
                         }
                     }
                     if (didDrag) {

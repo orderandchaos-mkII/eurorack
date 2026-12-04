@@ -33,14 +33,30 @@ ApplicationWindow {
     property string detachedCableId: ""
     property string detachedOldToMod: ""
     property string detachedOldToPort: ""
+    property int detachedColorIndex: 0
+    property string lastCtrlCableJackKey: ""
+    property int ctrlCableCycleIndex: 0
     property string dropTargetKey: ""
     readonly property string pendingKey: pendingModuleId !== ""
         ? ((pendingIsOutput ? "out:" : "in:") + pendingModuleId + "." + pendingPortId)
         : ""
     property string hoveredJackInfo: ""
     property var jackItems: ({})
+    property var ghostJackItems: ({})
     property int jackLayoutRevision: 0
     property bool forceQuit: false
+
+    // Module drag-and-drop state with rack-aligned shifting ghost
+    property bool moduleDragActive: false
+    property string draggedModuleId: ""
+    property var draggedModuleData: null
+    property int draggedModuleWidth: 72
+    property int dragGhostRow: 1
+    property int dragGhostIndex: 0
+    property real moduleDragPointerX: 0
+    property real moduleDragPointerY: 0
+    property real moduleDragGrabX: 0
+    property real moduleDragGrabY: 0
 
     onActiveChanged: backend.windowActive = active
 
@@ -68,7 +84,150 @@ ApplicationWindow {
         detachedCableId = ""
         detachedOldToMod = ""
         detachedOldToPort = ""
+        detachedColorIndex = 0
         dropTargetKey = ""
+    }
+
+    function modulePanelWidth(mod) {
+        if (!mod)
+            return 72
+        return mod.type === "seq" ? Math.max(108, mod.hp * 24) : Math.max(52, mod.hp * 24)
+    }
+
+    function rowDisplayWidth(rowNum) {
+        const list = modulesInRow(rowNum)
+        let w = 0
+        for (let i = 0; i < list.length; ++i) {
+            if (moduleDragActive && list[i].id === draggedModuleId)
+                continue
+            w += modulePanelWidth(list[i])
+        }
+        if (moduleDragActive && dragGhostRow === rowNum)
+            w += draggedModuleWidth
+        return w
+    }
+
+    function moduleSlotX(rowNum, modId) {
+        const list = modulesInRow(rowNum)
+        let x = 0
+        let slot = 0
+        for (let i = 0; i < list.length; ++i) {
+            const m = list[i]
+            if (moduleDragActive && m.id === draggedModuleId)
+                continue
+            if (moduleDragActive && dragGhostRow === rowNum && slot === dragGhostIndex)
+                x += draggedModuleWidth
+            if (m.id === modId)
+                return x
+            x += modulePanelWidth(m)
+            slot += 1
+        }
+        return x
+    }
+
+    function ghostSlotX(rowNum) {
+        if (!moduleDragActive || dragGhostRow !== rowNum)
+            return 0
+        const list = modulesInRow(rowNum)
+        let x = 0
+        let slot = 0
+        for (let i = 0; i < list.length; ++i) {
+            const m = list[i]
+            if (m.id === draggedModuleId)
+                continue
+            if (slot === dragGhostIndex)
+                return x
+            x += modulePanelWidth(m)
+            slot += 1
+        }
+        return x
+    }
+
+    function computeGhostDropSlot(stageX, stageY) {
+        // Each rack row is 376px tall with 14px vertical spacing.
+        const rawRow = Math.floor(stageY / (376 + 14)) + 1
+        const candidateRow = Math.max(1, Math.min(backend.rowCount, rawRow))
+        const modHp = draggedModuleData ? draggedModuleData.hp : 0
+        let targetRow = dragGhostRow
+        if (backend.rowUsedHp(candidateRow, draggedModuleId) + modHp <= 84)
+            targetRow = candidateRow
+
+        const list = modulesInRow(targetRow)
+        let x = 2
+        let slot = 0
+        for (let i = 0; i < list.length; ++i) {
+            const m = list[i]
+            if (m.id === draggedModuleId)
+                continue
+            const w = modulePanelWidth(m)
+            if (stageX < x + w * 0.5)
+                return { row: targetRow, index: slot }
+            x += w
+            slot += 1
+        }
+        return { row: targetRow, index: slot }
+    }
+
+    function beginModuleDrag(modData, sourceItem, grabX, grabY, curX, curY) {
+        cancelPendingCable()
+        const pt = sourceItem.mapToItem(rackStage, curX, curY)
+        draggedModuleId = modData.id
+        draggedModuleData = modData
+        draggedModuleWidth = modulePanelWidth(modData)
+        dragGhostRow = modData.row
+        dragGhostIndex = modData.index
+        moduleDragGrabX = grabX
+        moduleDragGrabY = grabY
+        moduleDragPointerX = pt.x
+        moduleDragPointerY = pt.y
+        ghostJackItems = ({})
+        moduleDragActive = true
+        jackLayoutRevision += 1
+    }
+
+    function updateModuleDrag(sourceItem, curX, curY) {
+        if (!moduleDragActive)
+            return
+        const pt = sourceItem.mapToItem(rackStage, curX, curY)
+        moduleDragPointerX = pt.x
+        moduleDragPointerY = pt.y
+        const slot = computeGhostDropSlot(pt.x, pt.y)
+        if (slot.row !== dragGhostRow || slot.index !== dragGhostIndex) {
+            dragGhostRow = slot.row
+            dragGhostIndex = slot.index
+            jackLayoutRevision += 1
+        }
+    }
+
+    function finishModuleDrag() {
+        if (!moduleDragActive)
+            return
+        const id = draggedModuleId
+        const targetRow = dragGhostRow
+        const targetIdx = dragGhostIndex
+        cancelModuleDrag()
+        if (id !== "")
+            backend.moveModuleTo(id, targetRow, targetIdx)
+    }
+
+    function cancelModuleDrag() {
+        moduleDragActive = false
+        draggedModuleId = ""
+        draggedModuleData = null
+        ghostJackItems = ({})
+        jackLayoutRevision += 1
+    }
+
+    function registerGhostJackItem(key, item) {
+        ghostJackItems[key] = item
+        jackLayoutRevision += 1
+    }
+
+    function unregisterGhostJackItem(key, item) {
+        if (ghostJackItems[key] === item) {
+            delete ghostJackItems[key]
+            jackLayoutRevision += 1
+        }
     }
 
     function findJackNearStagePoint(sx, sy, wantOutput) {
@@ -102,7 +261,7 @@ ApplicationWindow {
         return best
     }
 
-    function beginJackDrag(moduleId, portId, isOutput, shiftHeld, jackItem, lx, ly) {
+    function beginJackDrag(moduleId, portId, isOutput, shiftHeld, ctrlHeld, jackItem, lx, ly) {
         const pt = jackItem.mapToItem(rackStage, lx, ly)
         dragPointerX = pt.x
         dragPointerY = pt.y
@@ -110,25 +269,50 @@ ApplicationWindow {
         detachedCableId = ""
         detachedOldToMod = ""
         detachedOldToPort = ""
+        detachedColorIndex = 0
         dropTargetKey = ""
 
-        // Dragging a connected input jack without Shift detaches that end so it can
-        // be moved atomically to another input or dropped on empty space to unplug.
-        if (!isOutput && !shiftHeld) {
-            const list = backend.cables
-            for (let i = 0; i < list.length; ++i) {
-                const c = list[i]
-                if (c.toModule === moduleId && c.toPort === portId) {
-                    detachedCableId = c.id
-                    detachedOldToMod = moduleId
-                    detachedOldToPort = portId
-                    pendingModuleId = c.fromModule
-                    pendingPortId = c.fromPort
-                    pendingIsOutput = true
-                    return
-                }
+        const jackKey = (isOutput ? "out:" : "in:") + moduleId + "." + portId
+        const list = backend.cables
+        const existing = []
+        for (let i = 0; i < list.length; ++i) {
+            const c = list[i]
+            if ((isOutput && c.fromModule === moduleId && c.fromPort === portId)
+                || (!isOutput && c.toModule === moduleId && c.toPort === portId)) {
+                existing.push(c)
             }
         }
+
+        // Plain drag on any connected jack detaches that end (anchoring the opposite end).
+        // Shift+Drag always starts a new cable (multi-cable fan-out from busy outputs).
+        // Ctrl+Drag cycles through multiple cables attached to the same jack.
+        if (!shiftHeld && existing.length > 0) {
+            let cable = existing[0]
+            if (ctrlHeld) {
+                if (lastCtrlCableJackKey === jackKey) {
+                    ctrlCableCycleIndex = (ctrlCableCycleIndex + 1) % existing.length
+                } else {
+                    lastCtrlCableJackKey = jackKey
+                    ctrlCableCycleIndex = 0
+                }
+                cable = existing[ctrlCableCycleIndex]
+            }
+            detachedCableId = cable.id
+            detachedOldToMod = cable.toModule
+            detachedOldToPort = cable.toPort
+            detachedColorIndex = cable.colorIndex
+            if (isOutput) {
+                pendingModuleId = cable.toModule
+                pendingPortId = cable.toPort
+                pendingIsOutput = false
+            } else {
+                pendingModuleId = cable.fromModule
+                pendingPortId = cable.fromPort
+                pendingIsOutput = true
+            }
+            return
+        }
+
         pendingModuleId = moduleId
         pendingPortId = portId
         pendingIsOutput = isOutput
@@ -149,18 +333,18 @@ ApplicationWindow {
             return
         const pt = jackItem.mapToItem(rackStage, lx, ly)
         const hit = findJackNearStagePoint(pt.x, pt.y, !pendingIsOutput)
-        if (hit) {
+        if (hit && hit.isOutput !== pendingIsOutput) {
+            const fromMod = pendingIsOutput ? pendingModuleId : hit.moduleId
+            const fromPort = pendingIsOutput ? pendingPortId : hit.portId
+            const toMod = pendingIsOutput ? hit.moduleId : pendingModuleId
+            const toPort = pendingIsOutput ? hit.portId : pendingPortId
             if (detachedCableId !== "") {
-                backend.moveCable(detachedOldToMod, detachedOldToPort,
-                                  pendingModuleId, pendingPortId,
-                                  hit.moduleId, hit.portId)
-            } else if (pendingIsOutput && !hit.isOutput) {
-                backend.connectCable(pendingModuleId, pendingPortId, hit.moduleId, hit.portId)
-            } else if (!pendingIsOutput && hit.isOutput) {
-                backend.connectCable(hit.moduleId, hit.portId, pendingModuleId, pendingPortId)
+                backend.moveCable(detachedOldToMod, detachedOldToPort, fromMod, fromPort, toMod, toPort)
+            } else {
+                backend.connectCable(fromMod, fromPort, toMod, toPort)
             }
         } else if (detachedCableId !== "") {
-            // Dragged a connected input jack onto empty space -> unplug cleanly.
+            // Dragged a connected jack onto empty space -> unplug cleanly.
             backend.disconnectCable(detachedOldToMod, detachedOldToPort)
         }
         cancelPendingCable()
@@ -352,8 +536,10 @@ ApplicationWindow {
     Shortcut { sequence: "]"; enabled: !win.typing && backend.selectedModuleId !== ""; onActivated: backend.moveModule(backend.selectedModuleId, 1) }
     Shortcut { sequence: "Delete"; enabled: !win.typing && backend.selectedModuleId !== ""; onActivated: backend.removeModule(backend.selectedModuleId) }
     Shortcut { sequence: "Backspace"; enabled: !win.typing && backend.selectedModuleId !== ""; onActivated: backend.removeModule(backend.selectedModuleId) }
-    Shortcut { sequence: "Escape"; enabled: !win.modalOpen && (win.pendingModuleId !== "" || win.codeDrawerOpen); onActivated: {
-        if (win.pendingModuleId !== "")
+    Shortcut { sequence: "Escape"; enabled: !win.modalOpen && (win.moduleDragActive || win.pendingModuleId !== "" || win.codeDrawerOpen); onActivated: {
+        if (win.moduleDragActive)
+            win.cancelModuleDrag()
+        else if (win.pendingModuleId !== "")
             win.cancelPendingCable()
         else if (win.codeDrawerOpen)
             win.codeDrawerOpen = false
@@ -852,7 +1038,7 @@ ApplicationWindow {
                                         readonly property int rowNumber: index + 1
                                         readonly property var rowModules: win.modulesInRow(rowNumber)
 
-                                        width: Math.max(rackFlick.width - 12, rowPanels.implicitWidth + 48, 860)
+                                        width: Math.max(rackFlick.width - 12, rowPanels.width + 48, 860)
                                         height: 376
                                         color: theme.light
                                             ? Qt.darker(theme.background, 1.03)
@@ -878,18 +1064,29 @@ ApplicationWindow {
                                             color: theme.foreground
                                         }
 
-                                        Row {
+                                        Item {
                                             id: rowPanels
                                             anchors.left: parent.left
                                             anchors.leftMargin: 2
                                             anchors.verticalCenter: parent.verticalCenter
-                                            spacing: 0
+                                            width: win.rowDisplayWidth(rackRowFrame.rowNumber)
+                                            height: 364
 
                                             Repeater {
                                                 model: rackRowFrame.rowModules
                                                 delegate: RackModulePanel {
                                                     required property var modelData
+                                                    readonly property bool isBeingDragged: win.moduleDragActive && win.draggedModuleId === modelData.id
                                                     moduleData: modelData
+                                                    x: isBeingDragged ? 0 : win.moduleSlotX(rackRowFrame.rowNumber, modelData.id)
+                                                    y: 0
+                                                    opacity: isBeingDragged ? 0.0 : 1.0
+                                                    z: isBeingDragged ? -2 : 1
+                                                    Behavior on x {
+                                                        enabled: win.moduleDragActive && !isBeingDragged
+                                                        NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
+                                                    }
+                                                    onXChanged: win.jackLayoutRevision += 1
                                                     liveParams: backend.moduleParams[modelData.id] || ({})
                                                     moduleLeds: backend.leds[modelData.id] || ({})
                                                     connectedPorts: win.connectedPortMap()
@@ -903,11 +1100,15 @@ ApplicationWindow {
 
                                                     onSelectRequested: function(id) { backend.selectedModuleId = id }
                                                     onRemoveRequested: function(id) { backend.removeModule(id) }
+                                                    onModuleDragStarted: function(md, item, gx, gy, cx, cy) { win.beginModuleDrag(md, item, gx, gy, cx, cy) }
+                                                    onModuleDragMoved: function(item, cx, cy) { win.updateModuleDrag(item, cx, cy) }
+                                                    onModuleDragEnded: function() { win.finishModuleDrag() }
+                                                    onModuleDragCanceled: win.cancelModuleDrag()
                                                     onParamEdited: function(id, param, value, commit) { backend.setModuleParam(id, param, value, commit) }
                                                     onParamDragFinished: backend.commitHistory()
                                                     onMidiLearnSelected: function(id, param) { backend.midiLearnTarget = id + "." + param }
                                                     onClickedJack: function(id, port, isOut) { win.handleJackClick(id, port, isOut) }
-                                                    onJackDragStarted: function(id, port, isOut, sh, item, lx, ly) { win.beginJackDrag(id, port, isOut, sh, item, lx, ly) }
+                                                    onJackDragStarted: function(id, port, isOut, sh, ct, item, lx, ly) { win.beginJackDrag(id, port, isOut, sh, ct, item, lx, ly) }
                                                     onJackDragMoved: function(item, lx, ly) { win.updateJackDrag(item, lx, ly) }
                                                     onJackDragEnded: function(item, lx, ly) { win.finishJackDrag(item, lx, ly) }
                                                     onDisconnectRequested: function(id, port, isOut) { backend.disconnectPort(id, port, isOut) }
@@ -922,19 +1123,79 @@ ApplicationWindow {
                                                     onJackUnregistered: function(k, item) { win.unregisterJackItem(k, item) }
                                                 }
                                             }
+
+                                            // Rack-aligned module ghost placeholder that shifts neighbors over
+                                            Loader {
+                                                active: win.moduleDragActive && win.dragGhostRow === rackRowFrame.rowNumber && win.draggedModuleData !== null
+                                                x: win.ghostSlotX(rackRowFrame.rowNumber)
+                                                y: 0
+                                                z: 5
+                                                Behavior on x {
+                                                    enabled: win.moduleDragActive
+                                                    NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+                                                }
+                                                onXChanged: win.jackLayoutRevision += 1
+                                                sourceComponent: RackModulePanel {
+                                                    moduleData: win.draggedModuleData
+                                                    isGhost: true
+                                                    opacity: 0.55
+                                                    liveParams: win.draggedModuleData ? (backend.moduleParams[win.draggedModuleData.id] || ({})) : ({})
+                                                    moduleLeds: win.draggedModuleData ? (backend.leds[win.draggedModuleData.id] || ({})) : ({})
+                                                    connectedPorts: win.connectedPortMap()
+                                                    onJackRegistered: function(k, item) { win.registerGhostJackItem(k, item) }
+                                                    onJackUnregistered: function(k, item) { win.unregisterGhostJackItem(k, item) }
+                                                }
+                                            }
                                         }
 
                                         Label {
                                             anchors.left: parent.left
                                             anchors.leftMargin: 18
                                             anchors.verticalCenter: parent.verticalCenter
-                                            visible: rackRowFrame.rowModules.length === 0
+                                            visible: rackRowFrame.rowModules.length === 0 && !(win.moduleDragActive && win.dragGhostRow === rackRowFrame.rowNumber)
                                             font.family: "monospace"
                                             font.pixelSize: 11
                                             color: theme.colors.muted || theme.foreground
                                             opacity: 0.75
                                             text: qsTr("Row %1 — click a module in the sidebar or press A").arg(rackRowFrame.rowNumber)
                                         }
+                                    }
+                                }
+
+                                // Helper text instructions below the racks to the left (matches eurorack-js .cable-hints)
+                                Column {
+                                    objectName: "cableHintsBlock"
+                                    spacing: 3
+                                    topPadding: 4
+                                    leftPadding: 2
+
+                                    Label {
+                                        font.family: "monospace"
+                                        font.pixelSize: 10
+                                        color: theme.colors.muted || theme.foreground
+                                        opacity: 0.85
+                                        text: qsTr("Drag a panel to reorder it or move it between rows. Drag sockets to add or move cable ends.")
+                                    }
+                                    Label {
+                                        font.family: "monospace"
+                                        font.pixelSize: 10
+                                        color: theme.colors.muted || theme.foreground
+                                        opacity: 0.85
+                                        text: qsTr("Shift-drag to add another cable. Ctrl-drag to cycle cables on a busy jack.")
+                                    }
+                                    Label {
+                                        font.family: "monospace"
+                                        font.pixelSize: 10
+                                        color: theme.colors.muted || theme.foreground
+                                        opacity: 0.85
+                                        text: qsTr("Right-click a socket or drop a cable on empty space to remove it.")
+                                    }
+                                    Label {
+                                        font.family: "monospace"
+                                        font.pixelSize: 10
+                                        color: theme.colors.muted || theme.foreground
+                                        opacity: 0.85
+                                        text: qsTr("Press C to dim cables · Ctrl+` for Patch Code · M for MIDI Setup · ? for shortcuts.")
                                     }
                                 }
                             }
@@ -947,13 +1208,32 @@ ApplicationWindow {
                                 z: 50
                                 cables: backend.cables
                                 jackItems: win.jackItems
+                                ghostJackItems: win.ghostJackItems
+                                moduleDragActive: win.moduleDragActive
                                 layoutRevision: win.jackLayoutRevision
                                 dimmed: backend.cablesDimmed
                                 pendingKey: win.pendingKey
                                 detachedCableId: win.detachedCableId
+                                detachedColorIndex: win.detachedColorIndex
                                 pointerX: win.cableDragActive ? win.dragPointerX : stageHover.point.position.x
                                 pointerY: win.cableDragActive ? win.dragPointerY : stageHover.point.position.y
                                 pointerActive: win.cableDragActive || stageHover.hovered
+                            }
+
+                            // Floating lifted module preview following the cursor during module drag
+                            Loader {
+                                active: win.moduleDragActive && win.draggedModuleData !== null
+                                x: win.moduleDragPointerX - win.moduleDragGrabX
+                                y: win.moduleDragPointerY - win.moduleDragGrabY
+                                z: 90
+                                sourceComponent: RackModulePanel {
+                                    moduleData: win.draggedModuleData
+                                    isPreview: true
+                                    opacity: 0.86
+                                    liveParams: win.draggedModuleData ? (backend.moduleParams[win.draggedModuleData.id] || ({})) : ({})
+                                    moduleLeds: win.draggedModuleData ? (backend.leds[win.draggedModuleData.id] || ({})) : ({})
+                                    connectedPorts: win.connectedPortMap()
+                                }
                             }
                         }
                     }
@@ -1194,7 +1474,7 @@ ApplicationWindow {
                                 return win.hoveredJackInfo
                             if (backend.lastMidiActivity !== "")
                                 return backend.lastMidiActivity
-                            return qsTr("Drag or click any jack to patch · Right-click a jack to unplug · Ctrl+` for Patch Code · ? for shortcuts")
+                            return qsTr("Drag jacks to patch (Shift: stack · Ctrl: cycle · Right-click: unplug) · Drag panels to reorder · C: dim cables · ? for shortcuts")
                         }
                     }
 
@@ -1822,6 +2102,11 @@ ApplicationWindow {
                     { keys: "M", action: qsTr("Open MIDI setup") },
                     { keys: "G", action: qsTr("Show loaded plugins") },
                     { keys: "C", action: qsTr("Dim or show patch cables") },
+                    { keys: "Shift+Drag", action: qsTr("Stack a new cable on a connected jack") },
+                    { keys: "Ctrl+Drag", action: qsTr("Cycle through cables on a busy jack") },
+                    { keys: "Right-Click", action: qsTr("Unplug a cable from a jack") },
+                    { keys: "Drag Panel", action: qsTr("Reorder or move module across rows") },
+                    { keys: "Esc", action: qsTr("Cancel active cable or module drag") },
                     { keys: "Ctrl+`", action: qsTr("Toggle patch code workbench") },
                     { keys: "Ctrl+Enter", action: qsTr("Apply patch code") },
                     { keys: "[ / ]", action: qsTr("Move selected module") },
