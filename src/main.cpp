@@ -13,6 +13,7 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "mprisservice.h"
 #include "portalfilepicker.h"
 #include "theme.h"
 #include "translator.h"
@@ -51,6 +52,10 @@ int main(int argc, char *argv[]) {
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+
+    auto *mainWindow = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    const bool takingScreenshot = !qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT").isEmpty();
+    MprisService mpris(&backend, mainWindow, !takingScreenshot);
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,

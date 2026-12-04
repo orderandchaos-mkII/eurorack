@@ -14,6 +14,7 @@
 #include <QtTest>
 
 #include "backend.h"
+#include "mprisservice.h"
 #include "patchscript.h"
 #include "theme.h"
 #include "translator.h"
@@ -496,6 +497,27 @@ private slots:
         QCOMPARE(eurorack::linearCircularRead(ring, 4, 1.5), 1.5);
         QCOMPARE(eurorack::linearCircularRead(ring, 4, 3.5), 1.5);
         QCOMPARE(eurorack::linearCircularRead(ring, 4, -0.5), 1.5);
+    }
+
+    void mprisPlayPauseControlsPlayback() {
+        Backend backend(nullptr, false);
+        MprisService mpris(&backend, nullptr, false);
+        QVERIFY(mpris.playerAdaptor() != nullptr);
+        QCOMPARE(mpris.playerAdaptor()->playbackStatus(), QStringLiteral("Stopped"));
+        QCOMPARE(mpris.playerAdaptor()->metadata().value("xesam:title").toString(), backend.patchName());
+
+        mpris.playerAdaptor()->PlayPause();
+        QVERIFY(backend.playing());
+        QCOMPARE(mpris.playerAdaptor()->playbackStatus(), QStringLiteral("Playing"));
+
+        mpris.playerAdaptor()->PlayPause();
+        QVERIFY(!backend.playing());
+        QCOMPARE(mpris.playerAdaptor()->playbackStatus(), QStringLiteral("Stopped"));
+
+        mpris.playerAdaptor()->Play();
+        QVERIFY(backend.playing());
+        mpris.playerAdaptor()->Stop();
+        QVERIFY(!backend.playing());
     }
 
     void themeFallsBack() {

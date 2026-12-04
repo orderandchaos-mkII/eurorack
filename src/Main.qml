@@ -524,6 +524,10 @@ ApplicationWindow {
 
     // Keyboard shortcuts (single-key bindings auto-disabled while typing in fields or code editor)
     Shortcut { sequence: "Space"; enabled: !win.typing; onActivated: backend.togglePlayback() }
+    Shortcut { sequence: "Media Toggle Play Pause"; onActivated: backend.togglePlayback() }
+    Shortcut { sequence: "Media Play"; onActivated: backend.startAudio() }
+    Shortcut { sequence: "Media Pause"; onActivated: backend.stopAudio() }
+    Shortcut { sequence: "Media Stop"; onActivated: backend.stopAudio() }
     Shortcut { sequence: "R"; enabled: !win.typing; onActivated: backend.resetRack() }
     Shortcut { sequence: "A"; enabled: !win.typing; onActivated: addDialog.open() }
     Shortcut { sequence: "P"; enabled: !win.typing; onActivated: patchDialog.open() }
