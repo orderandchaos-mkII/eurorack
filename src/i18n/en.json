@@ -42,6 +42,7 @@
   "External shared-library plugins are loaded from ~/.local/share/eurorack/plugins": "External shared-library plugins are loaded from ~/.local/share/eurorack/plugins",
   "Failed to start audio output.": "Failed to start audio output.",
   "File picker is not available.": "File picker is not available.",
+  "Filter modules...": "Filter modules...",
   "Invalid cable entry in patch.": "Invalid cable entry in patch.",
   "Invalid module entry in patch.": "Invalid module entry in patch.",
   "Invalid parameter value in patch.": "Invalid parameter value in patch.",

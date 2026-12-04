@@ -1,4 +1,5 @@
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -74,7 +75,9 @@ QStringList placeholders(const QString &text) {
 // single quotes count. A text that isn't a literal can't be in a catalog.
 QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
     QMap<QString, bool> found;
-    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files)) {
+    QDirIterator dirIt(folder, {"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files, QDirIterator::Subdirectories);
+    while (dirIt.hasNext()) {
+        const QFileInfo info(dirIt.next());
         QFile file(info.filePath());
         if (!file.open(QIODevice::ReadOnly))
             continue;
@@ -681,7 +684,7 @@ private slots:
         // en.json is what translators work from: every text the sources
         // translate is in it, as itself or, when counted, as its English
         // plural forms, and nothing else is.
-        const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
+        const QString sources = QFileInfo(QFINDTESTDATA("../src/resources.qrc")).absolutePath();
         QStringList problems;
         const QMap<QString, bool> used = translatables(sources, &problems);
         const QJsonObject english = readCatalog(sources + "/i18n/en.json");

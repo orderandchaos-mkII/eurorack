@@ -15,15 +15,16 @@ pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
-file(GLOB eurorack_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
-list(REMOVE_ITEM eurorack_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
+file(GLOB_RECURSE eurorack_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
+list(REMOVE_ITEM eurorack_sources ${CMAKE_SOURCE_DIR}/src/app/main.cpp)
 add_library(eurorack_core STATIC ${eurorack_sources})
-target_include_directories(eurorack_core PUBLIC src)
+target_include_directories(eurorack_core PUBLIC
+  src src/core src/patch src/modules src/app)
 target_link_libraries(eurorack_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Multimedia asound PkgConfig::PIPEWIRE)
 target_compile_options(eurorack_core PUBLIC -Wall -Wextra)
 
-add_executable(eurorack src/main.cpp src/resources.qrc)
+add_executable(eurorack src/app/main.cpp src/resources.qrc)
 target_link_libraries(eurorack PRIVATE eurorack_core)
 
 # The tests load the real Main.qml, so they carry the resources too.

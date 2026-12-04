@@ -1,0 +1,244 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+// Left 184px module sidebar with signature 18px accent stripe, live search filter,
+// and categorized module catalog (scales cleanly to 95+ modules).
+Rectangle {
+    id: root
+
+    property var catalog: []
+    property alias searchFocused: searchInput.activeFocus
+
+    signal moduleAddRequested(string moduleTypeId)
+
+    function swatchColor(token) {
+        let s = 2
+        if (token === "module-color-one") s = 0
+        else if (token === "module-color-three") s = 2
+        else if (token === "module-color-five") s = 4
+        else if (token === "module-color-six") s = 5
+        else if (token === "module-color-eight") s = 6
+        else if (token === "module-color-eleven") s = 7
+        return theme.light
+            ? Qt.darker(theme.background, 1.04 + s * 0.03)
+            : Qt.lighter(theme.background, 1.15 + s * 0.06)
+    }
+
+    function filteredItems() {
+        const q = searchInput.text.trim().toLowerCase()
+        const order = ["midi", "clock", "sequencer", "quantizer", "source", "voice", "filter", "modulation", "effect", "utility", "output", "other"]
+        const byCat = ({})
+        for (let i = 0; i < catalog.length; ++i) {
+            const m = catalog[i]
+            if (q !== ""
+                && m.name.toLowerCase().indexOf(q) === -1
+                && m.id.toLowerCase().indexOf(q) === -1
+                && m.category.toLowerCase().indexOf(q) === -1) {
+                continue
+            }
+            if (!byCat[m.category])
+                byCat[m.category] = []
+            byCat[m.category].push(m)
+        }
+        const rows = []
+        for (let c = 0; c < order.length; ++c) {
+            const cat = order[c]
+            if (!byCat[cat] || byCat[cat].length === 0)
+                continue
+            rows.push({ kind: "header", title: cat.toUpperCase() })
+            for (let k = 0; k < byCat[cat].length; ++k)
+                rows.push({ kind: "module", data: byCat[cat][k] })
+        }
+        return rows
+    }
+
+    color: theme.background
+
+    // Signature 18px vertical accent stripe on the left edge
+    Rectangle {
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: 18
+        color: theme.accent
+    }
+
+    // 3px solid ink right border
+    Rectangle {
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: 3
+        color: theme.foreground
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.leftMargin: 18
+        anchors.rightMargin: 3
+        spacing: 0
+
+        // Compact search filter for 95-module navigation
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 30
+            color: theme.background
+
+            TextInput {
+                id: searchInput
+                objectName: "sidebarSearchInput"
+                anchors.fill: parent
+                anchors.leftMargin: 8
+                anchors.rightMargin: 22
+                verticalAlignment: TextInput.AlignVCenter
+                font.family: "monospace"
+                font.pixelSize: 10
+                color: theme.foreground
+                selectionColor: theme.accent
+                selectedTextColor: theme.accentForeground
+                clip: true
+
+                Label {
+                    anchors.fill: parent
+                    verticalAlignment: Text.AlignVCenter
+                    visible: searchInput.text === ""
+                    text: qsTr("Filter modules...")
+                    font.family: "monospace"
+                    font.pixelSize: 10
+                    color: theme.colors.muted || theme.foreground
+                    opacity: 0.65
+                }
+            }
+
+            Label {
+                anchors.right: parent.right
+                anchors.rightMargin: 6
+                anchors.verticalCenter: parent.verticalCenter
+                visible: searchInput.text !== ""
+                text: "×"
+                font.family: "monospace"
+                font.pixelSize: 12
+                font.bold: true
+                color: theme.foreground
+
+                MouseArea {
+                    anchors.fill: parent
+                    anchors.margins: -4
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: searchInput.text = ""
+                }
+            }
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 2
+                color: theme.foreground
+            }
+        }
+
+        ListView {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            model: root.filteredItems()
+
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+            delegate: Item {
+                required property var modelData
+                width: ListView.view.width
+                height: modelData.kind === "header" ? 26 : 32
+
+                // Category header
+                Rectangle {
+                    anchors.fill: parent
+                    visible: modelData.kind === "header"
+                    color: theme.background
+
+                    Label {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 10
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 4
+                        text: modelData.kind === "header" ? modelData.title : ""
+                        font.family: "monospace"
+                        font.pixelSize: 10
+                        font.weight: Font.Black
+                        font.letterSpacing: 1.0
+                        color: theme.foreground
+                    }
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 1
+                        color: theme.foreground
+                    }
+                }
+
+                // Module button row
+                Rectangle {
+                    anchors.fill: parent
+                    visible: modelData.kind === "module"
+                    color: sideMouse.containsMouse ? theme.accent : theme.background
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        spacing: 8
+
+                        Rectangle {
+                            Layout.preferredWidth: 12
+                            Layout.preferredHeight: 12
+                            color: modelData.kind === "module" ? root.swatchColor(modelData.data.colorToken) : "transparent"
+                            border.width: 2
+                            border.color: theme.foreground
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: modelData.kind === "module" ? modelData.data.name : ""
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            font.weight: Font.Black
+                            color: sideMouse.containsMouse ? theme.accentForeground : theme.foreground
+                            elide: Text.ElideRight
+                        }
+
+                        Label {
+                            text: modelData.kind === "module" ? (modelData.data.hp + "HP") : ""
+                            font.family: "monospace"
+                            font.pixelSize: 9
+                            font.weight: Font.Black
+                            color: sideMouse.containsMouse ? theme.accentForeground : theme.foreground
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 1
+                        color: theme.foreground
+                    }
+
+                    MouseArea {
+                        id: sideMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (modelData.kind === "module")
+                                root.moduleAddRequested(modelData.data.id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

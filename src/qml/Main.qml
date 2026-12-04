@@ -20,7 +20,7 @@ ApplicationWindow {
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool modalOpen: addDialog.opened || patchDialog.opened || pluginsDialog.opened || midiDialog.opened || quitDialog.opened || help.opened
-    readonly property bool typing: modalOpen || patchNameInput.activeFocus || codeEditor.activeFocus
+    readonly property bool typing: modalOpen || patchNameInput.activeFocus || codeEditor.activeFocus || sidebar.searchFocused
 
     property bool codeDrawerOpen: false
     property bool codeDirtyFromRack: false
@@ -491,39 +491,6 @@ ApplicationWindow {
         onTriggered: win.jackLayoutRevision += 1
     }
 
-    // Inline industrial flat button component matching eurorack-js #toolbar button
-    component IndustrialButton: Rectangle {
-        id: ibtn
-        property string text: ""
-        property bool active: false
-        property bool primary: false
-        signal clicked()
-
-        implicitWidth: ibtnLabel.implicitWidth + 18
-        implicitHeight: 30
-        color: (ibtnMouse.containsMouse || ibtn.active || ibtn.primary) ? theme.accent : theme.background
-        border.width: 2
-        border.color: theme.foreground
-
-        Label {
-            id: ibtnLabel
-            anchors.centerIn: parent
-            text: ibtn.text.toUpperCase()
-            font.family: "monospace"
-            font.pixelSize: 10
-            font.weight: Font.Black
-            color: (ibtnMouse.containsMouse || ibtn.active || ibtn.primary) ? theme.accentForeground : theme.foreground
-        }
-
-        MouseArea {
-            id: ibtnMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: ibtn.clicked()
-        }
-    }
-
     // Keyboard shortcuts (single-key bindings auto-disabled while typing in fields or code editor)
     Shortcut { sequence: "Space"; enabled: !win.typing; onActivated: backend.togglePlayback() }
     Shortcut { sequence: "Media Toggle Play Pause"; onActivated: backend.togglePlayback() }
@@ -880,132 +847,14 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 spacing: 0
 
-                // Left module sidebar with signature 18px accent stripe + 3px ink divider
-                Rectangle {
+                // Left module sidebar with signature 18px accent stripe + live search filter
+                ModuleSidebar {
                     id: sidebar
                     objectName: "sidebar"
                     Layout.preferredWidth: 184
                     Layout.fillHeight: true
-                    color: theme.background
-
-                    // Signature 18px vertical accent stripe on the left edge
-                    Rectangle {
-                        anchors.left: parent.left
-                        anchors.top: parent.top
-                        anchors.bottom: parent.bottom
-                        width: 18
-                        color: theme.accent
-                    }
-
-                    // 3px solid ink right border
-                    Rectangle {
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.bottom: parent.bottom
-                        width: 3
-                        color: theme.foreground
-                    }
-
-                    ListView {
-                        anchors.fill: parent
-                        anchors.leftMargin: 18
-                        anchors.rightMargin: 3
-                        clip: true
-                        model: win.sidebarItems()
-
-                        delegate: Item {
-                            required property var modelData
-                            width: ListView.view.width
-                            height: modelData.kind === "header" ? 28 : 34
-
-                            // Category header
-                            Rectangle {
-                                anchors.fill: parent
-                                visible: modelData.kind === "header"
-                                color: theme.background
-
-                                Label {
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: 10
-                                    anchors.bottom: parent.bottom
-                                    anchors.bottomMargin: 4
-                                    text: modelData.kind === "header" ? modelData.title : ""
-                                    font.family: "monospace"
-                                    font.pixelSize: 10
-                                    font.weight: Font.Black
-                                    font.letterSpacing: 1.0
-                                    color: theme.foreground
-                                }
-
-                                Rectangle {
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.bottom: parent.bottom
-                                    height: 1
-                                    color: theme.foreground
-                                }
-                            }
-
-                            // Module button row
-                            Rectangle {
-                                anchors.fill: parent
-                                visible: modelData.kind === "module"
-                                color: sideMouse.containsMouse ? theme.accent : theme.background
-
-                                RowLayout {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 10
-                                    anchors.rightMargin: 10
-                                    spacing: 8
-
-                                    Rectangle {
-                                        Layout.preferredWidth: 12
-                                        Layout.preferredHeight: 12
-                                        color: modelData.kind === "module" ? win.swatchColor(modelData.data.colorToken) : "transparent"
-                                        border.width: 2
-                                        border.color: theme.foreground
-                                    }
-
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: modelData.kind === "module" ? modelData.data.name : ""
-                                        font.family: "monospace"
-                                        font.pixelSize: 11
-                                        font.weight: Font.Black
-                                        color: sideMouse.containsMouse ? theme.accentForeground : theme.foreground
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Label {
-                                        text: modelData.kind === "module" ? (modelData.data.hp + "HP") : ""
-                                        font.family: "monospace"
-                                        font.pixelSize: 9
-                                        font.weight: Font.Black
-                                        color: sideMouse.containsMouse ? theme.accentForeground : theme.foreground
-                                    }
-                                }
-
-                                Rectangle {
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.bottom: parent.bottom
-                                    height: 1
-                                    color: theme.foreground
-                                }
-
-                                MouseArea {
-                                    id: sideMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        if (modelData.kind === "module")
-                                            backend.addModule(modelData.data.id, 0)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    catalog: backend.catalog
+                    onModuleAddRequested: function(typeId) { backend.addModule(typeId, 0) }
                 }
 
                 // Right rack container (paper background, stacked 84HP rack rows + cables)
