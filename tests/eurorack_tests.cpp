@@ -520,6 +520,47 @@ private slots:
         QVERIFY(!backend.playing());
     }
 
+    void studioAudioHighAdsrDecayReleaseHasNoCrackles() {
+        Backend backend(nullptr, false);
+        QCOMPARE(backend.sampleRate(), 48000);
+
+        auto verifySmoothAtRate = [&](int sr) {
+            QVERIFY(backend.setSampleRate(sr));
+            QCOMPARE(backend.sampleRate(), sr);
+
+            // Sweep ADSR decay & release up toward 0.95 while continuously pushing lock-free
+            // param edits every 128-sample block (simulating aggressive live knob dragging).
+            const int totalBlocks = (sr * 2) / eurorack::kBlockSize;
+            std::vector<float> block(static_cast<size_t>(eurorack::kBlockSize) * 2, 0.0f);
+            float prevL = 0.0f;
+            float maxAmp = 0.0f;
+            float maxDelta = 0.0f;
+            for (int b = 0; b < totalBlocks; ++b) {
+                const double t = static_cast<double>(b) / static_cast<double>(totalBlocks);
+                backend.setModuleParam("adsr_1", "decay", 0.35 + 0.60 * t, false);
+                backend.setModuleParam("adsr_1", "release", 0.25 + 0.70 * t, false);
+                backend.renderOfflineFrames(block.data(), eurorack::kBlockSize);
+                for (int i = 0; i < eurorack::kBlockSize; ++i) {
+                    const float l = block[static_cast<size_t>(i * 2)];
+                    const float r = block[static_cast<size_t>(i * 2 + 1)];
+                    QVERIFY(std::isfinite(l) && std::isfinite(r));
+                    QVERIFY(l >= -1.0f && l <= 1.0f);
+                    QVERIFY(r >= -1.0f && r <= 1.0f);
+                    maxAmp = std::max(maxAmp, std::abs(l));
+                    if (b > 0 || i > 0)
+                        maxDelta = std::max(maxDelta, std::abs(l - prevL));
+                    prevL = l;
+                }
+            }
+            QVERIFY2(maxAmp > 0.1f, "Sustained ADSR voice must produce strong audible signal");
+            QVERIFY2(maxDelta < 0.35f, qPrintable(QString("Detected abrupt sample discontinuity: %1").arg(maxDelta)));
+        };
+
+        verifySmoothAtRate(48000);
+        verifySmoothAtRate(96000);
+        QVERIFY(backend.setSampleRate(48000));
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -854,6 +895,78 @@ private slots:
         QTRY_COMPARE(moduleRowAndIndex("vco_1").first, 2);
         QVERIFY(backend.undo());
         QCOMPARE(moduleRowAndIndex("vco_1").first, 1);
+
+        // Clicking rocker switches and toggle buttons toggles their live parameter state.
+        auto *pauseSwitch = item(window->contentItem(), "switch-clk_1-pause");
+        QVERIFY(pauseSwitch);
+        QCOMPARE(backend.moduleParams().value("clk_1").toMap().value("pause").toDouble(), 0.0);
+        const QPoint swPt = pauseSwitch->mapToScene(QPointF(pauseSwitch->width() * 0.5, pauseSwitch->height() * 0.5)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, swPt);
+        QTRY_COMPARE(backend.moduleParams().value("clk_1").toMap().value("pause").toDouble(), 1.0);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, swPt);
+        QTRY_COMPARE(backend.moduleParams().value("clk_1").toMap().value("pause").toDouble(), 0.0);
+
+        auto *gateBtn = item(window->contentItem(), "button-seq_1-gate1");
+        QVERIFY(gateBtn);
+        QCOMPARE(backend.moduleParams().value("seq_1").toMap().value("gate1").toDouble(), 1.0);
+        const QPoint btnPt = gateBtn->mapToScene(QPointF(gateBtn->width() * 0.5, gateBtn->height() * 0.5)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, btnPt);
+        QTRY_COMPARE(backend.moduleParams().value("seq_1").toMap().value("gate1").toDouble(), 0.0);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, btnPt);
+        QTRY_COMPARE(backend.moduleParams().value("seq_1").toMap().value("gate1").toDouble(), 1.0);
+
+        // Multi-selection (Click, Ctrl+Click toggle, Shift+Click range, Shift+Ctrl+Click add range)
+        // + click outside all modules to deselect + Ctrl+C / Ctrl+V copy-paste with internal cables!
+        auto panelHeaderPt = [&](const QString &modId) -> QPoint {
+            auto *p = item(window->contentItem(), "module-" + modId);
+            return p ? p->mapToScene(QPointF(p->width() * 0.5, 10.0)).toPoint() : QPoint();
+        };
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, panelHeaderPt("clk_1"));
+        QTRY_COMPARE(backend.selectedModuleIds(), QStringList{"clk_1"});
+
+        // Ctrl+Click adds vco_1 without clearing clk_1.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, panelHeaderPt("vco_1"));
+        QTRY_COMPARE(backend.selectedModuleIds().size(), 2);
+        QVERIFY(backend.selectedModuleIds().contains("clk_1"));
+        QVERIFY(backend.selectedModuleIds().contains("vco_1"));
+
+        // Shift+Click from vco_1 to adsr_1 selects contiguous range vco_1..vcf_1..adsr_1.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ShiftModifier, panelHeaderPt("adsr_1"));
+        QTRY_COMPARE(backend.selectedModuleIds().size(), 3);
+        QVERIFY(backend.selectedModuleIds().contains("vco_1"));
+        QVERIFY(backend.selectedModuleIds().contains("vcf_1"));
+        QVERIFY(backend.selectedModuleIds().contains("adsr_1"));
+
+        // Shift+Ctrl+Click back to clk_1 adds clk_1..seq_1..vco_1 to the existing selection.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ShiftModifier | Qt::ControlModifier, panelHeaderPt("clk_1"));
+        QTRY_VERIFY(backend.selectedModuleIds().contains("clk_1"));
+        QVERIFY(backend.selectedModuleIds().contains("seq_1"));
+        QVERIFY(backend.selectedModuleIds().contains("adsr_1"));
+
+        // Copy selected modules (vco_1 + vcf_1 + adsr_1) and paste into empty Row 2!
+        backend.selectModule("vco_1", false, false);
+        backend.selectModule("vcf_1", true, false); // Range: vco_1, vcf_1 (has internal cable vco_1.ramp -> vcf_1.audio!)
+        QCOMPARE(backend.selectedModuleIds().size(), 2);
+        const int beforeMods = backend.moduleCount();
+        const int beforeCables = backend.cableCount();
+        QVERIFY(backend.copySelectedModules());
+
+        // Clicking empty space in Row 2 deselects all modules AND sets Row 2 as paste target.
+        auto *row2 = item(window->contentItem(), "rack-row-2");
+        QVERIFY(row2);
+        const QPoint row2Empty = row2->mapToScene(QPointF(row2->width() * 0.5, row2->height() * 0.5)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, row2Empty);
+        QTRY_VERIFY(backend.selectedModuleIds().isEmpty());
+        QCOMPARE(backend.activePasteRow(), 2);
+
+        // Paste places both copied modules into Row 2 WITH their internal cable preserved!
+        QVERIFY(backend.pasteModules());
+        QCOMPARE(backend.moduleCount(), beforeMods + 2);
+        QCOMPARE(backend.cableCount(), beforeCables + 1);
+        QCOMPARE(backend.selectedModuleIds().size(), 2);
+        QVERIFY(backend.undo());
+        QCOMPARE(backend.moduleCount(), beforeMods);
+        QCOMPARE(backend.cableCount(), beforeCables);
 
         // M opens the MIDI Setup dialog; Escape closes it.
         auto *midiDialog = window->findChild<QObject *>("midiDialog");

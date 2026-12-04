@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QMutex>
 #include <QObject>
 #include <QSocketNotifier>
 #include <QString>
@@ -8,6 +7,8 @@
 #include <QVector>
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <vector>
 
 struct _snd_seq;
@@ -80,12 +81,17 @@ private:
     QString m_connectedPortId;
     QList<QSocketNotifier *> m_notifiers;
 
-    mutable QMutex m_mutex;
-    std::vector<MidiNoteEvent> m_pendingNotes;
+    // Lock-free SPSC ring buffer (GUI/ALSA producer -> RT audio thread consumer).
+    static constexpr uint32_t kNoteRingCapacity = 512;
+    static constexpr uint32_t kNoteRingMask = kNoteRingCapacity - 1;
+    std::array<MidiNoteEvent, kNoteRingCapacity> m_noteRing{};
+    std::atomic<uint32_t> m_noteWrite{0};
+    std::atomic<uint32_t> m_noteRead{0};
+
     std::array<std::vector<MidiNoteEvent>, 16> m_activeBlockNotes;
-    std::array<int, 16> m_pitchBend{};
-    std::array<int, 16> m_modWheel{};
-    std::array<std::array<int, 128>, 16> m_cc{};
+    std::array<std::atomic<int>, 16> m_pitchBend{};
+    std::array<std::atomic<int>, 16> m_modWheel{};
+    std::array<std::array<std::atomic<int>, 128>, 16> m_cc{};
 };
 
 } // namespace eurorack

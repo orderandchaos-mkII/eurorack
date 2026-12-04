@@ -80,6 +80,7 @@ public:
     }
 
     QHash<QString, double> leds() const override { return m_leds; }
+    double ledValue(const QString &ledId) const override { return m_leds.value(ledId, 0.0); }
 
     void resetBaseBuffers() {
         for (const PortDef &raw : m_ui.inputs) {

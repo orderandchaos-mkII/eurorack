@@ -3,6 +3,8 @@
 
 #include <QSet>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace eurorack {
@@ -10,14 +12,37 @@ namespace eurorack {
 RackEngine::RackEngine(PluginRegistry *registry, MidiService *midi, int sampleRate, int blockSize)
     : m_registry(registry),
       m_midi(midi),
-      m_sampleRate(sampleRate > 0 ? sampleRate : 44100),
+      m_sampleRate(sampleRate > 0 ? sampleRate : static_cast<int>(kDefaultSampleRate)),
       m_blockSize(blockSize > 0 ? blockSize : kBlockSize),
       m_graph(std::make_unique<Graph>()),
-      m_mixL(static_cast<size_t>(m_blockSize), 0.0f),
-      m_mixR(static_cast<size_t>(m_blockSize), 0.0f),
+      m_mixL(static_cast<size_t>(m_blockSize), 0.0),
+      m_mixR(static_cast<size_t>(m_blockSize), 0.0),
       m_blockReadPos(m_blockSize) {}
 
-bool RackEngine::applyTopology(const RackTopology &topology, QString *error) {
+bool RackEngine::setSampleRate(int sampleRate, const RackTopology &topology, QString *error) {
+    if (sampleRate != 44100 && sampleRate != 48000 && sampleRate != 96000 && sampleRate != 192000) {
+        if (error)
+            *error = QStringLiteral("Unsupported sample rate: %1 Hz.").arg(sampleRate);
+        return false;
+    }
+    if (sampleRate == m_sampleRate)
+        return true;
+
+    const int prevRate = m_sampleRate;
+    m_sampleRate = sampleRate;
+    if (m_registry)
+        m_registry->setSampleRate(sampleRate);
+
+    if (!applyTopology(topology, error, true)) {
+        m_sampleRate = prevRate;
+        if (m_registry)
+            m_registry->setSampleRate(prevRate);
+        return false;
+    }
+    return true;
+}
+
+bool RackEngine::applyTopology(const RackTopology &topology, QString *error, bool forceRecreate) {
     if (!m_registry) {
         if (error)
             *error = QStringLiteral("Plugin registry is not initialized.");
@@ -92,19 +117,27 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error) {
         uniqueDestinations.insert(destKey);
     }
 
-    QMutexLocker locker(&m_mutex);
+    // Lock only for structural topology swaps (never contended by knob drags or telemetry).
+    QMutexLocker locker(&m_swapMutex);
+
+    // Flush any queued parameter edits into surviving modules before reusing them.
+    if (m_graph)
+        drainParamQueue(m_graph.get());
 
     auto nextGraph = std::make_unique<Graph>();
+    nextGraph->generation = ++m_generation;
 
     // Pre-create DSP instances for newly added modules so we only move surviving
     // instances out of m_graph after every factory call succeeds.
     std::map<QString, std::unique_ptr<DspModule>> newlyCreated;
     for (const ModulePlacement &spec : sortedModules) {
         bool reuseExisting = false;
-        if (m_graph) {
+        if (!forceRecreate && m_graph) {
             auto existingIt = m_graph->instances.find(spec.id);
             if (existingIt != m_graph->instances.end() && existingIt->second
-                && existingIt->second->typeId() == spec.type) {
+                && existingIt->second->typeId() == spec.type
+                && existingIt->second->sampleRate() == m_sampleRate
+                && existingIt->second->blockSize() == m_blockSize) {
                 reuseExisting = true;
             }
         }
@@ -120,7 +153,18 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error) {
         }
     }
 
+    auto internParam = [&](const QString &name) -> int {
+        auto it = nextGraph->paramSlotByName.constFind(name);
+        if (it != nextGraph->paramSlotByName.constEnd())
+            return it.value();
+        const int idx = static_cast<int>(nextGraph->internedParams.size());
+        nextGraph->internedParams.push_back(name);
+        nextGraph->paramSlotByName.insert(name, idx);
+        return idx;
+    };
+
     // Move surviving instances and install newly created ones.
+    QStringList audioOutputIds;
     for (const ModulePlacement &spec : sortedModules) {
         std::unique_ptr<DspModule> mod;
         auto newIt = newlyCreated.find(spec.id);
@@ -135,11 +179,31 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error) {
         mod->setMidiService(m_midi);
 
         const ModuleDefinition *def = m_registry->moduleDefinition(spec.type);
-        if (def && def->role == ModuleRole::AudioOutput) {
-            nextGraph->audioOutputs.append(spec.id);
-            nextGraph->audioOutputSet.insert(spec.id);
+        if (def) {
+            for (const ControlDef &c : def->ui.knobs)
+                internParam(c.param);
+            for (const ControlDef &c : def->ui.switches)
+                internParam(c.param);
+            for (const ControlDef &c : def->ui.buttons)
+                internParam(c.param);
+            for (const QString &ledId : def->ui.leds)
+                nextGraph->ledSlots.push_back({mod.get(), spec.id, ledId});
+            if (def->role == ModuleRole::AudioOutput) {
+                audioOutputIds.append(spec.id);
+                nextGraph->audioOutputSet.insert(spec.id);
+            }
         }
+
+        const int modSlot = static_cast<int>(nextGraph->moduleSlots.size());
+        nextGraph->moduleSlots.push_back(mod.get());
+        nextGraph->slotByModuleId.insert(spec.id, modSlot);
         nextGraph->instances.emplace(spec.id, std::move(mod));
+    }
+
+    if (!nextGraph->ledSlots.empty()) {
+        nextGraph->ledValues = std::make_unique<std::atomic<double>[]>(nextGraph->ledSlots.size());
+        for (size_t i = 0; i < nextGraph->ledSlots.size(); ++i)
+            nextGraph->ledValues[i].store(0.0, std::memory_order_relaxed);
     }
 
     QHash<QString, QSet<QString>> connectedInputs;
@@ -185,87 +249,99 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error) {
         }
     }
 
-    // Tarjan's SCC for feedback detection and topological sorting.
-    int nextIndex = 0;
+    // Tarjan's strongly connected components algorithm to identify feedback cycles.
+    int tarjanIndex = 0;
     QHash<QString, int> indices;
-    QHash<QString, int> lowLinks;
+    QHash<QString, int> lowlink;
     QStringList stack;
     QSet<QString> onStack;
     QList<QStringList> components;
 
-    auto visit = [&](auto &self, const QString &id) -> void {
-        indices[id] = nextIndex;
-        lowLinks[id] = nextIndex;
-        ++nextIndex;
-        stack.append(id);
-        onStack.insert(id);
+    std::function<void(const QString &)> strongConnect = [&](const QString &v) {
+        indices.insert(v, tarjanIndex);
+        lowlink.insert(v, tarjanIndex);
+        ++tarjanIndex;
+        stack.append(v);
+        onStack.insert(v);
 
-        for (const QString &next : adjacency.value(id)) {
-            if (!indices.contains(next)) {
-                self(self, next);
-                lowLinks[id] = std::min(lowLinks[id], lowLinks[next]);
-            } else if (onStack.contains(next)) {
-                lowLinks[id] = std::min(lowLinks[id], indices[next]);
+        QStringList neighbors = adjacency.value(v).values();
+        std::sort(neighbors.begin(), neighbors.end(), [&](const QString &a, const QString &b) {
+            return moduleRank.value(a) < moduleRank.value(b);
+        });
+        for (const QString &w : neighbors) {
+            if (!indices.contains(w)) {
+                strongConnect(w);
+                lowlink[v] = std::min(lowlink[v], lowlink[w]);
+            } else if (onStack.contains(w)) {
+                lowlink[v] = std::min(lowlink[v], indices[w]);
             }
         }
 
-        if (lowLinks[id] != indices[id])
-            return;
-        QStringList component;
-        while (true) {
-            QString current = stack.takeLast();
-            onStack.remove(current);
-            component.append(current);
-            if (current == id)
-                break;
+        if (lowlink[v] == indices[v]) {
+            QStringList comp;
+            while (!stack.isEmpty()) {
+                QString w = stack.takeLast();
+                onStack.remove(w);
+                comp.append(w);
+                if (w == v)
+                    break;
+            }
+            std::sort(comp.begin(), comp.end(), [&](const QString &a, const QString &b) {
+                return moduleRank.value(a) < moduleRank.value(b);
+            });
+            components.append(comp);
         }
-        std::sort(component.begin(), component.end(), [&](const QString &a, const QString &b) {
-            return moduleRank.value(a) < moduleRank.value(b);
-        });
-        components.append(component);
     };
 
     for (const QString &id : moduleIds) {
         if (!indices.contains(id))
-            visit(visit, id);
+            strongConnect(id);
     }
 
-    QHash<QString, int> componentByModule;
+    QHash<QString, int> compOf;
+    QList<int> compMinRank;
     for (int ci = 0; ci < components.size(); ++ci) {
-        for (const QString &id : components[ci])
-            componentByModule.insert(id, ci);
-    }
-
-    // Preserve previous feedback buffers for unchanged feedback edges across live edits.
-    QHash<const float *, const Route *> previousFeedback;
-    if (m_graph) {
-        for (const Route &r : m_graph->routes) {
-            if (r.isFeedback)
-                previousFeedback.insert(r.destination, &r);
+        int minR = INT_MAX;
+        for (const QString &id : components[ci]) {
+            compOf.insert(id, ci);
+            minR = std::min(minR, moduleRank.value(id));
         }
+        compMinRank.append(minR);
     }
 
-    for (int ri = 0; ri < static_cast<int>(nextGraph->routes.size()); ++ri) {
-        Route &route = nextGraph->routes[static_cast<size_t>(ri)];
-        if (componentByModule.value(route.fromModule) == componentByModule.value(route.toModule)) {
-            route.isFeedback = true;
-            const Route *prev = previousFeedback.value(route.destination, nullptr);
-            if (prev && prev->source == route.source
-                && static_cast<int>(prev->feedbackDelay.size()) == m_blockSize) {
-                route.feedbackDelay = prev->feedbackDelay;
-            } else {
-                route.feedbackDelay.assign(static_cast<size_t>(m_blockSize), 0.0f);
+    // Preserve previous feedback buffers for identical feedback edges across live edits.
+    QHash<QString, std::vector<float>> prevFeedback;
+    if (!forceRecreate && m_graph) {
+        for (const Route &r : m_graph->routes) {
+            if (r.isFeedback && static_cast<int>(r.feedbackDelay.size()) == m_blockSize) {
+                const QString key = r.fromModule + ":" + r.fromPort + "->" + r.toModule + ":" + r.toPort;
+                prevFeedback.insert(key, r.feedbackDelay);
             }
         }
-        nextGraph->routesByDest[route.toModule].append(ri);
     }
 
-    // Topological sort of the SCC DAG.
-    QVector<QSet<int>> compAdj(components.size());
-    QVector<int> inDegree(components.size(), 0);
-    for (const Route &route : nextGraph->routes) {
-        int fromC = componentByModule.value(route.fromModule);
-        int toC = componentByModule.value(route.toModule);
+    // Identify feedback routes (self-loops or within an SCC when source ranks >= dest).
+    QHash<QString, QList<int>> routesByDest;
+    for (size_t ri = 0; ri < nextGraph->routes.size(); ++ri) {
+        Route &r = nextGraph->routes[ri];
+        bool sameComp = compOf.value(r.fromModule) == compOf.value(r.toModule);
+        if (sameComp && (r.fromModule == r.toModule || moduleRank.value(r.fromModule) >= moduleRank.value(r.toModule))) {
+            r.isFeedback = true;
+            const QString key = r.fromModule + ":" + r.fromPort + "->" + r.toModule + ":" + r.toPort;
+            if (prevFeedback.contains(key))
+                r.feedbackDelay = prevFeedback.value(key);
+            else
+                r.feedbackDelay.assign(static_cast<size_t>(m_blockSize), 0.0f);
+        }
+        routesByDest[r.toModule].append(static_cast<int>(ri));
+    }
+
+    // Kahn topological sort over the component condensation DAG.
+    QList<QSet<int>> compAdj(components.size());
+    QList<int> inDegree(components.size(), 0);
+    for (const Route &r : nextGraph->routes) {
+        int fromC = compOf.value(r.fromModule);
+        int toC = compOf.value(r.toModule);
         if (fromC != toC && !compAdj[fromC].contains(toC)) {
             compAdj[fromC].insert(toC);
             inDegree[toC] += 1;
@@ -279,7 +355,7 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error) {
     }
     auto sortReady = [&]() {
         std::sort(ready.begin(), ready.end(), [&](int a, int b) {
-            return moduleRank.value(components[a].first()) < moduleRank.value(components[b].first());
+            return compMinRank[a] < compMinRank[b];
         });
     };
     sortReady();
@@ -296,161 +372,277 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error) {
         sortReady();
     }
 
+    // Build flat, pointer-resolved RT execution tables (zero QHash lookups in processBlock).
+    nextGraph->flatRoutes.reserve(nextGraph->routes.size());
+    nextGraph->steps.reserve(static_cast<size_t>(nextGraph->order.size()));
+
+    for (const QString &modId : nextGraph->order) {
+        if (nextGraph->audioOutputSet.contains(modId))
+            continue;
+        auto modIt = nextGraph->instances.find(modId);
+        if (modIt == nextGraph->instances.end() || !modIt->second)
+            continue;
+        const int routeStart = static_cast<int>(nextGraph->flatRoutes.size());
+        const QList<int> &destRoutes = routesByDest.value(modId);
+        for (int ri : destRoutes) {
+            Route &r = nextGraph->routes[static_cast<size_t>(ri)];
+            const float *src = r.isFeedback ? r.feedbackDelay.data() : r.source;
+            nextGraph->flatRoutes.push_back({src, r.destination});
+        }
+        const int routeCount = static_cast<int>(nextGraph->flatRoutes.size()) - routeStart;
+        nextGraph->steps.push_back({modIt->second.get(), routeStart, routeCount});
+    }
+
+    // Build flat OutputSteps (preserving lastVolume for clickless per-sample volume ramping).
+    QHash<QString, double> prevOutVol;
+    if (!forceRecreate && m_graph) {
+        for (const OutputStep &os : m_graph->outputSteps) {
+            if (os.sink)
+                prevOutVol.insert(QString::number(reinterpret_cast<quintptr>(os.sink)), os.lastVolume);
+        }
+    }
+    for (const QString &outId : audioOutputIds) {
+        auto outIt = nextGraph->instances.find(outId);
+        if (outIt == nextGraph->instances.end() || !outIt->second)
+            continue;
+        DspModule *sink = outIt->second.get();
+        const int routeStart = static_cast<int>(nextGraph->flatRoutes.size());
+        const QList<int> &destRoutes = routesByDest.value(outId);
+        for (int ri : destRoutes) {
+            Route &r = nextGraph->routes[static_cast<size_t>(ri)];
+            const float *src = r.isFeedback ? r.feedbackDelay.data() : r.source;
+            nextGraph->flatRoutes.push_back({src, r.destination});
+        }
+        const int routeCount = static_cast<int>(nextGraph->flatRoutes.size()) - routeStart;
+        const double initVol = prevOutVol.value(
+            QString::number(reinterpret_cast<quintptr>(sink)),
+            clampVal(sink->param(QStringLiteral("volume")), 0.0, 1.0));
+        nextGraph->outputSteps.push_back({
+            sink,
+            routeStart,
+            routeCount,
+            sink->inputBuffer(QStringLiteral("L")),
+            sink->inputBuffer(QStringLiteral("R")),
+            initVol
+        });
+    }
+
+    for (Route &r : nextGraph->routes) {
+        if (r.isFeedback)
+            nextGraph->feedbackCommits.push_back({r.source, r.feedbackDelay.data()});
+    }
+
+    // Publish GUI lookup caches (read only on GUI thread).
+    m_guiGeneration = nextGraph->generation;
+    m_guiSlotByModule = nextGraph->slotByModuleId;
+    m_guiParamSlot = nextGraph->paramSlotByName;
+    m_guiProcessOrder = nextGraph->order;
+
     m_graph = std::move(nextGraph);
+    if (forceRecreate)
+        m_blockReadPos = m_blockSize;
     return true;
 }
 
 void RackEngine::setParam(const QString &moduleId, const QString &paramId, double value) {
-    QMutexLocker locker(&m_mutex);
-    if (!m_graph)
+    // 100% lock-free SPSC push from GUI thread to RT audio thread!
+    const auto modIt = m_guiSlotByModule.constFind(moduleId);
+    const auto paramIt = m_guiParamSlot.constFind(paramId);
+    if (modIt == m_guiSlotByModule.constEnd() || paramIt == m_guiParamSlot.constEnd())
         return;
-    auto it = m_graph->instances.find(moduleId);
-    if (it != m_graph->instances.end() && it->second)
-        it->second->setParam(paramId, value);
+
+    const uint32_t w = m_paramWrite.load(std::memory_order_relaxed);
+    const uint32_t r = m_paramRead.load(std::memory_order_acquire);
+    if (static_cast<uint32_t>(w - r) < kParamQueueCap) {
+        m_paramQueue[w & kParamQueueMask] = {m_guiGeneration, modIt.value(), paramIt.value(), value};
+        m_paramWrite.store(w + 1, std::memory_order_release);
+    }
+}
+
+void RackEngine::drainParamQueue(Graph *graph) {
+    if (!graph)
+        return;
+    uint32_t r = m_paramRead.load(std::memory_order_relaxed);
+    const uint32_t w = m_paramWrite.load(std::memory_order_acquire);
+    while (r != w) {
+        const ParamCmd &cmd = m_paramQueue[r & kParamQueueMask];
+        if (cmd.gen == graph->generation
+            && cmd.modSlot >= 0 && cmd.modSlot < static_cast<int>(graph->moduleSlots.size())
+            && cmd.paramSlot >= 0 && cmd.paramSlot < static_cast<int>(graph->internedParams.size())) {
+            graph->moduleSlots[static_cast<size_t>(cmd.modSlot)]->setParam(
+                graph->internedParams[static_cast<size_t>(cmd.paramSlot)], cmd.value);
+        }
+        ++r;
+    }
+    m_paramRead.store(r, std::memory_order_release);
 }
 
 void RackEngine::resetAll() {
-    QMutexLocker locker(&m_mutex);
-    if (!m_graph)
-        return;
-    for (auto &entry : m_graph->instances) {
-        if (entry.second)
-            entry.second->reset();
+    QMutexLocker locker(&m_swapMutex);
+    if (m_graph) {
+        for (auto &entry : m_graph->instances) {
+            if (entry.second)
+                entry.second->reset();
+        }
+        for (Route &r : m_graph->routes) {
+            if (r.isFeedback)
+                std::fill(r.feedbackDelay.begin(), r.feedbackDelay.end(), 0.0f);
+        }
+        for (size_t i = 0; i < m_graph->ledSlots.size(); ++i)
+            m_graph->ledValues[i].store(0.0, std::memory_order_relaxed);
     }
-    for (Route &r : m_graph->routes) {
-        if (r.isFeedback)
-            std::fill(r.feedbackDelay.begin(), r.feedbackDelay.end(), 0.0f);
-    }
-    std::fill(m_mixL.begin(), m_mixL.end(), 0.0f);
-    std::fill(m_mixR.begin(), m_mixR.end(), 0.0f);
+    std::fill(m_mixL.begin(), m_mixL.end(), 0.0);
+    std::fill(m_mixR.begin(), m_mixR.end(), 0.0);
     m_blockReadPos = m_blockSize;
     m_peakL = 0.0;
     m_peakR = 0.0;
-    m_wave.fill(0.0f);
+    m_pubPeakL.store(0.0, std::memory_order_relaxed);
+    m_pubPeakR.store(0.0, std::memory_order_relaxed);
+    m_waveBuffers[0].fill(0.0f);
+    m_waveBuffers[1].fill(0.0f);
 }
 
-void RackEngine::processBlock() {
-    std::fill(m_mixL.begin(), m_mixL.end(), 0.0f);
-    std::fill(m_mixR.begin(), m_mixR.end(), 0.0f);
+void RackEngine::processBlock(Graph *graph) {
+    std::fill(m_mixL.begin(), m_mixL.end(), 0.0);
+    std::fill(m_mixR.begin(), m_mixR.end(), 0.0);
 
-    if (!m_graph)
+    if (!graph)
         return;
+
+    // Drain any lock-free GUI parameter changes before processing this block.
+    drainParamQueue(graph);
 
     if (m_midi)
         m_midi->beginBlock();
 
-    for (const QString &modId : m_graph->order) {
-        if (m_graph->audioOutputSet.contains(modId))
-            continue;
-        auto modIt = m_graph->instances.find(modId);
-        if (modIt == m_graph->instances.end() || !modIt->second)
-            continue;
-        DspModule *mod = modIt->second.get();
+    const size_t blockBytes = static_cast<size_t>(m_blockSize) * sizeof(float);
 
-        const QList<int> &destRoutes = m_graph->routesByDest.value(modId);
-        for (int ri : destRoutes) {
-            const Route &route = m_graph->routes[static_cast<size_t>(ri)];
-            const float *src = route.isFeedback ? route.feedbackDelay.data() : route.source;
-            std::memcpy(route.destination, src, static_cast<size_t>(m_blockSize) * sizeof(float));
+    // Flat linear step execution (zero QHash/map lookups, zero allocations).
+    for (const Step &step : graph->steps) {
+        const int end = step.routeStart + step.routeCount;
+        for (int ri = step.routeStart; ri < end; ++ri) {
+            const FlatRoute &fr = graph->flatRoutes[static_cast<size_t>(ri)];
+            std::memcpy(fr.dst, fr.src, blockBytes);
         }
-
-        mod->process();
+        step.mod->process();
     }
 
-    double peakL = 0.0;
-    double peakR = 0.0;
-    for (const QString &outId : m_graph->audioOutputs) {
-        auto outIt = m_graph->instances.find(outId);
-        if (outIt == m_graph->instances.end() || !outIt->second)
-            continue;
-        DspModule *sink = outIt->second.get();
-        const QList<int> &destRoutes = m_graph->routesByDest.value(outId);
-        for (int ri : destRoutes) {
-            const Route &route = m_graph->routes[static_cast<size_t>(ri)];
-            const float *src = route.isFeedback ? route.feedbackDelay.data() : route.source;
-            std::memcpy(route.destination, src, static_cast<size_t>(m_blockSize) * sizeof(float));
+    // Master stereo bus summing in 64-bit double precision with per-sample OUT volume ramp.
+    const double invBlock = m_blockSize > 0 ? (1.0 / static_cast<double>(m_blockSize)) : 0.0;
+    for (OutputStep &out : graph->outputSteps) {
+        const int end = out.routeStart + out.routeCount;
+        for (int ri = out.routeStart; ri < end; ++ri) {
+            const FlatRoute &fr = graph->flatRoutes[static_cast<size_t>(ri)];
+            std::memcpy(fr.dst, fr.src, blockBytes);
         }
-        sink->process();
+        out.sink->process();
 
-        const double vol = clampVal(sink->param(QStringLiteral("volume")), 0.0, 1.0);
-        const float *inL = sink->inputBuffer(QStringLiteral("L"));
-        const float *inR = sink->inputBuffer(QStringLiteral("R"));
+        const double targetVol = clampVal(out.sink->param(QStringLiteral("volume")), 0.0, 1.0);
+        const double startVol = out.lastVolume;
+        const double volStep = (targetVol - startVol) * invBlock;
+        double curVol = startVol;
+
         for (int i = 0; i < m_blockSize; ++i) {
-            double l = inL && std::isfinite(inL[i]) ? static_cast<double>(inL[i]) : 0.0;
-            double r = inR && std::isfinite(inR[i]) ? static_cast<double>(inR[i]) : 0.0;
-            m_mixL[static_cast<size_t>(i)] += static_cast<float>((l / 5.0) * vol);
-            m_mixR[static_cast<size_t>(i)] += static_cast<float>((r / 5.0) * vol);
+            if (volStep != 0.0)
+                curVol = startVol + volStep * static_cast<double>(i + 1);
+            const double l = (out.inL && std::isfinite(out.inL[i])) ? static_cast<double>(out.inL[i]) : 0.0;
+            const double r = (out.inR && std::isfinite(out.inR[i])) ? static_cast<double>(out.inR[i]) : 0.0;
+            const double scale = curVol * 0.2; // ±5 V -> ±1.0 full-scale
+            m_mixL[static_cast<size_t>(i)] += l * scale;
+            m_mixR[static_cast<size_t>(i)] += r * scale;
         }
+        out.lastVolume = targetVol;
     }
 
-    for (Route &route : m_graph->routes) {
-        if (route.isFeedback) {
-            std::memcpy(route.feedbackDelay.data(), route.source,
-                        static_cast<size_t>(m_blockSize) * sizeof(float));
-        }
-    }
+    // Commit 1-block feedback delay buffers.
+    for (const FeedbackCommit &fc : graph->feedbackCommits)
+        std::memcpy(fc.dst, fc.src, blockBytes);
 
     if (m_midi)
         m_midi->endBlock();
 
+    // Transparent soft-knee headroom protection (linear below 0.98, soft saturation above) + peak metering.
+    double peakL = 0.0;
+    double peakR = 0.0;
     for (int i = 0; i < m_blockSize; ++i) {
-        float l = std::clamp(m_mixL[static_cast<size_t>(i)], -1.0f, 1.0f);
-        float r = std::clamp(m_mixR[static_cast<size_t>(i)], -1.0f, 1.0f);
+        const double l = softLimitVoltage(m_mixL[static_cast<size_t>(i)], 1.0, 0.98);
+        const double r = softLimitVoltage(m_mixR[static_cast<size_t>(i)], 1.0, 0.98);
         m_mixL[static_cast<size_t>(i)] = l;
         m_mixR[static_cast<size_t>(i)] = r;
-        peakL = std::max(peakL, static_cast<double>(std::abs(l)));
-        peakR = std::max(peakR, static_cast<double>(std::abs(r)));
+        peakL = std::max(peakL, std::abs(l));
+        peakR = std::max(peakR, std::abs(r));
     }
-    m_peakL = std::max(peakL, m_peakL * 0.75);
-    m_peakR = std::max(peakR, m_peakR * 0.75);
+    m_peakL = std::max(peakL, m_peakL * 0.80);
+    m_peakR = std::max(peakR, m_peakR * 0.80);
 
-    const int step = std::max(1, m_blockSize / static_cast<int>(m_wave.size()));
-    for (size_t i = 0; i < m_wave.size(); ++i) {
-        int idx = std::min(m_blockSize - 1, static_cast<int>(i) * step);
-        m_wave[i] = 0.5f * (m_mixL[static_cast<size_t>(idx)] + m_mixR[static_cast<size_t>(idx)]);
+    // Publish lock-free telemetry (double-buffered scope + atomic peaks & LEDs).
+    m_pubPeakL.store(m_peakL, std::memory_order_relaxed);
+    m_pubPeakR.store(m_peakR, std::memory_order_relaxed);
+
+    const int writeIdx = 1 - m_pubWaveIdx.load(std::memory_order_relaxed);
+    auto &wave = m_waveBuffers[static_cast<size_t>(writeIdx)];
+    for (size_t i = 0; i < wave.size(); ++i) {
+        const size_t srcIdx = (i * static_cast<size_t>(m_blockSize)) / wave.size();
+        wave[i] = static_cast<float>(0.5 * (m_mixL[srcIdx] + m_mixR[srcIdx]));
+    }
+    m_pubWaveIdx.store(writeIdx, std::memory_order_release);
+
+    for (size_t i = 0; i < graph->ledSlots.size(); ++i) {
+        const LedSlot &slot = graph->ledSlots[i];
+        graph->ledValues[i].store(slot.mod->ledValue(slot.ledId), std::memory_order_relaxed);
     }
 }
 
 void RackEngine::renderInterleaved(float *outStereo, int frameCount) {
-    QMutexLocker locker(&m_mutex);
+    if (!outStereo || frameCount <= 0)
+        return;
+
+    // Non-blocking tryLock ensures PipeWire's RT thread can NEVER stall/priority-invert.
+    if (!m_swapMutex.tryLock()) {
+        std::memset(outStereo, 0, static_cast<size_t>(frameCount) * 2 * sizeof(float));
+        return;
+    }
+
+    Graph *graph = m_graph.get();
     int written = 0;
     while (written < frameCount) {
         if (m_blockReadPos >= m_blockSize) {
-            processBlock();
+            processBlock(graph);
             m_blockReadPos = 0;
         }
-        int avail = m_blockSize - m_blockReadPos;
-        int chunk = std::min(avail, frameCount - written);
+        const int avail = m_blockSize - m_blockReadPos;
+        const int chunk = std::min(avail, frameCount - written);
         for (int i = 0; i < chunk; ++i) {
-            outStereo[(written + i) * 2] = m_mixL[static_cast<size_t>(m_blockReadPos + i)];
-            outStereo[(written + i) * 2 + 1] = m_mixR[static_cast<size_t>(m_blockReadPos + i)];
+            outStereo[(written + i) * 2] = static_cast<float>(m_mixL[static_cast<size_t>(m_blockReadPos + i)]);
+            outStereo[(written + i) * 2 + 1] = static_cast<float>(m_mixR[static_cast<size_t>(m_blockReadPos + i)]);
         }
         m_blockReadPos += chunk;
         written += chunk;
     }
+
+    m_swapMutex.unlock();
 }
 
 TelemetrySnapshot RackEngine::telemetry() const {
-    QMutexLocker locker(&m_mutex);
+    // Runs on the GUI thread; reads atomic peaks, double-buffered scope, and atomic LEDs.
+    // Note: m_graph is only mutated on the GUI thread (inside applyTopology), so reading
+    // m_graph->ledSlots here requires NO lock at all!
     TelemetrySnapshot snap;
-    snap.masterPeakL = m_peakL;
-    snap.masterPeakR = m_peakR;
-    snap.masterWave = m_wave;
-    if (!m_graph)
-        return snap;
-    for (const auto &entry : m_graph->instances) {
-        if (!entry.second)
-            continue;
-        QHash<QString, double> modLeds = entry.second->leds();
-        if (!modLeds.isEmpty())
-            snap.leds.insert(entry.first, modLeds);
+    snap.masterPeakL = m_pubPeakL.load(std::memory_order_relaxed);
+    snap.masterPeakR = m_pubPeakR.load(std::memory_order_relaxed);
+    const int waveIdx = m_pubWaveIdx.load(std::memory_order_acquire);
+    snap.masterWave = m_waveBuffers[static_cast<size_t>(waveIdx)];
+    if (m_graph && m_graph->ledValues) {
+        for (size_t i = 0; i < m_graph->ledSlots.size(); ++i) {
+            const LedSlot &slot = m_graph->ledSlots[i];
+            snap.leds[slot.modId].insert(slot.ledId, m_graph->ledValues[i].load(std::memory_order_relaxed));
+        }
     }
     return snap;
 }
 
 QStringList RackEngine::processOrder() const {
-    QMutexLocker locker(&m_mutex);
-    return m_graph ? m_graph->order : QStringList();
+    return m_guiProcessOrder;
 }
 
 } // namespace eurorack

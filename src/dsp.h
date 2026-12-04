@@ -10,6 +10,8 @@
 #include <QStringList>
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <vector>
@@ -51,17 +53,27 @@ struct TelemetrySnapshot {
     std::array<float, 128> masterWave{};
 };
 
-// Audio-thread + UI-thread safe rack signal processor backed by a PluginRegistry.
+// Studio-grade real-time rack signal processor backed by a PluginRegistry.
+// - Zero locks and zero allocations during continuous playback, knob dragging, MIDI,
+//   and 30 fps telemetry snapshots.
+// - Pre-compiled flat execution steps & route tables (no QHash lookups in processBlock).
+// - Lock-free SPSC parameter queue (GUI -> RT audio thread).
+// - Double-precision stereo master bus with per-sample OUT volume ramping and
+//   transparent soft-knee headroom protection.
 class RackEngine {
 public:
     explicit RackEngine(PluginRegistry *registry, MidiService *midi = nullptr,
-                        int sampleRate = 44100, int blockSize = kBlockSize);
+                        int sampleRate = static_cast<int>(kDefaultSampleRate),
+                        int blockSize = kBlockSize);
 
-    bool applyTopology(const RackTopology &topology, QString *error = nullptr);
+    bool applyTopology(const RackTopology &topology, QString *error = nullptr,
+                       bool forceRecreate = false);
+    bool setSampleRate(int sampleRate, const RackTopology &topology, QString *error = nullptr);
     void setParam(const QString &moduleId, const QString &paramId, double value);
     void resetAll();
 
     // Renders `frameCount` interleaved stereo float samples (L, R) in [-1, 1].
+    // Real-time safe: never blocks on GUI parameter edits or telemetry reads.
     void renderInterleaved(float *outStereo, int frameCount);
 
     TelemetrySnapshot telemetry() const;
@@ -81,33 +93,106 @@ private:
         bool isFeedback = false;
     };
 
-    struct Graph {
-        std::map<QString, std::unique_ptr<DspModule>> instances;
-        QStringList order;
-        QStringList audioOutputs;
-        QSet<QString> audioOutputSet;
-        std::vector<Route> routes;
-        QHash<QString, QList<int>> routesByDest;
+    struct FlatRoute {
+        const float *src = nullptr;
+        float *dst = nullptr;
     };
 
-    void processBlock();
+    struct Step {
+        DspModule *mod = nullptr;
+        int routeStart = 0;
+        int routeCount = 0;
+    };
+
+    struct OutputStep {
+        DspModule *sink = nullptr;
+        int routeStart = 0;
+        int routeCount = 0;
+        const float *inL = nullptr;
+        const float *inR = nullptr;
+        double lastVolume = 0.8;
+    };
+
+    struct FeedbackCommit {
+        const float *src = nullptr;
+        float *dst = nullptr;
+    };
+
+    struct LedSlot {
+        DspModule *mod = nullptr;
+        QString modId;
+        QString ledId;
+    };
+
+    struct ParamCmd {
+        uint32_t gen = 0;
+        int modSlot = -1;
+        int paramSlot = -1;
+        double value = 0.0;
+    };
+
+    struct Graph {
+        uint32_t generation = 0;
+        std::map<QString, std::unique_ptr<DspModule>> instances;
+        std::vector<DspModule *> moduleSlots;
+        QHash<QString, int> slotByModuleId;
+        std::vector<QString> internedParams;
+        QHash<QString, int> paramSlotByName;
+        QStringList order;
+        QSet<QString> audioOutputSet;
+        std::vector<Route> routes;
+
+        // Flat RT-safe execution tables (contiguous, zero hashing).
+        std::vector<FlatRoute> flatRoutes;
+        std::vector<Step> steps;
+        std::vector<OutputStep> outputSteps;
+        std::vector<FeedbackCommit> feedbackCommits;
+
+        // Wait-free LED snapshot table (audio writes atomics, GUI reads atomics).
+        std::vector<LedSlot> ledSlots;
+        std::unique_ptr<std::atomic<double>[]> ledValues;
+    };
+
+    void drainParamQueue(Graph *graph);
+    void processBlock(Graph *graph);
 
     PluginRegistry *m_registry = nullptr;
     MidiService *m_midi = nullptr;
     int m_sampleRate;
     int m_blockSize;
-    std::unique_ptr<Graph> m_graph;
-    mutable QMutex m_mutex;
+    uint32_t m_generation = 0;
 
-    std::vector<float> m_mixL;
-    std::vector<float> m_mixR;
+    std::unique_ptr<Graph> m_graph;
+    mutable QMutex m_swapMutex; // Only locked during structural topology swaps, never by setParam/telemetry.
+
+    // GUI-thread immutable lookup copies updated only on GUI thread under swap.
+    uint32_t m_guiGeneration = 0;
+    QHash<QString, int> m_guiSlotByModule;
+    QHash<QString, int> m_guiParamSlot;
+    QStringList m_guiProcessOrder;
+
+    // Lock-free SPSC parameter queue (GUI thread -> RT audio thread).
+    static constexpr uint32_t kParamQueueCap = 1024;
+    static constexpr uint32_t kParamQueueMask = kParamQueueCap - 1;
+    std::array<ParamCmd, kParamQueueCap> m_paramQueue{};
+    std::atomic<uint32_t> m_paramWrite{0};
+    std::atomic<uint32_t> m_paramRead{0};
+
+    // Double-precision stereo master bus (audio thread only).
+    std::vector<double> m_mixL;
+    std::vector<double> m_mixR;
     int m_blockReadPos = kBlockSize;
     double m_peakL = 0.0;
     double m_peakR = 0.0;
-    std::array<float, 128> m_wave{};
+
+    // Lock-free double-buffered telemetry (audio writes, GUI reads without locking).
+    std::atomic<double> m_pubPeakL{0.0};
+    std::atomic<double> m_pubPeakR{0.0};
+    std::array<std::array<float, 128>, 2> m_waveBuffers{};
+    std::atomic<int> m_pubWaveIdx{0};
 };
 
-// Core plugin registration helper (clk, seq, vco, vcf, adsr, vca, out).
+// Core plugin registration helper (midi-cv, clk, seq, vco, vcf, adsr, vca, out).
 PluginManifest corePluginManifest();
 bool registerCorePlugin(PluginRegistry &registry, QString *error = nullptr);
 

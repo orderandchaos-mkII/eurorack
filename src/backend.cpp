@@ -1,8 +1,6 @@
 #include "backend.h"
 #include "patchscript.h"
 
-#include <QAudioDevice>
-#include <QAudioFormat>
 #include <QClipboard>
 #include <QDir>
 #include <QFile>
@@ -11,42 +9,12 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QMediaDevices>
 #include <QSaveFile>
 #include <QStandardPaths>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-
-class RackAudioDevice : public QIODevice {
-public:
-    explicit RackAudioDevice(eurorack::RackEngine *engine, QObject *parent = nullptr)
-        : QIODevice(parent), m_engine(engine) {}
-
-    bool isSequential() const override { return true; }
-
-    qint64 bytesAvailable() const override {
-        return static_cast<qint64>(eurorack::kBlockSize) * 2 * sizeof(float) + QIODevice::bytesAvailable();
-    }
-
-protected:
-    qint64 readData(char *data, qint64 maxlen) override {
-        if (!m_engine || maxlen <= 0)
-            return 0;
-        constexpr qint64 bytesPerFrame = 2 * static_cast<qint64>(sizeof(float));
-        const int frames = static_cast<int>(maxlen / bytesPerFrame);
-        if (frames <= 0)
-            return 0;
-        m_engine->renderInterleaved(reinterpret_cast<float *>(data), frames);
-        return static_cast<qint64>(frames) * bytesPerFrame;
-    }
-
-    qint64 writeData(const char *, qint64) override { return -1; }
-
-private:
-    eurorack::RackEngine *m_engine = nullptr;
-};
 
 namespace {
 
@@ -103,9 +71,10 @@ eurorack::CableConnection makeCable(const QString &fromMod, const QString &fromP
 
 Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent)
     : QObject(parent),
-      m_registry(44100, eurorack::kBlockSize, this),
+      m_registry(static_cast<int>(eurorack::kDefaultSampleRate), eurorack::kBlockSize, this),
       m_midi(loadUserPlugins, this),
-      m_engine(&m_registry, &m_midi, 44100, eurorack::kBlockSize),
+      m_engine(&m_registry, &m_midi, static_cast<int>(eurorack::kDefaultSampleRate), eurorack::kBlockSize),
+      m_audio(&m_engine),
       m_filePicker(filePicker) {
     QString coreError;
     eurorack::registerCorePlugin(m_registry, &coreError);
@@ -121,7 +90,6 @@ Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent)
     connect(&m_registry, &eurorack::PluginRegistry::pluginRegistered, this, &Backend::catalogChanged);
     connect(&m_registry, &eurorack::PluginRegistry::pluginUnregistered, this, &Backend::catalogChanged);
     connect(this, &Backend::rackChanged, this, &Backend::patchCodeChanged);
-    connect(this, &Backend::paramsChanged, this, &Backend::patchCodeChanged);
     connect(&m_midi, &eurorack::MidiService::controlChangeReceived, this, &Backend::handleMidiControlChange);
     connect(&m_midi, &eurorack::MidiService::noteActivity, this, &Backend::handleMidiNoteActivity);
     connect(&m_midi, &eurorack::MidiService::connectionChanged, this, &Backend::midiChanged);
@@ -528,10 +496,386 @@ void Backend::removeRackRow() {
 }
 
 void Backend::setSelectedModuleId(const QString &moduleId) {
-    if (m_selectedModuleId == moduleId)
+    QStringList nextIds;
+    if (!moduleId.isEmpty())
+        nextIds.append(moduleId);
+    if (m_selectedModuleId == moduleId && m_selectedModuleIds == nextIds)
         return;
     m_selectedModuleId = moduleId;
+    m_selectedModuleIds = nextIds;
+    m_selectionAnchorId = moduleId;
+    if (!moduleId.isEmpty()) {
+        for (const eurorack::ModulePlacement &m : m_topology.modules) {
+            if (m.id == moduleId) {
+                m_activePasteRow = m.row;
+                break;
+            }
+        }
+    }
     emit selectionChanged();
+}
+
+void Backend::setActivePasteRow(int row) {
+    const int clamped = std::clamp(row, 1, std::max(1, m_rowCount));
+    if (m_activePasteRow == clamped)
+        return;
+    m_activePasteRow = clamped;
+    emit selectionChanged();
+}
+
+void Backend::selectModule(const QString &moduleId, bool shiftHeld, bool ctrlHeld) {
+    if (moduleId.isEmpty()) {
+        clearSelection();
+        return;
+    }
+
+    // Build rack-ordered list of module IDs (row asc, index asc) for Shift-click ranges.
+    QList<eurorack::ModulePlacement> ordered = m_topology.modules;
+    std::sort(ordered.begin(), ordered.end(), [](const eurorack::ModulePlacement &a,
+                                                 const eurorack::ModulePlacement &b) {
+        if (a.row != b.row)
+            return a.row < b.row;
+        if (a.index != b.index)
+            return a.index < b.index;
+        return a.id < b.id;
+    });
+    QStringList orderedIds;
+    int clickedRow = 1;
+    bool exists = false;
+    for (const eurorack::ModulePlacement &m : ordered) {
+        orderedIds.append(m.id);
+        if (m.id == moduleId) {
+            clickedRow = m.row;
+            exists = true;
+        }
+    }
+    if (!exists)
+        return;
+
+    if (shiftHeld && !m_selectionAnchorId.isEmpty() && orderedIds.contains(m_selectionAnchorId)) {
+        const int start = static_cast<int>(orderedIds.indexOf(m_selectionAnchorId));
+        const int end = static_cast<int>(orderedIds.indexOf(moduleId));
+        const int lo = std::min(start, end);
+        const int hi = std::max(start, end);
+        QStringList next = ctrlHeld ? m_selectedModuleIds : QStringList{};
+        for (int i = lo; i <= hi; ++i) {
+            if (!next.contains(orderedIds[i]))
+                next.append(orderedIds[i]);
+        }
+        m_selectedModuleIds = next;
+        m_selectedModuleId = moduleId;
+    } else if (ctrlHeld) {
+        if (m_selectedModuleIds.contains(moduleId)) {
+            m_selectedModuleIds.removeAll(moduleId);
+            if (m_selectionAnchorId == moduleId)
+                m_selectionAnchorId = m_selectedModuleIds.isEmpty() ? QString() : m_selectedModuleIds.last();
+            m_selectedModuleId = m_selectedModuleIds.isEmpty() ? QString() : m_selectedModuleIds.last();
+        } else {
+            m_selectedModuleIds.append(moduleId);
+            m_selectionAnchorId = moduleId;
+            m_selectedModuleId = moduleId;
+        }
+    } else {
+        m_selectedModuleIds = {moduleId};
+        m_selectionAnchorId = moduleId;
+        m_selectedModuleId = moduleId;
+    }
+
+    m_activePasteRow = clickedRow;
+    emit selectionChanged();
+}
+
+void Backend::clearSelection(int targetRow) {
+    const int nextRow = targetRow > 0 ? std::clamp(targetRow, 1, std::max(1, m_rowCount)) : m_activePasteRow;
+    if (m_selectedModuleIds.isEmpty() && m_selectedModuleId.isEmpty() && m_activePasteRow == nextRow)
+        return;
+    m_selectedModuleIds.clear();
+    m_selectedModuleId.clear();
+    m_selectionAnchorId.clear();
+    m_activePasteRow = nextRow;
+    emit selectionChanged();
+}
+
+bool Backend::removeSelectedModules() {
+    if (m_selectedModuleIds.isEmpty()) {
+        if (!m_selectedModuleId.isEmpty())
+            return removeModule(m_selectedModuleId);
+        return false;
+    }
+    if (m_selectedModuleIds.size() == 1)
+        return removeModule(m_selectedModuleIds.first());
+
+    const QSet<QString> toRemove(m_selectedModuleIds.begin(), m_selectedModuleIds.end());
+    eurorack::RackTopology next = m_topology;
+    next.modules.removeIf([&](const eurorack::ModulePlacement &m) { return toRemove.contains(m.id); });
+    next.cables.removeIf([&](const eurorack::CableConnection &c) {
+        return toRemove.contains(c.fromModule) || toRemove.contains(c.toModule);
+    });
+    for (auto it = next.midiMappings.begin(); it != next.midiMappings.end();) {
+        if (toRemove.contains(it.value().moduleId))
+            it = next.midiMappings.erase(it);
+        else
+            ++it;
+    }
+    normalizeRowIndices(next);
+
+    QString err;
+    if (!m_engine.applyTopology(next, &err)) {
+        setError(err);
+        return false;
+    }
+    m_topology = next;
+    rebuildModuleParamsCache();
+    clearError();
+    clearSelection();
+    pushHistorySnapshot();
+    emit rackChanged();
+    emit paramsChanged();
+    emit midiChanged();
+    updateDirtyState();
+    return true;
+}
+
+bool Backend::copySelectedModules() {
+    if (m_selectedModuleIds.isEmpty())
+        return false;
+
+    const QSet<QString> sel(m_selectedModuleIds.begin(), m_selectedModuleIds.end());
+    QList<eurorack::ModulePlacement> picked;
+    for (const eurorack::ModulePlacement &m : m_topology.modules) {
+        if (sel.contains(m.id))
+            picked.append(m);
+    }
+    if (picked.isEmpty())
+        return false;
+
+    std::sort(picked.begin(), picked.end(), [](const eurorack::ModulePlacement &a,
+                                               const eurorack::ModulePlacement &b) {
+        if (a.row != b.row)
+            return a.row < b.row;
+        if (a.index != b.index)
+            return a.index < b.index;
+        return a.id < b.id;
+    });
+
+    QJsonArray modsArr;
+    QJsonObject paramsObj;
+    for (const eurorack::ModulePlacement &m : picked) {
+        QJsonObject obj;
+        obj.insert(QStringLiteral("id"), m.id);
+        obj.insert(QStringLiteral("type"), m.type);
+        obj.insert(QStringLiteral("row"), m.row);
+        obj.insert(QStringLiteral("index"), m.index);
+        modsArr.append(obj);
+
+        QJsonObject mp;
+        for (auto it = m.params.constBegin(); it != m.params.constEnd(); ++it)
+            mp.insert(it.key(), it.value());
+        paramsObj.insert(m.id, mp);
+    }
+
+    QJsonArray cablesArr;
+    for (const eurorack::CableConnection &c : m_topology.cables) {
+        if (sel.contains(c.fromModule) && sel.contains(c.toModule)) {
+            QJsonObject obj;
+            obj.insert(QStringLiteral("fromModule"), c.fromModule);
+            obj.insert(QStringLiteral("fromPort"), c.fromPort);
+            obj.insert(QStringLiteral("toModule"), c.toModule);
+            obj.insert(QStringLiteral("toPort"), c.toPort);
+            cablesArr.append(obj);
+        }
+    }
+
+    QJsonObject patchObj;
+    patchObj.insert(QStringLiteral("modules"), modsArr);
+    patchObj.insert(QStringLiteral("cables"), cablesArr);
+    patchObj.insert(QStringLiteral("params"), paramsObj);
+
+    QJsonObject envelope;
+    envelope.insert(QStringLiteral("schema"), QStringLiteral("eurorack-js/module-selection"));
+    envelope.insert(QStringLiteral("version"), 1);
+    envelope.insert(QStringLiteral("patch"), patchObj);
+
+    if (QClipboard *cb = QGuiApplication::clipboard())
+        cb->setText(QString::fromUtf8(QJsonDocument(envelope).toJson(QJsonDocument::Compact)));
+    setStatus(tr("Copied %Ln modules.", "", static_cast<int>(picked.size())));
+    return true;
+}
+
+bool Backend::pasteModules() {
+    QClipboard *cb = QGuiApplication::clipboard();
+    if (!cb)
+        return false;
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(cb->text().toUtf8(), &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject())
+        return false;
+    const QJsonObject root = doc.object();
+    if (root.value(QStringLiteral("schema")).toString() != QStringLiteral("eurorack-js/module-selection")
+        || root.value(QStringLiteral("version")).toInt() != 1) {
+        return false;
+    }
+
+    const QJsonObject patchObj = root.value(QStringLiteral("patch")).toObject();
+    const QJsonArray modsArr = patchObj.value(QStringLiteral("modules")).toArray();
+    if (modsArr.isEmpty())
+        return false;
+
+    const QJsonObject paramsObj = patchObj.value(QStringLiteral("params")).toObject();
+    const QJsonArray cablesArr = patchObj.value(QStringLiteral("cables")).toArray();
+
+    eurorack::RackTopology next = m_topology;
+    normalizeRowIndices(next);
+
+    // Determine target row & insertion index (right after the last selected module, or activePasteRow).
+    int targetRow = std::clamp(m_activePasteRow, 1, std::max(1, m_rowCount));
+    int insertIndex = -1;
+    if (!m_selectedModuleIds.isEmpty()) {
+        const QSet<QString> sel(m_selectedModuleIds.begin(), m_selectedModuleIds.end());
+        for (int r = 1; r <= m_rowCount; ++r) {
+            int maxIdx = -1;
+            for (const eurorack::ModulePlacement &m : next.modules) {
+                if (m.row == r && sel.contains(m.id))
+                    maxIdx = std::max(maxIdx, m.index);
+            }
+            if (maxIdx >= 0) {
+                targetRow = r;
+                insertIndex = maxIdx + 1;
+                break;
+            }
+        }
+    }
+
+    QSet<QString> existingIds;
+    for (const eurorack::ModulePlacement &m : next.modules)
+        existingIds.insert(m.id);
+
+    auto nextUniqueId = [&](const QString &typeId) {
+        int n = 1;
+        while (true) {
+            QString candidate = QStringLiteral("%1_%2").arg(typeId).arg(n++);
+            if (!existingIds.contains(candidate)) {
+                existingIds.insert(candidate);
+                return candidate;
+            }
+        }
+    };
+
+    auto rowHp = [&](int r) {
+        int hp = 0;
+        for (const eurorack::ModulePlacement &m : next.modules) {
+            if (m.row == r) {
+                if (const eurorack::ModuleDefinition *d = m_registry.moduleDefinition(m.type))
+                    hp += d->hp;
+            }
+        }
+        return hp;
+    };
+
+    QHash<QString, QString> idRemap;
+    QStringList pastedIds;
+    int curRow = targetRow;
+
+    for (const QJsonValue &mv : modsArr) {
+        const QJsonObject mObj = mv.toObject();
+        const QString origId = mObj.value(QStringLiteral("id")).toString();
+        const QString type = mObj.value(QStringLiteral("type")).toString();
+        const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(type);
+        if (!def)
+            continue;
+
+        // Find a row starting from curRow with enough free HP (auto-expanding up to kMaxRackRows).
+        int placedRow = -1;
+        for (int r = curRow; r <= eurorack::kMaxRackRows; ++r) {
+            if (rowHp(r) + def->hp <= eurorack::kMaxHpPerRow) {
+                placedRow = r;
+                break;
+            }
+        }
+        if (placedRow < 0) {
+            setError(tr("Not enough rack space to paste all selected modules."));
+            return false;
+        }
+        if (placedRow != curRow) {
+            curRow = placedRow;
+            insertIndex = -1;
+        }
+        if (placedRow > m_rowCount)
+            m_rowCount = placedRow;
+
+        eurorack::ModulePlacement placement;
+        placement.id = nextUniqueId(type);
+        placement.type = type;
+        placement.row = placedRow;
+
+        // Default params + copied overrides
+        for (const eurorack::ControlDef &k : def->ui.knobs)
+            placement.params.insert(k.param, k.defaultValue);
+        for (const eurorack::ControlDef &s : def->ui.switches)
+            placement.params.insert(s.param, s.defaultValue);
+        for (const eurorack::ControlDef &b : def->ui.buttons)
+            placement.params.insert(b.param, b.defaultValue);
+        const QJsonObject savedP = paramsObj.value(origId).toObject();
+        for (auto it = savedP.constBegin(); it != savedP.constEnd(); ++it) {
+            if (it.value().isDouble())
+                placement.params.insert(it.key(), it.value().toDouble());
+        }
+
+        if (insertIndex >= 0) {
+            for (eurorack::ModulePlacement &existing : next.modules) {
+                if (existing.row == placedRow && existing.index >= insertIndex)
+                    existing.index += 1;
+            }
+            placement.index = insertIndex++;
+        } else {
+            int maxIdx = -1;
+            for (const eurorack::ModulePlacement &existing : next.modules) {
+                if (existing.row == placedRow)
+                    maxIdx = std::max(maxIdx, existing.index);
+            }
+            placement.index = maxIdx + 1;
+        }
+
+        next.modules.append(placement);
+        idRemap.insert(origId, placement.id);
+        pastedIds.append(placement.id);
+    }
+
+    if (pastedIds.isEmpty())
+        return false;
+
+    for (const QJsonValue &cv : cablesArr) {
+        const QJsonObject cObj = cv.toObject();
+        const QString fromOld = cObj.value(QStringLiteral("fromModule")).toString();
+        const QString toOld = cObj.value(QStringLiteral("toModule")).toString();
+        if (idRemap.contains(fromOld) && idRemap.contains(toOld)) {
+            next.cables.append({idRemap.value(fromOld),
+                                cObj.value(QStringLiteral("fromPort")).toString(),
+                                idRemap.value(toOld),
+                                cObj.value(QStringLiteral("toPort")).toString()});
+        }
+    }
+
+    normalizeRowIndices(next);
+    QString err;
+    if (!m_engine.applyTopology(next, &err)) {
+        setError(err);
+        return false;
+    }
+
+    m_topology = next;
+    rebuildModuleParamsCache();
+    clearError();
+    m_selectedModuleIds = pastedIds;
+    m_selectedModuleId = pastedIds.first();
+    m_selectionAnchorId = pastedIds.first();
+    m_activePasteRow = curRow;
+    pushHistorySnapshot();
+    emit rackChanged();
+    emit paramsChanged();
+    emit selectionChanged();
+    updateDirtyState();
+    return true;
 }
 
 void Backend::setCablesDimmed(bool dimmed) {
@@ -569,54 +913,22 @@ bool Backend::startAudio() {
     if (m_playing)
         return true;
 
-    const QAudioDevice outputDevice = QMediaDevices::defaultAudioOutput();
-    if (outputDevice.isNull()) {
-        setError(tr("No audio output device is available."));
-        return false;
-    }
-
-    QAudioFormat format;
-    format.setSampleRate(m_engine.sampleRate());
-    format.setChannelCount(2);
-    format.setSampleFormat(QAudioFormat::Float);
-    if (!outputDevice.isFormatSupported(format)) {
-        setError(tr("The audio output device does not support 44.1 kHz stereo float audio."));
-        return false;
-    }
-
-    m_audioDevice = std::make_unique<RackAudioDevice>(&m_engine);
-    if (!m_audioDevice->open(QIODevice::ReadOnly)) {
-        m_audioDevice.reset();
-        setError(tr("Could not open the rack audio stream."));
-        return false;
-    }
-
-    m_audioSink = std::make_unique<QAudioSink>(outputDevice, format);
-    m_audioSink->setBufferSize(eurorack::kBlockSize * 2 * static_cast<int>(sizeof(float)) * 4);
-    m_audioSink->start(m_audioDevice.get());
-
-    if (m_audioSink->error() != QAudio::NoError) {
-        stopAudio();
-        setError(tr("Failed to start audio output."));
+    QString err;
+    if (!m_audio.start(m_engine.sampleRate(), &err)) {
+        setError(err.isEmpty() ? tr("Failed to start audio output.") : err);
         return false;
     }
 
     clearError();
     m_playing = true;
     emit playingChanged();
+    emit audioConfigChanged();
     updateTelemetryTimer();
     return true;
 }
 
 void Backend::stopAudio() {
-    if (m_audioSink) {
-        m_audioSink->stop();
-        m_audioSink.reset();
-    }
-    if (m_audioDevice) {
-        m_audioDevice->close();
-        m_audioDevice.reset();
-    }
+    m_audio.stop();
     if (m_playing) {
         m_playing = false;
         emit playingChanged();
@@ -627,6 +939,28 @@ void Backend::stopAudio() {
     for (int i = 0; i < m_masterWave.size(); ++i)
         m_masterWave[i] = 0.0;
     emit telemetryChanged();
+}
+
+bool Backend::setSampleRate(int sampleRate) {
+    if (sampleRate == m_engine.sampleRate())
+        return true;
+    const bool wasPlaying = m_playing;
+    if (wasPlaying)
+        stopAudio();
+
+    QString err;
+    if (!m_engine.setSampleRate(sampleRate, m_topology, &err)) {
+        setError(err);
+        if (wasPlaying)
+            startAudio();
+        return false;
+    }
+
+    clearError();
+    emit audioConfigChanged();
+    if (wasPlaying)
+        return startAudio();
+    return true;
 }
 
 void Backend::resetRack() {
@@ -759,8 +1093,14 @@ bool Backend::removeModule(const QString &moduleId) {
     m_topology = next;
     rebuildModuleParamsCache();
     clearError();
-    if (m_selectedModuleId == moduleId)
-        setSelectedModuleId(m_topology.modules.isEmpty() ? QString() : m_topology.modules.first().id);
+    if (m_selectedModuleIds.contains(moduleId) || m_selectedModuleId == moduleId) {
+        m_selectedModuleIds.removeAll(moduleId);
+        if (m_selectedModuleId == moduleId)
+            m_selectedModuleId = m_selectedModuleIds.isEmpty() ? QString() : m_selectedModuleIds.last();
+        if (m_selectionAnchorId == moduleId)
+            m_selectionAnchorId = m_selectedModuleId;
+        emit selectionChanged();
+    }
     pushHistorySnapshot();
     emit rackChanged();
     emit paramsChanged();
@@ -1013,8 +1353,10 @@ bool Backend::setModuleParam(const QString &moduleId, const QString &paramId, do
         modMap.insert(paramId, value);
         m_moduleParams.insert(moduleId, modMap);
 
-        if (recordUndo)
+        if (recordUndo) {
             pushHistorySnapshot();
+            emit patchCodeChanged();
+        }
         emit paramsChanged();
         updateDirtyState();
         return true;
@@ -1024,6 +1366,7 @@ bool Backend::setModuleParam(const QString &moduleId, const QString &paramId, do
 
 void Backend::commitHistory() {
     pushHistorySnapshot();
+    emit patchCodeChanged();
 }
 
 void Backend::rebuildModuleParamsCache() {

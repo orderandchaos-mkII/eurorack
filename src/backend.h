@@ -1,7 +1,5 @@
 #pragma once
 
-#include <QAudioSink>
-#include <QIODevice>
 #include <QObject>
 #include <QTimer>
 #include <QVariantList>
@@ -9,11 +7,10 @@
 
 #include <memory>
 
+#include "audiobackend.h"
 #include "dsp.h"
 #include "filepicker.h"
 #include "midiservice.h"
-
-class RackAudioDevice;
 
 class Backend : public QObject {
     Q_OBJECT
@@ -27,6 +24,10 @@ class Backend : public QObject {
     Q_PROPERTY(double masterPeakR READ masterPeakR NOTIFY telemetryChanged)
     Q_PROPERTY(QVariantList masterWave READ masterWave NOTIFY telemetryChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
+    Q_PROPERTY(int sampleRate READ sampleRate NOTIFY audioConfigChanged)
+    Q_PROPERTY(QString audioBackendName READ audioBackendName NOTIFY audioConfigChanged)
+    Q_PROPERTY(int renderLoadPercent READ renderLoadPercent NOTIFY telemetryChanged)
+    Q_PROPERTY(int xrunCount READ xrunCount NOTIFY telemetryChanged)
     Q_PROPERTY(bool dirty READ dirty NOTIFY dirtyChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
@@ -36,6 +37,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY statusChanged)
     Q_PROPERTY(QVariantList factoryPatches READ factoryPatches CONSTANT)
     Q_PROPERTY(QString selectedModuleId READ selectedModuleId WRITE setSelectedModuleId NOTIFY selectionChanged)
+    Q_PROPERTY(QStringList selectedModuleIds READ selectedModuleIds NOTIFY selectionChanged)
+    Q_PROPERTY(int activePasteRow READ activePasteRow WRITE setActivePasteRow NOTIFY selectionChanged)
     Q_PROPERTY(bool cablesDimmed READ cablesDimmed WRITE setCablesDimmed NOTIFY cablesDimmedChanged)
     Q_PROPERTY(bool windowActive READ windowActive WRITE setWindowActive NOTIFY windowActiveChanged)
     Q_PROPERTY(int moduleCount READ moduleCount NOTIFY rackChanged)
@@ -73,6 +76,10 @@ public:
     double masterPeakR() const { return m_masterPeakR; }
     QVariantList masterWave() const { return m_masterWave; }
     bool playing() const { return m_playing; }
+    int sampleRate() const { return m_engine.sampleRate(); }
+    QString audioBackendName() const { return m_audio.backendName(); }
+    int renderLoadPercent() const { return m_audio.renderLoadPercent(); }
+    int xrunCount() const { return m_audio.xrunCount(); }
     bool dirty() const { return m_dirty; }
     bool canUndo() const { return m_historyIndex > 0; }
     bool canRedo() const { return m_historyIndex >= 0 && m_historyIndex + 1 < m_history.size(); }
@@ -84,6 +91,9 @@ public:
     QVariantList factoryPatches() const;
     QString selectedModuleId() const { return m_selectedModuleId; }
     void setSelectedModuleId(const QString &moduleId);
+    QStringList selectedModuleIds() const { return m_selectedModuleIds; }
+    int activePasteRow() const { return m_activePasteRow; }
+    void setActivePasteRow(int row);
     bool cablesDimmed() const { return m_cablesDimmed; }
     void setCablesDimmed(bool dimmed);
     bool windowActive() const { return m_windowActive; }
@@ -108,12 +118,18 @@ public:
     Q_INVOKABLE void togglePlayback();
     Q_INVOKABLE bool startAudio();
     Q_INVOKABLE void stopAudio();
+    Q_INVOKABLE bool setSampleRate(int sampleRate);
     Q_INVOKABLE void resetRack();
 
     Q_INVOKABLE void addRackRow();
     Q_INVOKABLE void removeRackRow();
     Q_INVOKABLE QString addModule(const QString &typeId, int row = 0);
     Q_INVOKABLE bool removeModule(const QString &moduleId);
+    Q_INVOKABLE void selectModule(const QString &moduleId, bool shiftHeld = false, bool ctrlHeld = false);
+    Q_INVOKABLE void clearSelection(int targetRow = 0);
+    Q_INVOKABLE bool removeSelectedModules();
+    Q_INVOKABLE bool copySelectedModules();
+    Q_INVOKABLE bool pasteModules();
     Q_INVOKABLE bool moveModule(const QString &moduleId, int delta);
     Q_INVOKABLE bool moveModuleToRow(const QString &moduleId, int targetRow);
     Q_INVOKABLE bool moveModuleTo(const QString &moduleId, int targetRow, int targetIndex);
@@ -165,6 +181,7 @@ signals:
     void patchCodeChanged();
     void telemetryChanged();
     void playingChanged();
+    void audioConfigChanged();
     void dirtyChanged();
     void historyChanged();
     void patchMetaChanged();
@@ -199,6 +216,7 @@ private:
     eurorack::PluginRegistry m_registry;
     eurorack::MidiService m_midi;
     eurorack::RackEngine m_engine;
+    eurorack::AudioOutputBackend m_audio;
     FilePicker *m_filePicker = nullptr;
 
     eurorack::RackTopology m_topology;
@@ -211,6 +229,9 @@ private:
     QString m_patchName;
     QString m_currentFilePath;
     QString m_selectedModuleId;
+    QStringList m_selectedModuleIds;
+    QString m_selectionAnchorId;
+    int m_activePasteRow = 1;
     QString m_statusMessage;
     QString m_errorMessage;
     bool m_cablesDimmed = false;
@@ -224,8 +245,6 @@ private:
     QString m_lastMidiActivity;
 
     bool m_playing = false;
-    std::unique_ptr<QAudioSink> m_audioSink;
-    std::unique_ptr<RackAudioDevice> m_audioDevice;
 
     QTimer m_telemetryTimer;
     QVariantMap m_moduleParams;

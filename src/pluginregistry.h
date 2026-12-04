@@ -20,8 +20,8 @@ namespace eurorack {
 class MidiService;
 
 constexpr int kPluginApiVersion = 1;
-constexpr int kDefaultBlockSize = 256;
-constexpr double kDefaultSampleRate = 44100.0;
+constexpr int kDefaultBlockSize = 128;
+constexpr double kDefaultSampleRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
 
@@ -338,8 +338,10 @@ public:
     virtual int outputBufferLength(const QString &port) const = 0;
 
     virtual QHash<QString, double> leds() const { return {}; }
+    virtual double ledValue(const QString &ledId) const { return leds().value(ledId, 0.0); }
 
     int sampleRate() const { return m_sampleRate; }
+    void setSampleRate(int sr) { m_sampleRate = sr > 0 ? sr : static_cast<int>(kDefaultSampleRate); }
     int blockSize() const { return m_blockSize; }
 
 protected:
@@ -419,6 +421,7 @@ public:
     static PortDef normalizePort(const PortDef &port, bool isInput);
 
     int sampleRate() const { return m_sampleRate; }
+    void setSampleRate(int sr) { m_sampleRate = sr > 0 ? sr : static_cast<int>(kDefaultSampleRate); }
     int blockSize() const { return m_blockSize; }
 
 signals:

@@ -7,6 +7,16 @@
 namespace eurorack {
 
 MidiService::MidiService(bool openHardware, QObject *parent) : QObject(parent) {
+    for (auto &vec : m_activeBlockNotes)
+        vec.reserve(32);
+    for (auto &v : m_pitchBend)
+        v.store(0, std::memory_order_relaxed);
+    for (auto &v : m_modWheel)
+        v.store(0, std::memory_order_relaxed);
+    for (auto &row : m_cc) {
+        for (auto &v : row)
+            v.store(0, std::memory_order_relaxed);
+    }
     if (openHardware)
         openAlsaSequencer();
 }
@@ -186,10 +196,11 @@ void MidiService::injectNoteOn(int channel, int note, int velocity) {
         injectNoteOff(ch, n);
         return;
     }
-    {
-        QMutexLocker locker(&m_mutex);
-        if (m_pendingNotes.size() < 512)
-            m_pendingNotes.push_back({true, ch, n, v, 0});
+    const uint32_t w = m_noteWrite.load(std::memory_order_relaxed);
+    const uint32_t r = m_noteRead.load(std::memory_order_acquire);
+    if (static_cast<uint32_t>(w - r) < kNoteRingCapacity) {
+        m_noteRing[w & kNoteRingMask] = {true, ch, n, v, 0};
+        m_noteWrite.store(w + 1, std::memory_order_release);
     }
     emit noteActivity(ch, n, v, true);
 }
@@ -197,10 +208,11 @@ void MidiService::injectNoteOn(int channel, int note, int velocity) {
 void MidiService::injectNoteOff(int channel, int note) {
     const int ch = std::clamp(channel, 0, 15);
     const int n = std::clamp(note, 0, 127);
-    {
-        QMutexLocker locker(&m_mutex);
-        if (m_pendingNotes.size() < 512)
-            m_pendingNotes.push_back({false, ch, n, 0, 0});
+    const uint32_t w = m_noteWrite.load(std::memory_order_relaxed);
+    const uint32_t r = m_noteRead.load(std::memory_order_acquire);
+    if (static_cast<uint32_t>(w - r) < kNoteRingCapacity) {
+        m_noteRing[w & kNoteRingMask] = {false, ch, n, 0, 0};
+        m_noteWrite.store(w + 1, std::memory_order_release);
     }
     emit noteActivity(ch, n, 0, false);
 }
@@ -209,42 +221,42 @@ void MidiService::injectControlChange(int channel, int controller, int value) {
     const int ch = std::clamp(channel, 0, 15);
     const int cc = std::clamp(controller, 0, 127);
     const int v = std::clamp(value, 0, 127);
-    {
-        QMutexLocker locker(&m_mutex);
-        m_cc[static_cast<size_t>(ch)][static_cast<size_t>(cc)] = v;
-        if (cc == 1)
-            m_modWheel[static_cast<size_t>(ch)] = v;
-    }
+    m_cc[static_cast<size_t>(ch)][static_cast<size_t>(cc)].store(v, std::memory_order_relaxed);
+    if (cc == 1)
+        m_modWheel[static_cast<size_t>(ch)].store(v, std::memory_order_relaxed);
     emit controlChangeReceived(ch, cc, v);
 }
 
 void MidiService::injectPitchBend(int channel, int value14BitSigned) {
     const int ch = std::clamp(channel, 0, 15);
     const int bend = std::clamp(value14BitSigned, -8192, 8191);
-    QMutexLocker locker(&m_mutex);
-    m_pitchBend[static_cast<size_t>(ch)] = bend;
+    m_pitchBend[static_cast<size_t>(ch)].store(bend, std::memory_order_relaxed);
 }
 
 void MidiService::clearState() {
-    QMutexLocker locker(&m_mutex);
-    m_pendingNotes.clear();
-    for (auto &vec : m_activeBlockNotes)
-        vec.clear();
-    m_pitchBend.fill(0);
-    m_modWheel.fill(0);
-    for (auto &row : m_cc)
-        row.fill(0);
+    m_noteRead.store(m_noteWrite.load(std::memory_order_acquire), std::memory_order_release);
+    for (auto &v : m_pitchBend)
+        v.store(0, std::memory_order_relaxed);
+    for (auto &v : m_modWheel)
+        v.store(0, std::memory_order_relaxed);
+    for (auto &row : m_cc) {
+        for (auto &v : row)
+            v.store(0, std::memory_order_relaxed);
+    }
 }
 
 void MidiService::beginBlock() {
-    QMutexLocker locker(&m_mutex);
     for (auto &vec : m_activeBlockNotes)
         vec.clear();
-    for (const MidiNoteEvent &ev : m_pendingNotes) {
+    uint32_t r = m_noteRead.load(std::memory_order_relaxed);
+    const uint32_t w = m_noteWrite.load(std::memory_order_acquire);
+    while (r != w) {
+        const MidiNoteEvent &ev = m_noteRing[r & kNoteRingMask];
         if (ev.channel >= 0 && ev.channel < 16)
             m_activeBlockNotes[static_cast<size_t>(ev.channel)].push_back(ev);
+        ++r;
     }
-    m_pendingNotes.clear();
+    m_noteRead.store(r, std::memory_order_release);
 }
 
 void MidiService::endBlock() {
@@ -257,19 +269,17 @@ const std::vector<MidiNoteEvent> &MidiService::blockNoteEvents(int channel) cons
 }
 
 int MidiService::pitchBend(int channel) const {
-    QMutexLocker locker(&m_mutex);
-    return m_pitchBend[static_cast<size_t>(std::clamp(channel, 0, 15))];
+    return m_pitchBend[static_cast<size_t>(std::clamp(channel, 0, 15))].load(std::memory_order_relaxed);
 }
 
 int MidiService::modWheel(int channel) const {
-    QMutexLocker locker(&m_mutex);
-    return m_modWheel[static_cast<size_t>(std::clamp(channel, 0, 15))];
+    return m_modWheel[static_cast<size_t>(std::clamp(channel, 0, 15))].load(std::memory_order_relaxed);
 }
 
 int MidiService::ccValue(int channel, int controller) const {
-    QMutexLocker locker(&m_mutex);
     return m_cc[static_cast<size_t>(std::clamp(channel, 0, 15))]
-               [static_cast<size_t>(std::clamp(controller, 0, 127))];
+               [static_cast<size_t>(std::clamp(controller, 0, 127))]
+                   .load(std::memory_order_relaxed);
 }
 
 } // namespace eurorack

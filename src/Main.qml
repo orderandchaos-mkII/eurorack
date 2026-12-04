@@ -475,6 +475,8 @@ ApplicationWindow {
             repositionTimer.restart()
         }
         function onPatchCodeChanged() {
+            if (!win.codeDrawerOpen)
+                return
             if (!codeEditor.activeFocus)
                 win.syncCodeFromRack()
             else
@@ -538,15 +540,19 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Return"; enabled: win.codeDrawerOpen; onActivated: backend.applyPatchScript(codeEditor.text) }
     Shortcut { sequence: "["; enabled: !win.typing && backend.selectedModuleId !== ""; onActivated: backend.moveModule(backend.selectedModuleId, -1) }
     Shortcut { sequence: "]"; enabled: !win.typing && backend.selectedModuleId !== ""; onActivated: backend.moveModule(backend.selectedModuleId, 1) }
-    Shortcut { sequence: "Delete"; enabled: !win.typing && backend.selectedModuleId !== ""; onActivated: backend.removeModule(backend.selectedModuleId) }
-    Shortcut { sequence: "Backspace"; enabled: !win.typing && backend.selectedModuleId !== ""; onActivated: backend.removeModule(backend.selectedModuleId) }
-    Shortcut { sequence: "Escape"; enabled: !win.modalOpen && (win.moduleDragActive || win.pendingModuleId !== "" || win.codeDrawerOpen); onActivated: {
+    Shortcut { sequence: "Delete"; enabled: !win.typing && backend.selectedModuleIds.length > 0; onActivated: backend.removeSelectedModules() }
+    Shortcut { sequence: "Backspace"; enabled: !win.typing && backend.selectedModuleIds.length > 0; onActivated: backend.removeSelectedModules() }
+    Shortcut { sequences: [StandardKey.Copy]; enabled: !win.typing && backend.selectedModuleIds.length > 0; onActivated: backend.copySelectedModules() }
+    Shortcut { sequences: [StandardKey.Paste]; enabled: !win.typing; onActivated: backend.pasteModules() }
+    Shortcut { sequence: "Escape"; enabled: !win.modalOpen && (win.moduleDragActive || win.pendingModuleId !== "" || win.codeDrawerOpen || backend.selectedModuleIds.length > 0); onActivated: {
         if (win.moduleDragActive)
             win.cancelModuleDrag()
         else if (win.pendingModuleId !== "")
             win.cancelPendingCable()
         else if (win.codeDrawerOpen)
             win.codeDrawerOpen = false
+        else
+            backend.clearSelection()
     } }
     Shortcut { sequences: [StandardKey.Undo]; enabled: !win.typing; onActivated: backend.undo() }
     Shortcut { sequences: [StandardKey.Redo]; enabled: !win.typing; onActivated: backend.redo() }
@@ -1025,6 +1031,18 @@ ApplicationWindow {
                             width: rackFlick.contentWidth
                             height: rackFlick.contentHeight
 
+                            // Clicking outside all modules deselects any active selection & cancels pending cable
+                            MouseArea {
+                                objectName: "rackStageBackground"
+                                anchors.fill: parent
+                                z: -5
+                                onClicked: {
+                                    backend.clearSelection()
+                                    if (win.pendingModuleId !== "")
+                                        win.cancelPendingCable()
+                                }
+                            }
+
                             Column {
                                 id: rackRowsColumn
                                 anchors.top: parent.top
@@ -1038,6 +1056,7 @@ ApplicationWindow {
                                     model: backend.rowCount
                                     delegate: Rectangle {
                                         id: rackRowFrame
+                                        objectName: "rack-row-" + rowNumber
                                         required property int index
                                         readonly property int rowNumber: index + 1
                                         readonly property var rowModules: win.modulesInRow(rowNumber)
@@ -1049,6 +1068,17 @@ ApplicationWindow {
                                             : Qt.lighter(theme.background, 1.08)
                                         border.width: 3
                                         border.color: theme.foreground
+
+                                        // Clicking empty space in a row deselects modules and targets this row for Ctrl+V paste
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            z: -2
+                                            onClicked: {
+                                                backend.clearSelection(rackRowFrame.rowNumber)
+                                                if (win.pendingModuleId !== "")
+                                                    win.cancelPendingCable()
+                                            }
+                                        }
 
                                         // Top 6px solid ink rack rail
                                         Rectangle {
@@ -1094,7 +1124,7 @@ ApplicationWindow {
                                                     liveParams: backend.moduleParams[modelData.id] || ({})
                                                     moduleLeds: backend.leds[modelData.id] || ({})
                                                     connectedPorts: win.connectedPortMap()
-                                                    selected: backend.selectedModuleId === modelData.id
+                                                    selected: backend.selectedModuleIds.indexOf(modelData.id) !== -1
                                                     pendingKey: win.pendingKey
                                                     dropTargetKey: win.dropTargetKey
                                                     pendingIsOutput: win.pendingIsOutput
@@ -1102,7 +1132,7 @@ ApplicationWindow {
                                                     midiLearnTarget: backend.midiLearnTarget
                                                     midiMappedParams: win.midiMappedParamSet()
 
-                                                    onSelectRequested: function(id) { backend.selectedModuleId = id }
+                                                    onSelectRequested: function(id, sh, ct) { backend.selectModule(id, sh, ct) }
                                                     onRemoveRequested: function(id) { backend.removeModule(id) }
                                                     onModuleDragStarted: function(md, item, gx, gy, cx, cy) { win.beginModuleDrag(md, item, gx, gy, cx, cy) }
                                                     onModuleDragMoved: function(item, cx, cy) { win.updateModuleDrag(item, cx, cy) }
@@ -1193,6 +1223,20 @@ ApplicationWindow {
                                         color: theme.colors.muted || theme.foreground
                                         opacity: 0.85
                                         text: qsTr("Right-click a socket or drop a cable on empty space to remove it.")
+                                    }
+                                    Label {
+                                        font.family: "monospace"
+                                        font.pixelSize: 10
+                                        color: theme.colors.muted || theme.foreground
+                                        opacity: 0.85
+                                        text: qsTr("Click a panel to select it. Shift-click for a range or Ctrl-click to toggle individual panels.")
+                                    }
+                                    Label {
+                                        font.family: "monospace"
+                                        font.pixelSize: 10
+                                        color: theme.colors.muted || theme.foreground
+                                        opacity: 0.85
+                                        text: qsTr("Ctrl+C copies modules with their internal cables. Ctrl+V pastes them. Click an empty row to paste there.")
                                     }
                                     Label {
                                         font.family: "monospace"
@@ -1479,6 +1523,40 @@ ApplicationWindow {
                             if (backend.lastMidiActivity !== "")
                                 return backend.lastMidiActivity
                             return qsTr("Drag jacks to patch (Shift: stack · Ctrl: cycle · Right-click: unplug) · Drag panels to reorder · C: dim cables · ? for shortcuts")
+                        }
+                    }
+
+                    // Studio audio quality & RT DSP load readout (click to toggle 48 kHz / 96 kHz)
+                    Rectangle {
+                        objectName: "audioRateBadge"
+                        implicitWidth: audioRateLabel.implicitWidth + 12
+                        implicitHeight: 18
+                        color: audioRateMouse.containsMouse ? theme.accent : "transparent"
+                        border.width: 1
+                        border.color: backend.xrunCount > 0 ? (theme.colors.red || theme.accent) : theme.foreground
+
+                        Label {
+                            id: audioRateLabel
+                            anchors.centerIn: parent
+                            font.family: "monospace"
+                            font.pixelSize: 9
+                            font.weight: Font.Bold
+                            color: audioRateMouse.containsMouse ? theme.accentForeground : theme.foreground
+                            text: {
+                                const khz = (backend.sampleRate / 1000).toFixed(0) + " kHz"
+                                if (!backend.playing)
+                                    return khz
+                                const drv = backend.audioBackendName !== "" ? (backend.audioBackendName + " · ") : ""
+                                return drv + khz + " · " + backend.renderLoadPercent + "%"
+                            }
+                        }
+
+                        MouseArea {
+                            id: audioRateMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.setSampleRate(backend.sampleRate === 48000 ? 96000 : 48000)
                         }
                     }
 
@@ -2115,6 +2193,7 @@ ApplicationWindow {
                     { keys: "Ctrl+Enter", action: qsTr("Apply patch code") },
                     { keys: "[ / ]", action: qsTr("Move selected module") },
                     { keys: "Del", action: qsTr("Remove selected module") },
+                    { keys: "Ctrl+C / V", action: qsTr("Copy or paste selected modules") },
                     { keys: "Ctrl+Z", action: qsTr("Undo") },
                     { keys: "Ctrl+Shift+Z", action: qsTr("Redo") },
                     { keys: "Ctrl+O / S", action: qsTr("Open or save patch file") },

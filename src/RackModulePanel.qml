@@ -23,7 +23,7 @@ Rectangle {
 
     objectName: isGhost ? "module-ghost" : (isPreview ? "module-preview" : ("module-" + moduleData.id))
 
-    signal selectRequested(string moduleId)
+    signal selectRequested(string moduleId, bool shiftHeld, bool ctrlHeld)
     signal removeRequested(string moduleId)
     signal moduleDragStarted(var modData, Item sourceItem, real grabX, real grabY, real curX, real curY)
     signal moduleDragMoved(Item sourceItem, real curX, real curY)
@@ -136,18 +136,22 @@ Rectangle {
         property real pressY: 0
         property bool leftPressed: false
         property bool didDrag: false
+        property bool canDrag: false
 
         onPressed: function(mouse) {
-            panel.selectRequested(panel.moduleData.id)
+            const sh = (mouse.modifiers & Qt.ShiftModifier) !== 0
+            const ct = (mouse.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) !== 0
+            panel.selectRequested(panel.moduleData.id, sh, ct)
             pressX = mouse.x
             pressY = mouse.y
             leftPressed = true
             didDrag = false
+            canDrag = !sh && !ct
             mouse.accepted = true
         }
 
         onPositionChanged: function(mouse) {
-            if (!pressed || !leftPressed)
+            if (!pressed || !leftPressed || !canDrag)
                 return
             if (!didDrag) {
                 const dx = mouse.x - pressX
@@ -349,14 +353,17 @@ Rectangle {
                             }
 
                             Rectangle {
-                                width: 10
-                                height: 10
+                                objectName: "button-" + panel.moduleData.id + "-" + gateKey
+                                width: 12
+                                height: 12
                                 color: gateOn ? theme.accent : theme.background
                                 border.width: 1
                                 border.color: theme.foreground
 
                                 MouseArea {
                                     anchors.fill: parent
+                                    anchors.margins: -4
+                                    preventStealing: true
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: panel.paramEdited(panel.moduleData.id, gateKey, gateOn ? 0.0 : 1.0, true)
                                 }
@@ -446,41 +453,67 @@ Rectangle {
 
                 Repeater {
                     model: panel.moduleData.type === "seq" ? [] : panel.moduleData.switches
-                    delegate: Column {
+                    delegate: Item {
+                        id: swRoot
                         required property var modelData
-                        readonly property bool isOn: panel.paramValue(modelData.param, modelData.defaultValue) >= 0.5
-                        spacing: 2
+                        readonly property real curVal: panel.paramValue(modelData.param, modelData.defaultValue)
+                        readonly property var vals: (modelData.values && modelData.values.length > 0) ? modelData.values : [0.0, 1.0]
+                        readonly property int valIndex: {
+                            let best = 0
+                            let bestDiff = 1e9
+                            for (let i = 0; i < vals.length; ++i) {
+                                const d = Math.abs(vals[i] - curVal)
+                                if (d < bestDiff) { bestDiff = d; best = i }
+                            }
+                            return best
+                        }
+                        readonly property bool isOn: valIndex > 0
 
-                        Rectangle {
-                            width: 14
-                            height: 22
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            color: isOn ? theme.accent : theme.background
-                            border.width: 1
-                            border.color: theme.foreground
+                        objectName: "switch-" + panel.moduleData.id + "-" + modelData.param
+                        implicitWidth: Math.max(24, swCol.implicitWidth)
+                        implicitHeight: swCol.implicitHeight
+
+                        Column {
+                            id: swCol
+                            anchors.centerIn: parent
+                            spacing: 2
 
                             Rectangle {
-                                width: 10
-                                height: 8
-                                x: 2
-                                y: isOn ? 12 : 2
-                                color: isOn ? theme.accentForeground : theme.foreground
+                                width: 14
+                                height: 22
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                color: swRoot.isOn ? theme.accent : theme.background
+                                border.width: 1
+                                border.color: theme.foreground
+
+                                Rectangle {
+                                    width: 10
+                                    height: 8
+                                    x: 2
+                                    y: swRoot.vals.length <= 1 ? 2 : Math.round(2 + (swRoot.valIndex / (swRoot.vals.length - 1)) * 10)
+                                    color: swRoot.isOn ? theme.accentForeground : theme.foreground
+                                }
                             }
 
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: panel.paramEdited(panel.moduleData.id, modelData.param, isOn ? 0.0 : 1.0, true)
+                            Label {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                text: swRoot.modelData.label.toUpperCase()
+                                font.family: "monospace"
+                                font.pixelSize: 7
+                                font.weight: Font.Black
+                                color: theme.foreground
                             }
                         }
 
-                        Label {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            text: modelData.label.toUpperCase()
-                            font.family: "monospace"
-                            font.pixelSize: 7
-                            font.weight: Font.Black
-                            color: theme.foreground
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -4
+                            preventStealing: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                const nextIdx = (swRoot.valIndex + 1) % swRoot.vals.length
+                                panel.paramEdited(panel.moduleData.id, swRoot.modelData.param, swRoot.vals[nextIdx], true)
+                            }
                         }
                     }
                 }
@@ -497,6 +530,7 @@ Rectangle {
                     delegate: Rectangle {
                         required property var modelData
                         readonly property bool activeBtn: panel.paramValue(modelData.param, modelData.defaultValue) >= 0.5
+                        objectName: "button-" + panel.moduleData.id + "-" + modelData.param
                         width: 24
                         height: 16
                         color: activeBtn ? theme.accent : theme.background
@@ -514,6 +548,8 @@ Rectangle {
 
                         MouseArea {
                             anchors.fill: parent
+                            anchors.margins: -3
+                            preventStealing: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: panel.paramEdited(panel.moduleData.id, modelData.param, activeBtn ? 0.0 : 1.0, true)
                         }
