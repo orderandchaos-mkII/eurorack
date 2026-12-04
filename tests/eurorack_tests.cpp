@@ -15,6 +15,7 @@
 #include <QtTest>
 
 #include "backend.h"
+#include "mcpserver.h"
 #include "mprisservice.h"
 #include "patchscript.h"
 #include "theme.h"
@@ -596,6 +597,115 @@ private slots:
         QVERIFY(rep.value("integratedLufs").toDouble() > -60.0);
         QVERIFY(rep.value("spectralCentroidHz").toDouble() > 50.0);
         QVERIFY(!backend.analysisJson().isEmpty());
+    }
+
+    void mcpServerHandlesFullToolSuite() {
+        QTemporaryDir dir;
+        const QString sockPath = dir.filePath("eurorack-test.sock");
+        Backend backend(nullptr, false);
+        McpServer server(&backend, sockPath);
+        QVERIFY(server.startListening());
+
+        QLocalSocket client;
+        client.connectToServer(sockPath);
+        QVERIFY(client.waitForConnected(1000));
+
+        auto rpc = [&](int id, const QString &method, const QJsonObject &params = {}) -> QJsonObject {
+            QJsonObject req{
+                {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                {QStringLiteral("id"), id},
+                {QStringLiteral("method"), method},
+                {QStringLiteral("params"), params}
+            };
+            client.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n");
+            client.flush();
+            QByteArray resp;
+            QElapsedTimer t;
+            t.start();
+            while (!resp.contains('\n') && t.elapsed() < 3000) {
+                QCoreApplication::processEvents();
+                if (client.bytesAvailable() > 0)
+                    resp.append(client.readAll());
+                else
+                    QTest::qWait(5);
+            }
+            return QJsonDocument::fromJson(resp.left(resp.indexOf('\n'))).object();
+        };
+
+        auto callTool = [&](int id, const QString &name, const QJsonObject &args = {}) -> QJsonObject {
+            return rpc(id, QStringLiteral("tools/call"),
+                       QJsonObject{{QStringLiteral("name"), name}, {QStringLiteral("arguments"), args}})
+                .value(QStringLiteral("result"))
+                .toObject()
+                .value(QStringLiteral("structuredContent"))
+                .toObject();
+        };
+
+        // 1. Initialize & tools/list
+        const QJsonObject initResp = rpc(1, QStringLiteral("initialize"));
+        QCOMPARE(initResp.value("result").toObject().value("serverInfo").toObject().value("name").toString(),
+                 QStringLiteral("eurorack"));
+        const QJsonArray tools = rpc(2, QStringLiteral("tools/list")).value("result").toObject().value("tools").toArray();
+        QVERIFY(tools.size() >= 9);
+
+        // 2. get_rack & describe_modules
+        const QJsonObject rackInfo = callTool(3, QStringLiteral("get_rack"));
+        const int rev = rackInfo.value("revision").toInt();
+        QVERIFY(rev >= 1);
+        QCOMPARE(rackInfo.value("rows").toArray().size(), 2);
+
+        const QJsonObject desc = callTool(4, QStringLiteral("describe_modules"),
+                                          QJsonObject{{QStringLiteral("types"), QJsonArray{QStringLiteral("vco"), QStringLiteral("vcf")}}});
+        QCOMPARE(desc.value("modules").toArray().size(), 2);
+
+        // 3. validate_script + apply_draft
+        const QString script = R"JS(
+            patch()
+              .module("vco", "vco_1", { coarse: 0.45 })
+              .module("vcf", "vcf_1", { cutoff: 0.5 })
+              .module("out", "out_1", { volume: 0.7 })
+              .connect("vco_1.ramp", "vcf_1.audio")
+              .connect("vcf_1.lpf", "out_1.L")
+              .connect("vcf_1.lpf", "out_1.R");
+        )JS";
+        const QJsonObject draft = callTool(5, QStringLiteral("validate_script"),
+                                           QJsonObject{{QStringLiteral("source"), script},
+                                                       {QStringLiteral("expectedRevision"), rev}});
+        QVERIFY(draft.value("valid").toBool());
+        const QString draftId = draft.value("draftId").toString();
+        QVERIFY(!draftId.isEmpty());
+
+        const QJsonObject applied = callTool(6, QStringLiteral("apply_draft"),
+                                             QJsonObject{{QStringLiteral("draftId"), draftId},
+                                                         {QStringLiteral("discardUnsavedChanges"), true}});
+        QVERIFY(applied.value("applied").toBool());
+        QCOMPARE(backend.moduleCount(), 3);
+        const int rev2 = applied.value("revision").toInt();
+
+        // 4. debug_rack, perform_controls, present_step, measure_audio
+        const QJsonObject dbg = callTool(7, QStringLiteral("debug_rack"));
+        QCOMPARE(dbg.value("issues").toArray().size(), 0);
+
+        const QJsonObject perf = callTool(8, QStringLiteral("perform_controls"), QJsonObject{
+            {QStringLiteral("expectedRevision"), rev2},
+            {QStringLiteral("caption"), QStringLiteral("Opening filter cutoff")},
+            {QStringLiteral("controls"), QJsonArray{
+                QJsonObject{{QStringLiteral("moduleId"), QStringLiteral("vcf_1")},
+                            {QStringLiteral("paramId"), QStringLiteral("cutoff")},
+                            {QStringLiteral("value"), 0.82},
+                            {QStringLiteral("durationSeconds"), 0.0}}
+            }}
+        });
+        QCOMPARE(perf.value("scheduled").toInt(), 1);
+        QCOMPARE(backend.moduleParams().value("vcf_1").toMap().value("cutoff").toDouble(), 0.82);
+        QCOMPARE(backend.agentCaption(), QStringLiteral("Opening filter cutoff"));
+
+        const QJsonObject meas = callTool(9, QStringLiteral("measure_audio"), QJsonObject{
+            {QStringLiteral("expectedRevision"), backend.rackRevision()},
+            {QStringLiteral("durationSeconds"), 0.5}
+        });
+        QVERIFY(!meas.value("report").toObject().value("silent").toBool());
+        QVERIFY(backend.agentActivity().size() >= 7);
     }
 
     void themeFallsBack() {

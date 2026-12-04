@@ -13,12 +13,21 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "mcpserver.h"
 #include "mprisservice.h"
 #include "portalfilepicker.h"
 #include "theme.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
+    for (int i = 1; i < argc; ++i) {
+        if (qstrcmp(argv[i], "--mcp") == 0) {
+            QCoreApplication mcpApp(argc, argv);
+            mcpApp.setApplicationName("eurorack");
+            return McpServer::runStdioBridge();
+        }
+    }
+
     QGuiApplication app(argc, argv);
     app.setApplicationName("eurorack");
     app.setApplicationVersion("0.1.0");
@@ -56,6 +65,9 @@ int main(int argc, char *argv[]) {
     auto *mainWindow = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
     const bool takingScreenshot = !qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT").isEmpty();
     MprisService mpris(&backend, mainWindow, !takingScreenshot);
+    McpServer mcpServer(&backend);
+    if (!takingScreenshot)
+        mcpServer.startListening();
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
