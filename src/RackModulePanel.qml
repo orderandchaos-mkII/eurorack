@@ -1,0 +1,520 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+Rectangle {
+    id: panel
+
+    required property var moduleData
+    property var moduleLeds: ({})
+    property var connectedPorts: ({})
+    property bool selected: false
+    property string pendingKey: ""
+    property bool pendingIsOutput: false
+    property int hpUnit: 24
+
+    signal selectRequested(string moduleId)
+    signal removeRequested(string moduleId)
+    signal paramEdited(string moduleId, string paramId, real value)
+    signal clickedJack(string moduleId, string portId, bool isOutput)
+    signal disconnectRequested(string moduleId, string portId, bool isOutput)
+    signal hoveredJack(string moduleId, string portId, string label, string signalType, bool isOutput, bool entered)
+    signal jackRegistered(string key, Item jackItem)
+
+    // Matches eurorack-js HP widths cleanly scaled so 2HP..4HP panels stay crisp & flush
+    readonly property int panelWidth: moduleData.type === "seq"
+        ? Math.max(108, moduleData.hp * hpUnit)
+        : Math.max(52, moduleData.hp * hpUnit)
+
+    width: panelWidth
+    height: 364
+    radius: 0
+    color: panelSurfaceColor()
+    border.width: 0
+
+    function toneStep() {
+        const tok = moduleData.colorToken
+        if (tok === "module-color-one") return 0
+        if (tok === "module-color-two") return 1
+        if (tok === "module-color-three") return 2
+        if (tok === "module-color-four") return 3
+        if (tok === "module-color-five") return 4
+        if (tok === "module-color-six") return 5
+        if (tok === "module-color-eight") return 6
+        if (tok === "module-color-eleven") return 7
+        return 2
+    }
+
+    function panelSurfaceColor() {
+        const s = toneStep()
+        if (theme.light)
+            return Qt.darker(theme.background, 1.0 + s * 0.022)
+        return Qt.lighter(theme.background, 1.06 + s * 0.045)
+    }
+
+    function headerSurfaceColor() {
+        if (theme.light)
+            return Qt.lighter(panelSurfaceColor(), 1.04)
+        return Qt.lighter(panelSurfaceColor(), 1.28)
+    }
+
+    function ledLevel(ledId) {
+        if (!moduleLeds || moduleLeds[ledId] === undefined)
+            return 0.0
+        return Math.max(0.0, Math.min(1.0, moduleLeds[ledId]))
+    }
+
+    function paramValue(paramId, fallback) {
+        if (!moduleData.params || moduleData.params[paramId] === undefined)
+            return fallback
+        return moduleData.params[paramId]
+    }
+
+    function isConnected(portId, isOutput) {
+        const key = (isOutput ? "out:" : "in:") + moduleData.id + "." + portId
+        return !!connectedPorts[key]
+    }
+
+    function isActiveSource(portId, isOutput) {
+        const key = (isOutput ? "out:" : "in:") + moduleData.id + "." + portId
+        return pendingKey === key
+    }
+
+    function isCompatibleTarget(portId, isOutput) {
+        if (pendingKey === "")
+            return false
+        return isOutput !== pendingIsOutput
+    }
+
+    MouseArea {
+        id: panelHoverArea
+        anchors.fill: parent
+        hoverEnabled: true
+        z: -1
+        onClicked: panel.selectRequested(panel.moduleData.id)
+    }
+
+    // Left 1px solid ink seam (panels sit flush side-by-side in eurorack-js)
+    Rectangle {
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: 1
+        color: theme.foreground
+    }
+
+    // Right 1px subtle seam
+    Rectangle {
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: 1
+        color: theme.foreground
+        opacity: 0.25
+    }
+
+    // Top 18px printed header bar with bottom ink border
+    Rectangle {
+        id: headerStrip
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: 20
+        color: panel.headerSurfaceColor()
+
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: 1
+            color: theme.foreground
+        }
+
+        Label {
+            anchors.centerIn: parent
+            text: panel.moduleData.name.toUpperCase()
+            font.family: "monospace"
+            font.pixelSize: 9
+            font.weight: Font.Black
+            font.letterSpacing: 1.0
+            color: theme.foreground
+        }
+
+        // Hover / selected close badge (matches eurorack-js .remove-btn)
+        Rectangle {
+            width: 12
+            height: 12
+            radius: 6
+            anchors.right: parent.right
+            anchors.rightMargin: 2
+            anchors.top: parent.top
+            anchors.topMargin: 2
+            visible: panel.selected || panelHoverArea.containsMouse || removeArea.containsMouse
+            color: theme.colors.red || "#c44"
+
+            Label {
+                anchors.centerIn: parent
+                text: "×"
+                font.pixelSize: 9
+                font.bold: true
+                color: "white"
+            }
+
+            MouseArea {
+                id: removeArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: panel.removeRequested(panel.moduleData.id)
+            }
+        }
+    }
+
+    // 3px accent selection ring over the whole panel (non-intercepting)
+    Rectangle {
+        anchors.fill: parent
+        z: 20
+        color: "transparent"
+        border.width: panel.selected ? 3 : 0
+        border.color: theme.accent
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.topMargin: 24
+        anchors.bottomMargin: 6
+        anchors.leftMargin: 4
+        anchors.rightMargin: 4
+        spacing: 4
+
+        // LED strip (for non-SEQ modules)
+        Row {
+            Layout.alignment: Qt.AlignHCenter
+            spacing: 6
+            visible: panel.moduleData.type !== "seq" && panel.moduleData.leds.length > 0
+
+            Repeater {
+                model: panel.moduleData.type === "seq" ? [] : panel.moduleData.leds
+                delegate: Rectangle {
+                    required property string modelData
+                    readonly property real level: panel.ledLevel(modelData)
+                    width: 7
+                    height: 7
+                    radius: 3.5
+                    color: level > 0.08 ? theme.accent : theme.background
+                    border.width: 1
+                    border.color: theme.foreground
+                }
+            }
+        }
+
+        // Exact 2x4 SEQ step grid matching eurorack-js (LED + knob + square gate toggle)
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 4
+            visible: panel.moduleData.type === "seq"
+
+            GridLayout {
+                Layout.alignment: Qt.AlignHCenter
+                columns: 2
+                columnSpacing: 8
+                rowSpacing: 3
+
+                Repeater {
+                    model: panel.moduleData.type === "seq" ? 8 : 0
+                    delegate: Column {
+                        required property int index
+                        readonly property int stepNum: index + 1
+                        readonly property string stepKey: "step" + stepNum
+                        readonly property string gateKey: "gate" + stepNum
+                        readonly property bool gateOn: panel.paramValue(gateKey, 1.0) >= 0.5
+                        readonly property bool stepActive: panel.ledLevel(stepKey) > 0.5
+                        spacing: 1
+
+                        RackKnob {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            label: stepNum.toString()
+                            small: true
+                            minValue: 0.0
+                            maxValue: 1.0
+                            defaultValue: 0.0
+                            value: panel.paramValue(stepKey, 0.0)
+                            onValueEdited: function(v) { panel.paramEdited(panel.moduleData.id, stepKey, v) }
+                        }
+
+                        Row {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            spacing: 4
+
+                            Rectangle {
+                                width: 6
+                                height: 6
+                                radius: 3
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: stepActive ? theme.accent : theme.background
+                                border.width: 1
+                                border.color: theme.foreground
+                            }
+
+                            Rectangle {
+                                width: 10
+                                height: 10
+                                color: gateOn ? theme.accent : theme.background
+                                border.width: 1
+                                border.color: theme.foreground
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: panel.paramEdited(panel.moduleData.id, gateKey, gateOn ? 0.0 : 1.0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Len, Rng, Dir small trimmers
+            Row {
+                Layout.alignment: Qt.AlignHCenter
+                spacing: 4
+
+                Repeater {
+                    model: panel.moduleData.type === "seq" ? panel.moduleData.knobs.slice(8) : []
+                    delegate: RackKnob {
+                        required property var modelData
+                        label: modelData.label
+                        small: true
+                        minValue: modelData.min
+                        maxValue: modelData.max
+                        defaultValue: modelData.defaultValue
+                        stepSize: modelData.step
+                        positions: modelData.positions
+                        value: panel.paramValue(modelData.param, modelData.defaultValue)
+                        onValueEdited: function(v) { panel.paramEdited(panel.moduleData.id, modelData.param, v) }
+                    }
+                }
+            }
+        }
+
+        // Standard declarative controls for built-in and plugin modules
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 4
+            visible: panel.moduleData.type !== "seq"
+
+            GridLayout {
+                Layout.alignment: Qt.AlignHCenter
+                columns: panel.moduleData.knobs.length >= 3 && panel.moduleData.hp >= 4 ? 2 : 1
+                columnSpacing: 6
+                rowSpacing: 4
+                visible: panel.moduleData.knobs.length > 0
+
+                Repeater {
+                    model: panel.moduleData.type === "seq" ? [] : panel.moduleData.knobs
+                    delegate: RackKnob {
+                        required property var modelData
+                        Layout.alignment: Qt.AlignHCenter
+                        label: modelData.label
+                        small: modelData.small || panel.moduleData.hp <= 2
+                        minValue: modelData.min
+                        maxValue: modelData.max
+                        defaultValue: modelData.defaultValue
+                        stepSize: modelData.step
+                        positions: modelData.positions
+                        value: panel.paramValue(modelData.param, modelData.defaultValue)
+                        onValueEdited: function(v) { panel.paramEdited(panel.moduleData.id, modelData.param, v) }
+                    }
+                }
+            }
+
+            // Hardware rocker switches matching eurorack-js (.switch)
+            Row {
+                Layout.alignment: Qt.AlignHCenter
+                spacing: 6
+                visible: panel.moduleData.switches.length > 0
+
+                Repeater {
+                    model: panel.moduleData.type === "seq" ? [] : panel.moduleData.switches
+                    delegate: Column {
+                        required property var modelData
+                        readonly property bool isOn: panel.paramValue(modelData.param, modelData.defaultValue) >= 0.5
+                        spacing: 2
+
+                        Rectangle {
+                            width: 14
+                            height: 22
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            color: isOn ? theme.accent : theme.background
+                            border.width: 1
+                            border.color: theme.foreground
+
+                            Rectangle {
+                                width: 10
+                                height: 8
+                                x: 2
+                                y: isOn ? 12 : 2
+                                color: isOn ? theme.accentForeground : theme.foreground
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: panel.paramEdited(panel.moduleData.id, modelData.param, isOn ? 0.0 : 1.0)
+                            }
+                        }
+
+                        Label {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: modelData.label.toUpperCase()
+                            font.family: "monospace"
+                            font.pixelSize: 7
+                            font.weight: Font.Black
+                            color: theme.foreground
+                        }
+                    }
+                }
+            }
+
+            // Generic toggle buttons for external plugin modules
+            Flow {
+                Layout.fillWidth: true
+                spacing: 3
+                visible: panel.moduleData.type !== "seq" && panel.moduleData.buttons.length > 0
+
+                Repeater {
+                    model: panel.moduleData.type === "seq" ? [] : panel.moduleData.buttons
+                    delegate: Rectangle {
+                        required property var modelData
+                        readonly property bool activeBtn: panel.paramValue(modelData.param, modelData.defaultValue) >= 0.5
+                        width: 24
+                        height: 16
+                        color: activeBtn ? theme.accent : theme.background
+                        border.width: 1
+                        border.color: theme.foreground
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: modelData.label.toUpperCase()
+                            font.family: "monospace"
+                            font.pixelSize: 7
+                            font.weight: Font.Black
+                            color: activeBtn ? theme.accentForeground : theme.foreground
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: panel.paramEdited(panel.moduleData.id, modelData.param, activeBtn ? 0.0 : 1.0)
+                        }
+                    }
+                }
+            }
+        }
+
+        Item { Layout.fillHeight: true }
+
+        // Patchbay section matching eurorack-js (1px ink rule + OUT / IN groups)
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 2
+
+            // OUT section
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+                visible: panel.moduleData.outputs.length > 0
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 1
+                    color: theme.foreground
+                }
+
+                Label {
+                    Layout.alignment: Qt.AlignHCenter
+                    text: "OUT"
+                    font.family: "monospace"
+                    font.pixelSize: 7
+                    font.weight: Font.Black
+                    color: theme.foreground
+                }
+
+                GridLayout {
+                    Layout.alignment: Qt.AlignHCenter
+                    columns: panel.moduleData.hp >= 4 && panel.moduleData.outputs.length >= 3 ? 3 : (panel.moduleData.outputs.length >= 2 ? 2 : 1)
+                    columnSpacing: 2
+                    rowSpacing: 1
+
+                    Repeater {
+                        model: panel.moduleData.outputs
+                        delegate: RackJack {
+                            required property var modelData
+                            moduleId: panel.moduleData.id
+                            portId: modelData.port
+                            label: modelData.label
+                            signalType: modelData.signal
+                            isOutput: true
+                            connected: panel.isConnected(modelData.port, true)
+                            activeSource: panel.isActiveSource(modelData.port, true)
+                            compatibleTarget: panel.isCompatibleTarget(modelData.port, true)
+                            onClickedJack: function(m, p, o) { panel.clickedJack(m, p, o) }
+                            onDisconnectRequested: function(m, p, o) { panel.disconnectRequested(m, p, o) }
+                            onHoveredJack: function(m, p, l, s, o, e) { panel.hoveredJack(m, p, l, s, o, e) }
+                            onJackPositionChanged: function(k, item) { panel.jackRegistered(k, item) }
+                        }
+                    }
+                }
+            }
+
+            // IN section
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+                visible: panel.moduleData.inputs.length > 0
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 1
+                    color: theme.foreground
+                }
+
+                Label {
+                    Layout.alignment: Qt.AlignHCenter
+                    text: "IN"
+                    font.family: "monospace"
+                    font.pixelSize: 7
+                    font.weight: Font.Black
+                    color: theme.foreground
+                }
+
+                GridLayout {
+                    Layout.alignment: Qt.AlignHCenter
+                    columns: panel.moduleData.hp >= 4 && panel.moduleData.inputs.length === 3 ? 3 : (panel.moduleData.inputs.length >= 2 && panel.moduleData.hp >= 3 ? 2 : 1)
+                    columnSpacing: 2
+                    rowSpacing: 1
+
+                    Repeater {
+                        model: panel.moduleData.inputs
+                        delegate: RackJack {
+                            required property var modelData
+                            moduleId: panel.moduleData.id
+                            portId: modelData.port
+                            label: modelData.label
+                            signalType: modelData.signal
+                            isOutput: false
+                            connected: panel.isConnected(modelData.port, false)
+                            activeSource: panel.isActiveSource(modelData.port, false)
+                            compatibleTarget: panel.isCompatibleTarget(modelData.port, false)
+                            onClickedJack: function(m, p, o) { panel.clickedJack(m, p, o) }
+                            onDisconnectRequested: function(m, p, o) { panel.disconnectRequested(m, p, o) }
+                            onHoveredJack: function(m, p, l, s, o, e) { panel.hoveredJack(m, p, l, s, o, e) }
+                            onJackPositionChanged: function(k, item) { panel.jackRegistered(k, item) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

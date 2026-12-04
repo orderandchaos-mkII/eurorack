@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Eurorack
+Name[da]=Eurorack
+Comment=Modular Eurorack synthesizer emulator
+Comment[da]=Modulær Eurorack-synthesizer-emulator
+Exec=eurorack %f
+Icon=eurorack
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+StartupWMClass=eurorack

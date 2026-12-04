@@ -1,0 +1,193 @@
+#pragma once
+
+#include <QAudioSink>
+#include <QIODevice>
+#include <QObject>
+#include <QTimer>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <memory>
+
+#include "dsp.h"
+#include "filepicker.h"
+
+class RackAudioDevice;
+
+class Backend : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QVariantList catalog READ catalog NOTIFY catalogChanged)
+    Q_PROPERTY(QVariantList plugins READ plugins NOTIFY catalogChanged)
+    Q_PROPERTY(QVariantList modules READ modules NOTIFY rackChanged)
+    Q_PROPERTY(QVariantList cables READ cables NOTIFY rackChanged)
+    Q_PROPERTY(QVariantMap leds READ leds NOTIFY telemetryChanged)
+    Q_PROPERTY(double masterPeakL READ masterPeakL NOTIFY telemetryChanged)
+    Q_PROPERTY(double masterPeakR READ masterPeakR NOTIFY telemetryChanged)
+    Q_PROPERTY(QVariantList masterWave READ masterWave NOTIFY telemetryChanged)
+    Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
+    Q_PROPERTY(bool dirty READ dirty NOTIFY dirtyChanged)
+    Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
+    Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
+    Q_PROPERTY(QString patchName READ patchName WRITE setPatchName NOTIFY patchMetaChanged)
+    Q_PROPERTY(QString currentFilePath READ currentFilePath NOTIFY patchMetaChanged)
+    Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged)
+    Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY statusChanged)
+    Q_PROPERTY(QVariantList factoryPatches READ factoryPatches CONSTANT)
+    Q_PROPERTY(QString selectedModuleId READ selectedModuleId WRITE setSelectedModuleId NOTIFY selectionChanged)
+    Q_PROPERTY(bool cablesDimmed READ cablesDimmed WRITE setCablesDimmed NOTIFY cablesDimmedChanged)
+    Q_PROPERTY(bool windowActive READ windowActive WRITE setWindowActive NOTIFY windowActiveChanged)
+    Q_PROPERTY(int moduleCount READ moduleCount NOTIFY rackChanged)
+    Q_PROPERTY(int cableCount READ cableCount NOTIFY rackChanged)
+    Q_PROPERTY(int rowCount READ rowCount NOTIFY rackChanged)
+    Q_PROPERTY(QString patchCode READ patchCode NOTIFY rackChanged)
+    Q_PROPERTY(QString scriptStatus READ scriptStatus NOTIFY scriptStatusChanged)
+    Q_PROPERTY(bool scriptHasError READ scriptHasError NOTIFY scriptStatusChanged)
+    Q_PROPERTY(QString scriptDiagnostics READ scriptDiagnostics NOTIFY scriptStatusChanged)
+
+public:
+    explicit Backend(FilePicker *filePicker = nullptr, bool loadUserPlugins = true,
+                     QObject *parent = nullptr);
+    ~Backend() override;
+
+    eurorack::PluginRegistry &pluginRegistry() { return m_registry; }
+    const eurorack::PluginRegistry &pluginRegistry() const { return m_registry; }
+    eurorack::RackEngine &engine() { return m_engine; }
+
+    QVariantList catalog() const;
+    QVariantList plugins() const;
+    QVariantList modules() const;
+    QVariantList cables() const;
+    QVariantMap leds() const { return m_leds; }
+    double masterPeakL() const { return m_masterPeakL; }
+    double masterPeakR() const { return m_masterPeakR; }
+    QVariantList masterWave() const { return m_masterWave; }
+    bool playing() const { return m_playing; }
+    bool dirty() const { return m_dirty; }
+    bool canUndo() const { return m_historyIndex > 0; }
+    bool canRedo() const { return m_historyIndex >= 0 && m_historyIndex + 1 < m_history.size(); }
+    QString patchName() const { return m_patchName; }
+    void setPatchName(const QString &name);
+    QString currentFilePath() const { return m_currentFilePath; }
+    QString statusMessage() const { return m_statusMessage; }
+    QString errorMessage() const { return m_errorMessage; }
+    QVariantList factoryPatches() const;
+    QString selectedModuleId() const { return m_selectedModuleId; }
+    void setSelectedModuleId(const QString &moduleId);
+    bool cablesDimmed() const { return m_cablesDimmed; }
+    void setCablesDimmed(bool dimmed);
+    bool windowActive() const { return m_windowActive; }
+    void setWindowActive(bool active);
+    int moduleCount() const { return m_topology.modules.size(); }
+    int cableCount() const { return m_topology.cables.size(); }
+    int rowCount() const { return m_rowCount; }
+    QString patchCode() const;
+    QString scriptStatus() const { return m_scriptStatus; }
+    bool scriptHasError() const { return m_scriptHasError; }
+    QString scriptDiagnostics() const { return m_scriptDiagnostics; }
+
+    Q_INVOKABLE void togglePlayback();
+    Q_INVOKABLE bool startAudio();
+    Q_INVOKABLE void stopAudio();
+    Q_INVOKABLE void resetRack();
+
+    Q_INVOKABLE void addRackRow();
+    Q_INVOKABLE void removeRackRow();
+    Q_INVOKABLE QString addModule(const QString &typeId, int row = 0);
+    Q_INVOKABLE bool removeModule(const QString &moduleId);
+    Q_INVOKABLE bool moveModule(const QString &moduleId, int delta);
+    Q_INVOKABLE bool moveModuleToRow(const QString &moduleId, int targetRow);
+    Q_INVOKABLE bool setModuleParam(const QString &moduleId, const QString &paramId, double value,
+                                    bool recordUndo = true);
+    Q_INVOKABLE bool connectCable(const QString &fromModule, const QString &fromPort,
+                                  const QString &toModule, const QString &toPort);
+    Q_INVOKABLE bool disconnectCable(const QString &toModule, const QString &toPort);
+    Q_INVOKABLE bool disconnectPort(const QString &moduleId, const QString &portId, bool isOutput);
+    Q_INVOKABLE void clearCables();
+
+    Q_INVOKABLE bool applyPatchScript(const QString &source);
+    Q_INVOKABLE void copyPatchCodeToClipboard();
+    Q_INVOKABLE QString clipboardText() const;
+
+    Q_INVOKABLE bool loadFactoryPatch(int index);
+    Q_INVOKABLE void requestOpenPatch();
+    Q_INVOKABLE void requestSavePatch();
+    Q_INVOKABLE bool loadPatchFromFile(const QString &path);
+    Q_INVOKABLE bool savePatchToFile(const QString &path);
+
+    Q_INVOKABLE bool undo();
+    Q_INVOKABLE bool redo();
+    Q_INVOKABLE void clearError();
+
+    // Serialization in eurorack-js Patch Schema v3.
+    QByteArray serializePatchJson() const;
+    bool loadPatchJson(const QByteArray &jsonBytes, const QString &displayName = {},
+                       const QString &filePath = {}, QString *errorOut = nullptr);
+
+    // Useful in tests for offline rendering without audio hardware.
+    void renderOfflineFrames(float *stereoOut, int frameCount);
+    void refreshTelemetryNow();
+
+signals:
+    void catalogChanged();
+    void rackChanged();
+    void telemetryChanged();
+    void playingChanged();
+    void dirtyChanged();
+    void historyChanged();
+    void patchMetaChanged();
+    void statusChanged();
+    void selectionChanged();
+    void cablesDimmedChanged();
+    void windowActiveChanged();
+    void scriptStatusChanged();
+
+private:
+    struct FactoryPatch {
+        QString name;
+        QString description;
+        eurorack::RackTopology topology;
+    };
+
+    void initFactoryPatches();
+    void pushHistorySnapshot();
+    void restoreTopology(const eurorack::RackTopology &topology);
+    void updateDirtyState();
+    void updateTelemetryTimer();
+    void setError(const QString &message);
+    void setStatus(const QString &message);
+    QString generateModuleId(const QString &typeId) const;
+    void normalizeRowIndices(eurorack::RackTopology &topology) const;
+
+    eurorack::PluginRegistry m_registry;
+    eurorack::RackEngine m_engine;
+    FilePicker *m_filePicker = nullptr;
+
+    eurorack::RackTopology m_topology;
+    QList<FactoryPatch> m_factoryPatches;
+    QList<eurorack::RackTopology> m_history;
+    int m_historyIndex = -1;
+
+    QByteArray m_savedCanonicalJson;
+    bool m_dirty = false;
+    QString m_patchName;
+    QString m_currentFilePath;
+    QString m_selectedModuleId;
+    QString m_statusMessage;
+    QString m_errorMessage;
+    bool m_cablesDimmed = false;
+    bool m_windowActive = true;
+    int m_rowCount = 2;
+    QString m_scriptStatus;
+    bool m_scriptHasError = false;
+    QString m_scriptDiagnostics;
+
+    bool m_playing = false;
+    std::unique_ptr<QAudioSink> m_audioSink;
+    std::unique_ptr<RackAudioDevice> m_audioDevice;
+
+    QTimer m_telemetryTimer;
+    QVariantMap m_leds;
+    double m_masterPeakL = 0.0;
+    double m_masterPeakR = 0.0;
+    QVariantList m_masterWave;
+};
