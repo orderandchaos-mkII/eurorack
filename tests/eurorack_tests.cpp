@@ -564,6 +564,40 @@ private slots:
         QVERIFY(backend.setSampleRate(48000));
     }
 
+    void diagnosticsSocketProbeAndAudioAnalysisWork() {
+        Backend backend(nullptr, false);
+        // Default Sequenced Voice patch is cleanly wired -> 0 connection issues.
+        QCOMPARE(backend.debugIssueCount(), 0);
+
+        // Adding an unwired VCO flags it as unconnected-module.
+        const QString extraVco = backend.addModule("vco", 2);
+        QVERIFY(!extraVco.isEmpty());
+        QCOMPARE(backend.debugIssueCount(), 1);
+        QCOMPARE(backend.debugIssues().first().toMap().value("code").toString(), QStringLiteral("unconnected-module"));
+        QVERIFY(backend.removeModule(extraVco));
+        QCOMPARE(backend.debugIssueCount(), 0);
+
+        // Hover socket probe reports live voltages + RMS on vco_1.ramp after rendering audio.
+        backend.setHoveredJack("vco_1", "ramp", true);
+        QVERIFY(backend.socketProbeText().contains("vco_1.ramp"));
+        std::vector<float> buf(512 * 2, 0.0f);
+        backend.renderOfflineFrames(buf.data(), 512);
+        backend.refreshTelemetryNow();
+        QVERIFY2(backend.socketProbeText().contains("RMS"), qPrintable(backend.socketProbeText()));
+        backend.clearHoveredJack();
+        QVERIFY(backend.socketProbeText().isEmpty());
+
+        // Native C++ Audio Analysis produces finite LUFS, peak, RMS, and FFT spectral metrics.
+        const QVariantMap rep = backend.analyzeOfflineAudio(1.0);
+        QCOMPARE(rep.value("sampleRate").toInt(), 48000);
+        QCOMPARE(rep.value("frames").toInt(), 48000);
+        QVERIFY(!rep.value("silent").toBool());
+        QVERIFY(rep.value("peakDbfs").toDouble() > -30.0);
+        QVERIFY(rep.value("integratedLufs").toDouble() > -60.0);
+        QVERIFY(rep.value("spectralCentroidHz").toDouble() > 50.0);
+        QVERIFY(!backend.analysisJson().isEmpty());
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());

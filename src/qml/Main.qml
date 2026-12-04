@@ -23,6 +23,8 @@ ApplicationWindow {
     readonly property bool typing: modalOpen || patchNameInput.activeFocus || codeEditor.activeFocus || sidebar.searchFocused
 
     property bool codeDrawerOpen: false
+    property bool debugDrawerOpen: false
+    property bool analysisDrawerOpen: false
     property bool codeDirtyFromRack: false
     property string pendingModuleId: ""
     property string pendingPortId: ""
@@ -503,6 +505,9 @@ ApplicationWindow {
     Shortcut { sequence: "M"; enabled: !win.typing; onActivated: { backend.refreshMidiPorts(); midiDialog.open() } }
     Shortcut { sequence: "G"; enabled: !win.typing; onActivated: pluginsDialog.open() }
     Shortcut { sequence: "C"; enabled: !win.typing; onActivated: backend.cablesDimmed = !backend.cablesDimmed }
+    Shortcut { sequence: "V"; enabled: !win.typing; onActivated: backend.socketTooltipsEnabled = !backend.socketTooltipsEnabled }
+    Shortcut { sequence: "D"; enabled: !win.typing; onActivated: { win.debugDrawerOpen = !win.debugDrawerOpen; if (win.debugDrawerOpen) win.analysisDrawerOpen = false } }
+    Shortcut { sequence: "I"; enabled: !win.typing; onActivated: { win.analysisDrawerOpen = !win.analysisDrawerOpen; if (win.analysisDrawerOpen) win.debugDrawerOpen = false } }
     Shortcut { sequence: "Ctrl+`"; onActivated: win.toggleCodeDrawer() }
     Shortcut { sequence: "Ctrl+Return"; enabled: win.codeDrawerOpen; onActivated: backend.applyPatchScript(codeEditor.text) }
     Shortcut { sequence: "["; enabled: !win.typing && backend.selectedModuleId !== ""; onActivated: backend.moveModule(backend.selectedModuleId, -1) }
@@ -511,11 +516,15 @@ ApplicationWindow {
     Shortcut { sequence: "Backspace"; enabled: !win.typing && backend.selectedModuleIds.length > 0; onActivated: backend.removeSelectedModules() }
     Shortcut { sequences: [StandardKey.Copy]; enabled: !win.typing && backend.selectedModuleIds.length > 0; onActivated: backend.copySelectedModules() }
     Shortcut { sequences: [StandardKey.Paste]; enabled: !win.typing; onActivated: backend.pasteModules() }
-    Shortcut { sequence: "Escape"; enabled: !win.modalOpen && (win.moduleDragActive || win.pendingModuleId !== "" || win.codeDrawerOpen || backend.selectedModuleIds.length > 0); onActivated: {
+    Shortcut { sequence: "Escape"; enabled: !win.modalOpen && (win.moduleDragActive || win.pendingModuleId !== "" || win.codeDrawerOpen || win.debugDrawerOpen || win.analysisDrawerOpen || backend.selectedModuleIds.length > 0); onActivated: {
         if (win.moduleDragActive)
             win.cancelModuleDrag()
         else if (win.pendingModuleId !== "")
             win.cancelPendingCable()
+        else if (win.debugDrawerOpen)
+            win.debugDrawerOpen = false
+        else if (win.analysisDrawerOpen)
+            win.analysisDrawerOpen = false
         else if (win.codeDrawerOpen)
             win.codeDrawerOpen = false
         else
@@ -640,6 +649,13 @@ ApplicationWindow {
                         text: backend.cablesDimmed ? qsTr("Cables: Dim") : qsTr("Cables: Full")
                         active: !backend.cablesDimmed
                         onClicked: backend.cablesDimmed = !backend.cablesDimmed
+                    }
+
+                    IndustrialButton {
+                        objectName: "voltagesToggleButton"
+                        text: backend.socketTooltipsEnabled ? qsTr("Volts: On") : qsTr("Volts: Off")
+                        active: backend.socketTooltipsEnabled
+                        onClicked: backend.socketTooltipsEnabled = !backend.socketTooltipsEnabled
                     }
 
                     Rectangle {
@@ -773,6 +789,28 @@ ApplicationWindow {
                         text: qsTr("Code")
                         active: win.codeDrawerOpen
                         onClicked: win.toggleCodeDrawer()
+                    }
+
+                    IndustrialButton {
+                        objectName: "debugButton"
+                        text: backend.debugIssueCount > 0 ? qsTr("Debug (%1)").arg(backend.debugIssueCount) : qsTr("Debug")
+                        active: win.debugDrawerOpen
+                        onClicked: {
+                            win.debugDrawerOpen = !win.debugDrawerOpen
+                            if (win.debugDrawerOpen)
+                                win.analysisDrawerOpen = false
+                        }
+                    }
+
+                    IndustrialButton {
+                        objectName: "analysisButton"
+                        text: qsTr("Analysis")
+                        active: win.analysisDrawerOpen
+                        onClicked: {
+                            win.analysisDrawerOpen = !win.analysisDrawerOpen
+                            if (win.analysisDrawerOpen)
+                                win.debugDrawerOpen = false
+                        }
                     }
 
                     IndustrialButton {
@@ -998,8 +1036,10 @@ ApplicationWindow {
                                                     onHoveredJack: function(id, port, label, sig, isOut, entered) {
                                                         if (entered) {
                                                             win.hoveredJackInfo = id + "." + port + " (" + sig + (isOut ? " out" : " in") + ")"
+                                                            backend.setHoveredJack(id, port, isOut)
                                                         } else {
                                                             win.hoveredJackInfo = ""
+                                                            backend.clearHoveredJack()
                                                         }
                                                     }
                                                     onJackRegistered: function(k, item) { win.registerJackItem(k, item) }
@@ -1134,6 +1174,76 @@ ApplicationWindow {
                             }
                         }
                     }
+
+                    // Agent walkthrough caption overlay (for MCP present_step & perform_controls)
+                    Rectangle {
+                        objectName: "agentCaptionOverlay"
+                        visible: backend.agentCaption !== ""
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 14
+                        width: Math.min(parent.width - 40, captionCol.implicitWidth + 28)
+                        implicitHeight: captionCol.implicitHeight + 16
+                        color: theme.background
+                        border.width: 3
+                        border.color: theme.accent
+                        z: 100
+
+                        Column {
+                            id: captionCol
+                            anchors.centerIn: parent
+                            spacing: 2
+
+                            Label {
+                                text: qsTr("Agent Walkthrough").toUpperCase()
+                                font.family: "monospace"
+                                font.pixelSize: 9
+                                font.weight: Font.Black
+                                color: theme.accent
+                            }
+                            Label {
+                                width: Math.min(520, implicitWidth)
+                                wrapMode: Text.Wrap
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                                color: theme.foreground
+                                text: backend.agentCaption
+                            }
+                        }
+                    }
+                }
+
+                // Right-side Connection Debugger drawer
+                DebugDrawer {
+                    id: debugDrawer
+                    objectName: "debugDrawer"
+                    Layout.preferredWidth: win.debugDrawerOpen ? 290 : 0
+                    Layout.fillHeight: true
+                    visible: win.debugDrawerOpen
+                    issues: backend.debugIssues
+                    moduleCount: backend.moduleCount
+                    onCloseRequested: win.debugDrawerOpen = false
+                    onFocusModuleRequested: function(modId) { backend.selectModule(modId, false, false) }
+                }
+
+                // Right-side Native C++ Audio Analysis & MCP Activity drawer
+                AnalysisDrawer {
+                    id: analysisDrawer
+                    objectName: "analysisDrawer"
+                    Layout.preferredWidth: win.analysisDrawerOpen ? 310 : 0
+                    Layout.fillHeight: true
+                    visible: win.analysisDrawerOpen
+                    running: backend.analysisRunning
+                    progress: backend.analysisProgress
+                    report: backend.analysisReport
+                    reportJson: backend.analysisJson
+                    statusText: backend.analysisStatus
+                    activityEntries: backend.agentActivity
+                    audioPlaying: backend.playing
+                    onCloseRequested: win.analysisDrawerOpen = false
+                    onMeasureRequested: function(dur) { backend.startAudioAnalysis(dur) }
+                    onCancelRequested: backend.cancelAudioAnalysis()
+                    onCopyJsonRequested: backend.copyAnalysisJsonToClipboard()
                 }
             }
 
@@ -1367,6 +1477,8 @@ ApplicationWindow {
                                     ? qsTr("Patching %1.%2 — click an input jack (Esc to cancel)").arg(win.pendingModuleId).arg(win.pendingPortId)
                                     : qsTr("Patching %1.%2 — click an output jack (Esc to cancel)").arg(win.pendingModuleId).arg(win.pendingPortId)
                             }
+                            if (backend.socketProbeText !== "")
+                                return backend.socketProbeText
                             if (win.hoveredJackInfo !== "")
                                 return win.hoveredJackInfo
                             if (backend.lastMidiActivity !== "")
@@ -2033,6 +2145,9 @@ ApplicationWindow {
                     { keys: "M", action: qsTr("Open MIDI setup") },
                     { keys: "G", action: qsTr("Show loaded plugins") },
                     { keys: "C", action: qsTr("Dim or show patch cables") },
+                    { keys: "V", action: qsTr("Toggle live socket voltage probe") },
+                    { keys: "D", action: qsTr("Toggle connection debugger") },
+                    { keys: "I", action: qsTr("Toggle audio analysis panel") },
                     { keys: "Shift+Drag", action: qsTr("Stack a new cable on a connected jack") },
                     { keys: "Ctrl+Drag", action: qsTr("Cycle through cables on a busy jack") },
                     { keys: "Right-Click", action: qsTr("Unplug a cable from a jack") },

@@ -53,6 +53,17 @@ struct TelemetrySnapshot {
     std::array<float, 128> masterWave{};
 };
 
+struct SocketProbeReading {
+    bool valid = false;
+    int samples = 0;
+    double currentV = 0.0;
+    double minV = 0.0;
+    double maxV = 0.0;
+    double rmsV = 0.0;
+    double dcOffsetV = 0.0;
+    int nonFiniteCount = 0;
+};
+
 // Studio-grade real-time rack signal processor backed by a PluginRegistry.
 // - Zero locks and zero allocations during continuous playback, knob dragging, MIDI,
 //   and 30 fps telemetry snapshots.
@@ -80,6 +91,19 @@ public:
     int sampleRate() const { return m_sampleRate; }
     int blockSize() const { return m_blockSize; }
     QStringList processOrder() const;
+
+    // Lock-free hovered-socket voltage probe (GUI selects jack, audio publishes stats).
+    void setHoverProbe(const QString &moduleId, const QString &portId, bool isOutput);
+    void clearHoverProbe();
+    SocketProbeReading hoverProbeReading() const;
+
+    // Lock-free stereo master output capture for live native C++ Audio Analysis & MCP.
+    bool startCapture(int targetFrames);
+    void cancelCapture();
+    bool isCaptureActive() const;
+    bool isCaptureReady() const;
+    double captureProgress() const;
+    bool takeCapture(std::vector<float> &outL, std::vector<float> &outR);
 
 private:
     struct Route {
@@ -190,6 +214,19 @@ private:
     std::atomic<double> m_pubPeakR{0.0};
     std::array<std::array<float, 128>, 2> m_waveBuffers{};
     std::atomic<int> m_pubWaveIdx{0};
+
+    // Lock-free hovered-socket probe (audio thread reads m_probeBuffer, writes double-buffered reading).
+    std::atomic<const float *> m_probeBuffer{nullptr};
+    std::array<SocketProbeReading, 2> m_probeReadings{};
+    std::atomic<int> m_pubProbeIdx{0};
+
+    // Lock-free master stereo capture (pre-allocated on GUI thread, filled on RT audio thread).
+    enum class CaptureState : int { Idle = 0, Capturing = 1, Ready = 2 };
+    std::atomic<int> m_captureState{0};
+    std::atomic<int> m_captureWritten{0};
+    int m_captureTarget = 0;
+    std::vector<float> m_captureL;
+    std::vector<float> m_captureR;
 };
 
 // Core plugin registration helper (midi-cv, clk, seq, vco, vcf, adsr, vca, out).

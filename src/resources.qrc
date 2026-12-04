@@ -3,6 +3,8 @@
         <file alias="Main.qml">qml/Main.qml</file>
         <file alias="IndustrialButton.qml">qml/IndustrialButton.qml</file>
         <file alias="ModuleSidebar.qml">qml/ModuleSidebar.qml</file>
+        <file alias="DebugDrawer.qml">qml/DebugDrawer.qml</file>
+        <file alias="AnalysisDrawer.qml">qml/AnalysisDrawer.qml</file>
         <file alias="RackKnob.qml">qml/RackKnob.qml</file>
         <file alias="RackJack.qml">qml/RackJack.qml</file>
         <file alias="RackModulePanel.qml">qml/RackModulePanel.qml</file>

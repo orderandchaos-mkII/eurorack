@@ -2,6 +2,7 @@
 #include "patchscript.h"
 
 #include <QClipboard>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -90,6 +91,16 @@ Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent)
     connect(&m_registry, &eurorack::PluginRegistry::pluginRegistered, this, &Backend::catalogChanged);
     connect(&m_registry, &eurorack::PluginRegistry::pluginUnregistered, this, &Backend::catalogChanged);
     connect(this, &Backend::rackChanged, this, &Backend::patchCodeChanged);
+    connect(this, &Backend::rackChanged, this, [this] {
+        ++m_rackRevision;
+        emit rackRevisionChanged();
+        if (m_analysisRunning)
+            cancelAudioAnalysis();
+    });
+    connect(this, &Backend::paramsChanged, this, [this] {
+        ++m_rackRevision;
+        emit rackRevisionChanged();
+    });
     connect(&m_midi, &eurorack::MidiService::controlChangeReceived, this, &Backend::handleMidiControlChange);
     connect(&m_midi, &eurorack::MidiService::noteActivity, this, &Backend::handleMidiNoteActivity);
     connect(&m_midi, &eurorack::MidiService::connectionChanged, this, &Backend::midiChanged);
@@ -928,6 +939,8 @@ bool Backend::startAudio() {
 }
 
 void Backend::stopAudio() {
+    if (m_analysisRunning)
+        cancelAudioAnalysis();
     m_audio.stop();
     if (m_playing) {
         m_playing = false;
@@ -2034,6 +2047,173 @@ void Backend::renderOfflineFrames(float *stereoOut, int frameCount) {
     m_engine.renderInterleaved(stereoOut, frameCount);
 }
 
+void Backend::setSocketTooltipsEnabled(bool enabled) {
+    if (m_socketTooltipsEnabled == enabled)
+        return;
+    m_socketTooltipsEnabled = enabled;
+    if (!enabled) {
+        m_engine.clearHoverProbe();
+        m_socketProbeText.clear();
+    } else if (!m_hoveredModId.isEmpty()) {
+        setHoveredJack(m_hoveredModId, m_hoveredPortId, m_hoveredIsOutput);
+    }
+    emit socketProbeChanged();
+}
+
+void Backend::setHoveredJack(const QString &moduleId, const QString &portId, bool isOutput) {
+    m_hoveredModId = moduleId;
+    m_hoveredPortId = portId;
+    m_hoveredIsOutput = isOutput;
+    m_probeHasHold = false;
+
+    QString specLine = QStringLiteral("%1.%2").arg(moduleId, portId);
+    m_hoveredSignalType = QStringLiteral("any");
+    for (const eurorack::ModulePlacement &m : m_topology.modules) {
+        if (m.id != moduleId)
+            continue;
+        if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(m.type)) {
+            const auto &ports = isOutput ? def->ui.outputs : def->ui.inputs;
+            for (const eurorack::PortDef &raw : ports) {
+                if (raw.port == portId) {
+                    const eurorack::PortDef p = eurorack::PluginRegistry::normalizePort(raw, !isOutput);
+                    m_hoveredSignalType = eurorack::signalTypeName(p.signal);
+                    const QString maxStr = p.maxVoltage > 0.0
+                                               ? QStringLiteral("+%1").arg(p.maxVoltage, 0, 'f', 0)
+                                               : QString::number(p.maxVoltage, 'f', 0);
+                    specLine = QStringLiteral("%1.%2 · %3 · %4..%5V")
+                                   .arg(moduleId, portId, m_hoveredSignalType)
+                                   .arg(p.minVoltage, 0, 'f', 0)
+                                   .arg(maxStr);
+                    break;
+                }
+            }
+        }
+        break;
+    }
+    m_hoveredSpecLine = specLine;
+
+    if (m_socketTooltipsEnabled) {
+        m_engine.setHoverProbe(moduleId, portId, isOutput);
+        m_socketProbeText = m_hoveredSpecLine;
+    } else {
+        m_engine.clearHoverProbe();
+        m_socketProbeText.clear();
+    }
+    emit socketProbeChanged();
+}
+
+void Backend::clearHoveredJack() {
+    m_hoveredModId.clear();
+    m_hoveredPortId.clear();
+    m_hoveredSpecLine.clear();
+    m_probeHasHold = false;
+    m_engine.clearHoverProbe();
+    if (!m_socketProbeText.isEmpty()) {
+        m_socketProbeText.clear();
+        emit socketProbeChanged();
+    }
+}
+
+eurorack::DiagnosticReport Backend::diagnosticReport() const {
+    return eurorack::analyseRackConnections(m_topology, m_registry);
+}
+
+QVariantList Backend::debugIssues() const {
+    return diagnosticReport().issuesToVariantList();
+}
+
+int Backend::debugIssueCount() const {
+    return static_cast<int>(diagnosticReport().issues.size());
+}
+
+QVariantMap Backend::debugReportMap() const {
+    return diagnosticReport().toJson().toVariantMap();
+}
+
+bool Backend::startAudioAnalysis(double durationSeconds) {
+    if (!m_playing) {
+        m_analysisStatus = tr("Press Start before measuring live audio.");
+        emit analysisChanged();
+        return false;
+    }
+    const double clampedSec = eurorack::clampVal(durationSeconds, 0.5, 10.0);
+    const int targetFrames = static_cast<int>(std::round(clampedSec * m_engine.sampleRate()));
+    if (!m_engine.startCapture(targetFrames))
+        return false;
+    m_analysisRunning = true;
+    m_analysisProgress = 0.0;
+    m_analysisStatus = tr("Capturing %1 s of stereo output...").arg(clampedSec, 0, 'f', 1);
+    emit analysisChanged();
+    return true;
+}
+
+void Backend::cancelAudioAnalysis() {
+    m_engine.cancelCapture();
+    if (m_analysisRunning) {
+        m_analysisRunning = false;
+        m_analysisProgress = 0.0;
+        m_analysisStatus = tr("Measurement cancelled.");
+        emit analysisChanged();
+    }
+}
+
+void Backend::copyAnalysisJsonToClipboard() {
+    if (m_analysisJson.isEmpty())
+        return;
+    if (QClipboard *cb = QGuiApplication::clipboard())
+        cb->setText(m_analysisJson);
+    m_analysisStatus = tr("Copied analysis JSON to clipboard.");
+    emit analysisChanged();
+}
+
+QVariantMap Backend::analyzeOfflineAudio(double durationSeconds) {
+    const double clampedSec = eurorack::clampVal(durationSeconds, 0.25, 10.0);
+    const int frames = static_cast<int>(std::round(clampedSec * m_engine.sampleRate()));
+    std::vector<float> interleaved(static_cast<size_t>(frames) * 2, 0.0f);
+    m_engine.renderInterleaved(interleaved.data(), frames);
+    std::vector<float> left(static_cast<size_t>(frames));
+    std::vector<float> right(static_cast<size_t>(frames));
+    for (int i = 0; i < frames; ++i) {
+        left[static_cast<size_t>(i)] = interleaved[static_cast<size_t>(i * 2)];
+        right[static_cast<size_t>(i)] = interleaved[static_cast<size_t>(i * 2 + 1)];
+    }
+    const eurorack::AudioAnalysisReport rep =
+        eurorack::analyzeStereoAudio(left.data(), right.data(), frames, m_engine.sampleRate());
+    m_analysisReport = rep.toVariantMap();
+    m_analysisJson = QString::fromUtf8(QJsonDocument(rep.toJson()).toJson(QJsonDocument::Indented));
+    m_analysisStatus = tr("Measured %1 s (%2 kHz).").arg(rep.durationSeconds, 0, 'f', 1).arg(rep.sampleRate / 1000.0, 0, 'f', 0);
+    emit analysisChanged();
+    return m_analysisReport;
+}
+
+void Backend::recordAgentActivity(const QString &tool, const QString &status,
+                                  const QVariantMap &summary, int durationMs) {
+    QVariantMap entry;
+    entry.insert(QStringLiteral("tool"), tool);
+    entry.insert(QStringLiteral("status"), status);
+    entry.insert(QStringLiteral("durationMs"), durationMs);
+    entry.insert(QStringLiteral("timestamp"), QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")));
+    entry.insert(QStringLiteral("summary"), summary);
+    m_agentActivity.prepend(entry);
+    while (m_agentActivity.size() > 50)
+        m_agentActivity.removeLast();
+    emit agentActivityChanged();
+}
+
+void Backend::setAgentPresentation(const QString &caption, const QString &moduleId) {
+    m_agentCaption = caption;
+    m_agentHighlightModuleId = moduleId;
+    emit agentCaptionChanged();
+}
+
+void Backend::clearAgentPresentation() {
+    if (m_agentCaption.isEmpty() && m_agentHighlightModuleId.isEmpty())
+        return;
+    m_agentCaption.clear();
+    m_agentHighlightModuleId.clear();
+    emit agentCaptionChanged();
+}
+
 void Backend::refreshTelemetryNow() {
     const eurorack::TelemetrySnapshot snap = m_engine.telemetry();
     QVariantMap nextLeds;
@@ -2048,5 +2228,71 @@ void Backend::refreshTelemetryNow() {
     m_masterPeakR = snap.masterPeakR;
     for (int i = 0; i < static_cast<int>(snap.masterWave.size()) && i < m_masterWave.size(); ++i)
         m_masterWave[i] = static_cast<double>(snap.masterWave[static_cast<size_t>(i)]);
+
+    // Update live hovered-socket voltage probe readout with 400 ms peak hold.
+    if (m_socketTooltipsEnabled && !m_hoveredModId.isEmpty()) {
+        const eurorack::SocketProbeReading rd = m_engine.hoverProbeReading();
+        if (rd.valid && rd.samples > 0) {
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            constexpr qint64 kHoldMs = 400;
+            if (!m_probeHasHold) {
+                m_probeHoldMin = rd.minV;
+                m_probeHoldMax = rd.maxV;
+                m_probeHoldMinAt = nowMs;
+                m_probeHoldMaxAt = nowMs;
+                m_probeHasHold = true;
+            } else {
+                if (rd.minV <= m_probeHoldMin || nowMs - m_probeHoldMinAt >= kHoldMs) {
+                    m_probeHoldMin = rd.minV;
+                    m_probeHoldMinAt = nowMs;
+                }
+                if (rd.maxV >= m_probeHoldMax || nowMs - m_probeHoldMaxAt >= kHoldMs) {
+                    m_probeHoldMax = rd.maxV;
+                    m_probeHoldMaxAt = nowMs;
+                }
+            }
+            auto fmtSigned = [](double v) {
+                const double c = std::abs(v) < 0.005 ? 0.0 : v;
+                return QStringLiteral("%1%2V").arg(c < 0.0 ? QStringLiteral("-") : QStringLiteral("+")).arg(std::abs(c), 0, 'f', 2);
+            };
+            QString live = QStringLiteral("now %1 · min %2 · max %3")
+                               .arg(fmtSigned(rd.currentV), fmtSigned(m_probeHoldMin), fmtSigned(m_probeHoldMax));
+            if (m_hoveredSignalType == QStringLiteral("audio") || m_hoveredSignalType == QStringLiteral("any"))
+                live += QStringLiteral(" · RMS %1V").arg(rd.rmsV, 0, 'f', 2);
+            const QString nextText = m_hoveredSpecLine + QStringLiteral("   |   ") + live;
+            if (nextText != m_socketProbeText) {
+                m_socketProbeText = nextText;
+                emit socketProbeChanged();
+            }
+        }
+    }
+
+    // Poll live stereo capture progress and run native C++ Audio Analysis upon completion.
+    if (m_analysisRunning) {
+        if (m_engine.isCaptureReady()) {
+            std::vector<float> left, right;
+            if (m_engine.takeCapture(left, right)) {
+                const eurorack::AudioAnalysisReport rep =
+                    eurorack::analyzeStereoAudio(left.data(), right.data(),
+                                                 static_cast<int>(left.size()), m_engine.sampleRate());
+                m_analysisReport = rep.toVariantMap();
+                m_analysisJson = QString::fromUtf8(QJsonDocument(rep.toJson()).toJson(QJsonDocument::Indented));
+                m_analysisStatus = tr("Measured %1 s (%2 kHz).")
+                                       .arg(rep.durationSeconds, 0, 'f', 1)
+                                       .arg(rep.sampleRate / 1000.0, 0, 'f', 0);
+            }
+            m_analysisRunning = false;
+            m_analysisProgress = 1.0;
+            emit analysisChanged();
+        } else if (m_engine.isCaptureActive()) {
+            m_analysisProgress = m_engine.captureProgress();
+            emit analysisChanged();
+        } else {
+            m_analysisRunning = false;
+            m_analysisProgress = 0.0;
+            emit analysisChanged();
+        }
+    }
+
     emit telemetryChanged();
 }

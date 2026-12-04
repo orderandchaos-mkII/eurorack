@@ -120,6 +120,11 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error, boo
     // Lock only for structural topology swaps (never contended by knob drags or telemetry).
     QMutexLocker locker(&m_swapMutex);
 
+    // Clear hover probe pointer and cancel any in-flight audio capture before mutating graph buffers.
+    m_probeBuffer.store(nullptr, std::memory_order_release);
+    if (m_captureState.load(std::memory_order_acquire) == static_cast<int>(CaptureState::Capturing))
+        m_captureState.store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
+
     // Flush any queued parameter edits into surviving modules before reusing them.
     if (m_graph)
         drainParamQueue(m_graph.get());
@@ -591,6 +596,54 @@ void RackEngine::processBlock(Graph *graph) {
         const LedSlot &slot = graph->ledSlots[i];
         graph->ledValues[i].store(slot.mod->ledValue(slot.ledId), std::memory_order_relaxed);
     }
+
+    // Lock-free hovered-socket voltage probe accumulation.
+    if (const float *probeBuf = m_probeBuffer.load(std::memory_order_acquire)) {
+        SocketProbeReading rd;
+        rd.valid = true;
+        rd.samples = m_blockSize;
+        double minV = 1e30, maxV = -1e30, sumV = 0.0, sumSq = 0.0;
+        int finiteN = 0;
+        for (int i = 0; i < m_blockSize; ++i) {
+            const float v = probeBuf[i];
+            if (std::isfinite(v)) {
+                const double d = static_cast<double>(v);
+                minV = std::min(minV, d);
+                maxV = std::max(maxV, d);
+                sumV += d;
+                sumSq += d * d;
+                ++finiteN;
+            } else {
+                ++rd.nonFiniteCount;
+            }
+        }
+        const float last = probeBuf[m_blockSize - 1];
+        rd.currentV = std::isfinite(last) ? static_cast<double>(last) : 0.0;
+        if (finiteN > 0) {
+            rd.minV = minV;
+            rd.maxV = maxV;
+            rd.dcOffsetV = sumV / static_cast<double>(finiteN);
+            rd.rmsV = std::sqrt(sumSq / static_cast<double>(finiteN));
+        }
+        const int pWrite = 1 - m_pubProbeIdx.load(std::memory_order_relaxed);
+        m_probeReadings[static_cast<size_t>(pWrite)] = rd;
+        m_pubProbeIdx.store(pWrite, std::memory_order_release);
+    }
+
+    // Lock-free master stereo capture for native C++ Audio Analysis & MCP measure_audio.
+    if (m_captureState.load(std::memory_order_acquire) == static_cast<int>(CaptureState::Capturing)) {
+        int written = m_captureWritten.load(std::memory_order_relaxed);
+        const int remain = m_captureTarget - written;
+        const int take = std::min(remain, m_blockSize);
+        for (int i = 0; i < take; ++i) {
+            m_captureL[static_cast<size_t>(written + i)] = static_cast<float>(m_mixL[static_cast<size_t>(i)]);
+            m_captureR[static_cast<size_t>(written + i)] = static_cast<float>(m_mixR[static_cast<size_t>(i)]);
+        }
+        written += take;
+        m_captureWritten.store(written, std::memory_order_relaxed);
+        if (written >= m_captureTarget)
+            m_captureState.store(static_cast<int>(CaptureState::Ready), std::memory_order_release);
+    }
 }
 
 void RackEngine::renderInterleaved(float *outStereo, int frameCount) {
@@ -643,6 +696,76 @@ TelemetrySnapshot RackEngine::telemetry() const {
 
 QStringList RackEngine::processOrder() const {
     return m_guiProcessOrder;
+}
+
+void RackEngine::setHoverProbe(const QString &moduleId, const QString &portId, bool isOutput) {
+    if (!m_graph || moduleId.isEmpty() || portId.isEmpty()) {
+        clearHoverProbe();
+        return;
+    }
+    auto it = m_graph->instances.find(moduleId);
+    if (it == m_graph->instances.end() || !it->second) {
+        clearHoverProbe();
+        return;
+    }
+    const float *buf = isOutput ? it->second->outputBuffer(portId) : it->second->inputBuffer(portId);
+    m_probeReadings[0] = {};
+    m_probeReadings[1] = {};
+    m_probeBuffer.store(buf, std::memory_order_release);
+}
+
+void RackEngine::clearHoverProbe() {
+    m_probeBuffer.store(nullptr, std::memory_order_release);
+}
+
+SocketProbeReading RackEngine::hoverProbeReading() const {
+    if (!m_probeBuffer.load(std::memory_order_acquire))
+        return {};
+    const int idx = m_pubProbeIdx.load(std::memory_order_acquire);
+    return m_probeReadings[static_cast<size_t>(idx)];
+}
+
+bool RackEngine::startCapture(int targetFrames) {
+    if (targetFrames <= 0)
+        return false;
+    if (m_captureState.load(std::memory_order_acquire) == static_cast<int>(CaptureState::Capturing))
+        return false;
+    m_captureState.store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
+    m_captureL.assign(static_cast<size_t>(targetFrames), 0.0f);
+    m_captureR.assign(static_cast<size_t>(targetFrames), 0.0f);
+    m_captureTarget = targetFrames;
+    m_captureWritten.store(0, std::memory_order_relaxed);
+    m_captureState.store(static_cast<int>(CaptureState::Capturing), std::memory_order_release);
+    return true;
+}
+
+void RackEngine::cancelCapture() {
+    m_captureState.store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
+}
+
+bool RackEngine::isCaptureActive() const {
+    return m_captureState.load(std::memory_order_acquire) == static_cast<int>(CaptureState::Capturing);
+}
+
+bool RackEngine::isCaptureReady() const {
+    return m_captureState.load(std::memory_order_acquire) == static_cast<int>(CaptureState::Ready);
+}
+
+double RackEngine::captureProgress() const {
+    if (m_captureTarget <= 0)
+        return 0.0;
+    return clampVal(static_cast<double>(m_captureWritten.load(std::memory_order_relaxed))
+                        / static_cast<double>(m_captureTarget),
+                    0.0, 1.0);
+}
+
+bool RackEngine::takeCapture(std::vector<float> &outL, std::vector<float> &outR) {
+    if (m_captureState.load(std::memory_order_acquire) != static_cast<int>(CaptureState::Ready))
+        return false;
+    outL = m_captureL;
+    outR = m_captureR;
+    m_captureState.store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
+    return true;
 }
 
 } // namespace eurorack

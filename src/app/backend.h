@@ -7,7 +7,9 @@
 
 #include <memory>
 
+#include "audio_analysis.h"
 #include "audiobackend.h"
+#include "diagnostics.h"
 #include "dsp.h"
 #include "filepicker.h"
 #include "midiservice.h"
@@ -55,6 +57,19 @@ class Backend : public QObject {
     Q_PROPERTY(QString midiLearnTarget READ midiLearnTarget WRITE setMidiLearnTarget NOTIFY midiChanged)
     Q_PROPERTY(QVariantMap midiMappings READ midiMappings NOTIFY midiChanged)
     Q_PROPERTY(QString lastMidiActivity READ lastMidiActivity NOTIFY midiChanged)
+    Q_PROPERTY(int rackRevision READ rackRevision NOTIFY rackRevisionChanged)
+    Q_PROPERTY(bool socketTooltipsEnabled READ socketTooltipsEnabled WRITE setSocketTooltipsEnabled NOTIFY socketProbeChanged)
+    Q_PROPERTY(QString socketProbeText READ socketProbeText NOTIFY socketProbeChanged)
+    Q_PROPERTY(QVariantList debugIssues READ debugIssues NOTIFY rackChanged)
+    Q_PROPERTY(int debugIssueCount READ debugIssueCount NOTIFY rackChanged)
+    Q_PROPERTY(bool analysisRunning READ analysisRunning NOTIFY analysisChanged)
+    Q_PROPERTY(double analysisProgress READ analysisProgress NOTIFY analysisChanged)
+    Q_PROPERTY(QVariantMap analysisReport READ analysisReport NOTIFY analysisChanged)
+    Q_PROPERTY(QString analysisJson READ analysisJson NOTIFY analysisChanged)
+    Q_PROPERTY(QString analysisStatus READ analysisStatus NOTIFY analysisChanged)
+    Q_PROPERTY(QVariantList agentActivity READ agentActivity NOTIFY agentActivityChanged)
+    Q_PROPERTY(QString agentCaption READ agentCaption NOTIFY agentCaptionChanged)
+    Q_PROPERTY(QString agentHighlightModuleId READ agentHighlightModuleId NOTIFY agentCaptionChanged)
 
 public:
     explicit Backend(FilePicker *filePicker = nullptr, bool loadUserPlugins = true,
@@ -114,6 +129,20 @@ public:
     void setMidiLearnTarget(const QString &target);
     QVariantMap midiMappings() const;
     QString lastMidiActivity() const { return m_lastMidiActivity; }
+    int rackRevision() const { return m_rackRevision; }
+    bool socketTooltipsEnabled() const { return m_socketTooltipsEnabled; }
+    void setSocketTooltipsEnabled(bool enabled);
+    QString socketProbeText() const { return m_socketProbeText; }
+    QVariantList debugIssues() const;
+    int debugIssueCount() const;
+    bool analysisRunning() const { return m_analysisRunning; }
+    double analysisProgress() const { return m_analysisProgress; }
+    QVariantMap analysisReport() const { return m_analysisReport; }
+    QString analysisJson() const { return m_analysisJson; }
+    QString analysisStatus() const { return m_analysisStatus; }
+    QVariantList agentActivity() const { return m_agentActivity; }
+    QString agentCaption() const { return m_agentCaption; }
+    QString agentHighlightModuleId() const { return m_agentHighlightModuleId; }
 
     Q_INVOKABLE void togglePlayback();
     Q_INVOKABLE bool startAudio();
@@ -150,6 +179,22 @@ public:
     Q_INVOKABLE bool connectMidiPort(const QString &portId);
     Q_INVOKABLE void clearMidiMapping(const QString &moduleId, const QString &paramId);
     Q_INVOKABLE void triggerTestNote(int note, bool on);
+
+    Q_INVOKABLE void setHoveredJack(const QString &moduleId, const QString &portId, bool isOutput);
+    Q_INVOKABLE void clearHoveredJack();
+    Q_INVOKABLE QVariantMap debugReportMap() const;
+    Q_INVOKABLE bool startAudioAnalysis(double durationSeconds = 2.0);
+    Q_INVOKABLE void cancelAudioAnalysis();
+    Q_INVOKABLE void copyAnalysisJsonToClipboard();
+    Q_INVOKABLE QVariantMap analyzeOfflineAudio(double durationSeconds = 1.0);
+
+    // MCP / Agent presentation & activity hooks (reused by Analysis -> Activity tab & MCP server).
+    void recordAgentActivity(const QString &tool, const QString &status,
+                             const QVariantMap &summary, int durationMs);
+    void setAgentPresentation(const QString &caption, const QString &moduleId = {});
+    void clearAgentPresentation();
+    const eurorack::RackTopology &topology() const { return m_topology; }
+    eurorack::DiagnosticReport diagnosticReport() const;
 
     Q_INVOKABLE bool applyPatchScript(const QString &source);
     Q_INVOKABLE void copyPatchCodeToClipboard();
@@ -191,6 +236,11 @@ signals:
     void windowActiveChanged();
     void scriptStatusChanged();
     void midiChanged();
+    void rackRevisionChanged();
+    void socketProbeChanged();
+    void analysisChanged();
+    void agentActivityChanged();
+    void agentCaptionChanged();
 
 private:
     struct FactoryPatch {
@@ -243,6 +293,31 @@ private:
     bool m_midiLearnActive = false;
     QString m_midiLearnTarget;
     QString m_lastMidiActivity;
+    int m_rackRevision = 1;
+
+    // Socket voltage probe state (400 ms peak hold matching eurorack-js/src/js/audio/socket-probe.js).
+    bool m_socketTooltipsEnabled = true;
+    QString m_hoveredModId;
+    QString m_hoveredPortId;
+    bool m_hoveredIsOutput = false;
+    QString m_hoveredSpecLine;
+    QString m_hoveredSignalType;
+    QString m_socketProbeText;
+    double m_probeHoldMin = 0.0;
+    double m_probeHoldMax = 0.0;
+    qint64 m_probeHoldMinAt = 0;
+    qint64 m_probeHoldMaxAt = 0;
+    bool m_probeHasHold = false;
+
+    // Native C++ audio analysis & MCP activity/presentation state.
+    bool m_analysisRunning = false;
+    double m_analysisProgress = 0.0;
+    QVariantMap m_analysisReport;
+    QString m_analysisJson;
+    QString m_analysisStatus;
+    QVariantList m_agentActivity;
+    QString m_agentCaption;
+    QString m_agentHighlightModuleId;
 
     bool m_playing = false;
 
