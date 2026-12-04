@@ -7,20 +7,31 @@ Rectangle {
     id: panel
 
     required property var moduleData
+    property var liveParams: ({})
     property var moduleLeds: ({})
     property var connectedPorts: ({})
     property bool selected: false
     property string pendingKey: ""
+    property string dropTargetKey: ""
     property bool pendingIsOutput: false
+    property bool midiLearnActive: false
+    property string midiLearnTarget: ""
+    property var midiMappedParams: ({})
     property int hpUnit: 24
 
     signal selectRequested(string moduleId)
     signal removeRequested(string moduleId)
-    signal paramEdited(string moduleId, string paramId, real value)
+    signal paramEdited(string moduleId, string paramId, real value, bool commit)
+    signal paramDragFinished()
+    signal midiLearnSelected(string moduleId, string paramId)
     signal clickedJack(string moduleId, string portId, bool isOutput)
+    signal jackDragStarted(string moduleId, string portId, bool isOutput, bool shiftHeld, Item jackItem, real localX, real localY)
+    signal jackDragMoved(Item jackItem, real localX, real localY)
+    signal jackDragEnded(Item jackItem, real localX, real localY)
     signal disconnectRequested(string moduleId, string portId, bool isOutput)
     signal hoveredJack(string moduleId, string portId, string label, string signalType, bool isOutput, bool entered)
     signal jackRegistered(string key, Item jackItem)
+    signal jackUnregistered(string key, Item jackItem)
 
     // Matches eurorack-js HP widths cleanly scaled so 2HP..4HP panels stay crisp & flush
     readonly property int panelWidth: moduleData.type === "seq"
@@ -66,9 +77,11 @@ Rectangle {
     }
 
     function paramValue(paramId, fallback) {
-        if (!moduleData.params || moduleData.params[paramId] === undefined)
-            return fallback
-        return moduleData.params[paramId]
+        if (liveParams && liveParams[paramId] !== undefined)
+            return liveParams[paramId]
+        if (moduleData.params && moduleData.params[paramId] !== undefined)
+            return moduleData.params[paramId]
+        return fallback
     }
 
     function isConnected(portId, isOutput) {
@@ -85,6 +98,20 @@ Rectangle {
         if (pendingKey === "")
             return false
         return isOutput !== pendingIsOutput
+    }
+
+    function isDropTarget(portId, isOutput) {
+        if (dropTargetKey === "")
+            return false
+        return dropTargetKey === ((isOutput ? "out:" : "in:") + moduleData.id + "." + portId)
+    }
+
+    function isMidiLearning(paramId) {
+        return midiLearnActive && midiLearnTarget === (moduleData.id + "." + paramId)
+    }
+
+    function isMidiMapped(paramId) {
+        return !!(midiMappedParams && midiMappedParams[moduleData.id + "." + paramId])
     }
 
     MouseArea {
@@ -233,6 +260,7 @@ Rectangle {
                         spacing: 1
 
                         RackKnob {
+                            objectName: "knob-" + panel.moduleData.id + "-" + stepKey
                             anchors.horizontalCenter: parent.horizontalCenter
                             label: stepNum.toString()
                             small: true
@@ -240,7 +268,12 @@ Rectangle {
                             maxValue: 1.0
                             defaultValue: 0.0
                             value: panel.paramValue(stepKey, 0.0)
-                            onValueEdited: function(v) { panel.paramEdited(panel.moduleData.id, stepKey, v) }
+                            midiLearnMode: panel.midiLearnActive
+                            midiLearning: panel.isMidiLearning(stepKey)
+                            midiMapped: panel.isMidiMapped(stepKey)
+                            onValueEdited: function(v, c) { panel.paramEdited(panel.moduleData.id, stepKey, v, c) }
+                            onDragFinished: panel.paramDragFinished()
+                            onLearnSelected: panel.midiLearnSelected(panel.moduleData.id, stepKey)
                         }
 
                         Row {
@@ -267,7 +300,7 @@ Rectangle {
                                 MouseArea {
                                     anchors.fill: parent
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: panel.paramEdited(panel.moduleData.id, gateKey, gateOn ? 0.0 : 1.0)
+                                    onClicked: panel.paramEdited(panel.moduleData.id, gateKey, gateOn ? 0.0 : 1.0, true)
                                 }
                             }
                         }
@@ -284,6 +317,7 @@ Rectangle {
                     model: panel.moduleData.type === "seq" ? panel.moduleData.knobs.slice(8) : []
                     delegate: RackKnob {
                         required property var modelData
+                        objectName: "knob-" + panel.moduleData.id + "-" + modelData.param
                         label: modelData.label
                         small: true
                         minValue: modelData.min
@@ -292,7 +326,12 @@ Rectangle {
                         stepSize: modelData.step
                         positions: modelData.positions
                         value: panel.paramValue(modelData.param, modelData.defaultValue)
-                        onValueEdited: function(v) { panel.paramEdited(panel.moduleData.id, modelData.param, v) }
+                        midiLearnMode: panel.midiLearnActive
+                        midiLearning: panel.isMidiLearning(modelData.param)
+                        midiMapped: panel.isMidiMapped(modelData.param)
+                        onValueEdited: function(v, c) { panel.paramEdited(panel.moduleData.id, modelData.param, v, c) }
+                        onDragFinished: panel.paramDragFinished()
+                        onLearnSelected: panel.midiLearnSelected(panel.moduleData.id, modelData.param)
                     }
                 }
             }
@@ -315,6 +354,7 @@ Rectangle {
                     model: panel.moduleData.type === "seq" ? [] : panel.moduleData.knobs
                     delegate: RackKnob {
                         required property var modelData
+                        objectName: "knob-" + panel.moduleData.id + "-" + modelData.param
                         Layout.alignment: Qt.AlignHCenter
                         label: modelData.label
                         small: modelData.small || panel.moduleData.hp <= 2
@@ -324,7 +364,12 @@ Rectangle {
                         stepSize: modelData.step
                         positions: modelData.positions
                         value: panel.paramValue(modelData.param, modelData.defaultValue)
-                        onValueEdited: function(v) { panel.paramEdited(panel.moduleData.id, modelData.param, v) }
+                        midiLearnMode: panel.midiLearnActive
+                        midiLearning: panel.isMidiLearning(modelData.param)
+                        midiMapped: panel.isMidiMapped(modelData.param)
+                        onValueEdited: function(v, c) { panel.paramEdited(panel.moduleData.id, modelData.param, v, c) }
+                        onDragFinished: panel.paramDragFinished()
+                        onLearnSelected: panel.midiLearnSelected(panel.moduleData.id, modelData.param)
                     }
                 }
             }
@@ -361,7 +406,7 @@ Rectangle {
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: panel.paramEdited(panel.moduleData.id, modelData.param, isOn ? 0.0 : 1.0)
+                                onClicked: panel.paramEdited(panel.moduleData.id, modelData.param, isOn ? 0.0 : 1.0, true)
                             }
                         }
 
@@ -406,7 +451,7 @@ Rectangle {
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: panel.paramEdited(panel.moduleData.id, modelData.param, activeBtn ? 0.0 : 1.0)
+                            onClicked: panel.paramEdited(panel.moduleData.id, modelData.param, activeBtn ? 0.0 : 1.0, true)
                         }
                     }
                 }
@@ -459,10 +504,15 @@ Rectangle {
                             connected: panel.isConnected(modelData.port, true)
                             activeSource: panel.isActiveSource(modelData.port, true)
                             compatibleTarget: panel.isCompatibleTarget(modelData.port, true)
+                            dropTarget: panel.isDropTarget(modelData.port, true)
                             onClickedJack: function(m, p, o) { panel.clickedJack(m, p, o) }
+                            onDragStarted: function(m, p, o, sh, item, lx, ly) { panel.jackDragStarted(m, p, o, sh, item, lx, ly) }
+                            onDragMoved: function(item, lx, ly) { panel.jackDragMoved(item, lx, ly) }
+                            onDragEnded: function(item, lx, ly) { panel.jackDragEnded(item, lx, ly) }
                             onDisconnectRequested: function(m, p, o) { panel.disconnectRequested(m, p, o) }
                             onHoveredJack: function(m, p, l, s, o, e) { panel.hoveredJack(m, p, l, s, o, e) }
                             onJackPositionChanged: function(k, item) { panel.jackRegistered(k, item) }
+                            onJackUnregistered: function(k, item) { panel.jackUnregistered(k, item) }
                         }
                     }
                 }
@@ -507,10 +557,15 @@ Rectangle {
                             connected: panel.isConnected(modelData.port, false)
                             activeSource: panel.isActiveSource(modelData.port, false)
                             compatibleTarget: panel.isCompatibleTarget(modelData.port, false)
+                            dropTarget: panel.isDropTarget(modelData.port, false)
                             onClickedJack: function(m, p, o) { panel.clickedJack(m, p, o) }
+                            onDragStarted: function(m, p, o, sh, item, lx, ly) { panel.jackDragStarted(m, p, o, sh, item, lx, ly) }
+                            onDragMoved: function(item, lx, ly) { panel.jackDragMoved(item, lx, ly) }
+                            onDragEnded: function(item, lx, ly) { panel.jackDragEnded(item, lx, ly) }
                             onDisconnectRequested: function(m, p, o) { panel.disconnectRequested(m, p, o) }
                             onHoveredJack: function(m, p, l, s, o, e) { panel.hoveredJack(m, p, l, s, o, e) }
                             onJackPositionChanged: function(k, item) { panel.jackRegistered(k, item) }
+                            onJackUnregistered: function(k, item) { panel.jackUnregistered(k, item) }
                         }
                     }
                 }

@@ -311,6 +311,14 @@ QString formatPatchScript(const RackTopology &topology, const PluginRegistry &re
                               formatEndpoint(cable.toModule, cable.toPort)));
     }
 
+    QStringList midiKeys = topology.midiMappings.keys();
+    std::sort(midiKeys.begin(), midiKeys.end());
+    for (const QString &key : midiKeys) {
+        const MidiMapping &m = topology.midiMappings.value(key);
+        lines.append(QStringLiteral("%1.midi(%2, { \"moduleId\": %3, \"paramId\": %4 })")
+                         .arg(receiver, quoteJson(key), quoteJson(m.moduleId), quoteJson(m.paramId)));
+    }
+
     return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
 }
 
@@ -466,8 +474,41 @@ PatchScriptResult evaluatePatchScript(const QString &source, const PluginRegistr
         result.topology.cables.append({fromMod, fromPort, toMod, toPort});
     }
 
+    // Parse optional MIDI CC mappings declared via .midi("ch:cc", { moduleId, paramId }).
+    const QJsonObject midiObj = desc.value(QStringLiteral("midiMappings")).toObject();
+    for (auto it = midiObj.begin(); it != midiObj.end(); ++it) {
+        if (!it.value().isObject()) {
+            result.error = QStringLiteral("MIDI mapping \"%1\" must be an object.").arg(it.key());
+            return result;
+        }
+        const QJsonObject mObj = it.value().toObject();
+        const QString modId = mObj.value(QStringLiteral("moduleId")).toString();
+        const QString paramId = mObj.value(QStringLiteral("paramId")).toString();
+        if (modId.isEmpty() && paramId.isEmpty())
+            continue;
+        if (!modTypes.contains(modId)) {
+            result.error = QStringLiteral("MIDI mapping \"%1\" references missing module \"%2\".").arg(it.key(), modId);
+            return result;
+        }
+        const ModuleDefinition *def = registry.moduleDefinition(modTypes.value(modId));
+        bool foundParam = false;
+        if (def) {
+            for (const ControlDef &c : def->ui.knobs)
+                if (c.param == paramId) foundParam = true;
+            for (const ControlDef &c : def->ui.switches)
+                if (c.param == paramId) foundParam = true;
+            for (const ControlDef &c : def->ui.buttons)
+                if (c.param == paramId) foundParam = true;
+        }
+        if (!foundParam) {
+            result.error = QStringLiteral("MIDI mapping \"%1\" references unknown parameter \"%2.%3\".").arg(it.key(), modId, paramId);
+            return result;
+        }
+        result.topology.midiMappings.insert(it.key(), {modId, paramId});
+    }
+
     // Dry-run compile the signal graph to verify topology & collect process order.
-    RackEngine dryEngine(const_cast<PluginRegistry *>(&registry), registry.sampleRate(), registry.blockSize());
+    RackEngine dryEngine(const_cast<PluginRegistry *>(&registry), nullptr, registry.sampleRate(), registry.blockSize());
     QString graphErr;
     if (!dryEngine.applyTopology(result.topology, &graphErr)) {
         result.error = graphErr;

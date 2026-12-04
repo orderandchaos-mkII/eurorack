@@ -1,4 +1,5 @@
 #include "dsp.h"
+#include "midiservice.h"
 
 #include <QSet>
 
@@ -6,8 +7,9 @@
 
 namespace eurorack {
 
-RackEngine::RackEngine(PluginRegistry *registry, int sampleRate, int blockSize)
+RackEngine::RackEngine(PluginRegistry *registry, MidiService *midi, int sampleRate, int blockSize)
     : m_registry(registry),
+      m_midi(midi),
       m_sampleRate(sampleRate > 0 ? sampleRate : 44100),
       m_blockSize(blockSize > 0 ? blockSize : kBlockSize),
       m_graph(std::make_unique<Graph>()),
@@ -130,6 +132,7 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error) {
         }
         for (auto it = spec.params.constBegin(); it != spec.params.constEnd(); ++it)
             mod->setParam(it.key(), it.value());
+        mod->setMidiService(m_midi);
 
         const ModuleDefinition *def = m_registry->moduleDefinition(spec.type);
         if (def && def->role == ModuleRole::AudioOutput) {
@@ -333,6 +336,9 @@ void RackEngine::processBlock() {
     if (!m_graph)
         return;
 
+    if (m_midi)
+        m_midi->beginBlock();
+
     for (const QString &modId : m_graph->order) {
         if (m_graph->audioOutputSet.contains(modId))
             continue;
@@ -383,6 +389,9 @@ void RackEngine::processBlock() {
                         static_cast<size_t>(m_blockSize) * sizeof(float));
         }
     }
+
+    if (m_midi)
+        m_midi->endBlock();
 
     for (int i = 0; i < m_blockSize; ++i) {
         float l = std::clamp(m_mixL[static_cast<size_t>(i)], -1.0f, 1.0f);

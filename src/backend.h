@@ -11,6 +11,7 @@
 
 #include "dsp.h"
 #include "filepicker.h"
+#include "midiservice.h"
 
 class RackAudioDevice;
 
@@ -19,6 +20,7 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList catalog READ catalog NOTIFY catalogChanged)
     Q_PROPERTY(QVariantList plugins READ plugins NOTIFY catalogChanged)
     Q_PROPERTY(QVariantList modules READ modules NOTIFY rackChanged)
+    Q_PROPERTY(QVariantMap moduleParams READ moduleParams NOTIFY paramsChanged)
     Q_PROPERTY(QVariantList cables READ cables NOTIFY rackChanged)
     Q_PROPERTY(QVariantMap leds READ leds NOTIFY telemetryChanged)
     Q_PROPERTY(double masterPeakL READ masterPeakL NOTIFY telemetryChanged)
@@ -39,10 +41,17 @@ class Backend : public QObject {
     Q_PROPERTY(int moduleCount READ moduleCount NOTIFY rackChanged)
     Q_PROPERTY(int cableCount READ cableCount NOTIFY rackChanged)
     Q_PROPERTY(int rowCount READ rowCount NOTIFY rackChanged)
-    Q_PROPERTY(QString patchCode READ patchCode NOTIFY rackChanged)
+    Q_PROPERTY(QString patchCode READ patchCode NOTIFY patchCodeChanged)
     Q_PROPERTY(QString scriptStatus READ scriptStatus NOTIFY scriptStatusChanged)
     Q_PROPERTY(bool scriptHasError READ scriptHasError NOTIFY scriptStatusChanged)
     Q_PROPERTY(QString scriptDiagnostics READ scriptDiagnostics NOTIFY scriptStatusChanged)
+    Q_PROPERTY(bool midiAvailable READ midiAvailable CONSTANT)
+    Q_PROPERTY(QVariantList midiPorts READ midiPorts NOTIFY midiChanged)
+    Q_PROPERTY(QString midiConnectedPort READ midiConnectedPort NOTIFY midiChanged)
+    Q_PROPERTY(bool midiLearnActive READ midiLearnActive WRITE setMidiLearnActive NOTIFY midiChanged)
+    Q_PROPERTY(QString midiLearnTarget READ midiLearnTarget WRITE setMidiLearnTarget NOTIFY midiChanged)
+    Q_PROPERTY(QVariantMap midiMappings READ midiMappings NOTIFY midiChanged)
+    Q_PROPERTY(QString lastMidiActivity READ lastMidiActivity NOTIFY midiChanged)
 
 public:
     explicit Backend(FilePicker *filePicker = nullptr, bool loadUserPlugins = true,
@@ -52,10 +61,12 @@ public:
     eurorack::PluginRegistry &pluginRegistry() { return m_registry; }
     const eurorack::PluginRegistry &pluginRegistry() const { return m_registry; }
     eurorack::RackEngine &engine() { return m_engine; }
+    eurorack::MidiService &midiService() { return m_midi; }
 
     QVariantList catalog() const;
     QVariantList plugins() const;
     QVariantList modules() const;
+    QVariantMap moduleParams() const { return m_moduleParams; }
     QVariantList cables() const;
     QVariantMap leds() const { return m_leds; }
     double masterPeakL() const { return m_masterPeakL; }
@@ -84,6 +95,15 @@ public:
     QString scriptStatus() const { return m_scriptStatus; }
     bool scriptHasError() const { return m_scriptHasError; }
     QString scriptDiagnostics() const { return m_scriptDiagnostics; }
+    bool midiAvailable() const { return m_midi.isAvailable(); }
+    QVariantList midiPorts() const;
+    QString midiConnectedPort() const { return m_midi.connectedPortId(); }
+    bool midiLearnActive() const { return m_midiLearnActive; }
+    void setMidiLearnActive(bool active);
+    QString midiLearnTarget() const { return m_midiLearnTarget; }
+    void setMidiLearnTarget(const QString &target);
+    QVariantMap midiMappings() const;
+    QString lastMidiActivity() const { return m_lastMidiActivity; }
 
     Q_INVOKABLE void togglePlayback();
     Q_INVOKABLE bool startAudio();
@@ -98,11 +118,20 @@ public:
     Q_INVOKABLE bool moveModuleToRow(const QString &moduleId, int targetRow);
     Q_INVOKABLE bool setModuleParam(const QString &moduleId, const QString &paramId, double value,
                                     bool recordUndo = true);
+    Q_INVOKABLE void commitHistory();
     Q_INVOKABLE bool connectCable(const QString &fromModule, const QString &fromPort,
                                   const QString &toModule, const QString &toPort);
+    Q_INVOKABLE bool moveCable(const QString &oldToModule, const QString &oldToPort,
+                               const QString &fromModule, const QString &fromPort,
+                               const QString &newToModule, const QString &newToPort);
     Q_INVOKABLE bool disconnectCable(const QString &toModule, const QString &toPort);
     Q_INVOKABLE bool disconnectPort(const QString &moduleId, const QString &portId, bool isOutput);
     Q_INVOKABLE void clearCables();
+
+    Q_INVOKABLE void refreshMidiPorts();
+    Q_INVOKABLE bool connectMidiPort(const QString &portId);
+    Q_INVOKABLE void clearMidiMapping(const QString &moduleId, const QString &paramId);
+    Q_INVOKABLE void triggerTestNote(int note, bool on);
 
     Q_INVOKABLE bool applyPatchScript(const QString &source);
     Q_INVOKABLE void copyPatchCodeToClipboard();
@@ -130,6 +159,8 @@ public:
 signals:
     void catalogChanged();
     void rackChanged();
+    void paramsChanged();
+    void patchCodeChanged();
     void telemetryChanged();
     void playingChanged();
     void dirtyChanged();
@@ -140,6 +171,7 @@ signals:
     void cablesDimmedChanged();
     void windowActiveChanged();
     void scriptStatusChanged();
+    void midiChanged();
 
 private:
     struct FactoryPatch {
@@ -150,6 +182,7 @@ private:
 
     void initFactoryPatches();
     void pushHistorySnapshot();
+    void rebuildModuleParamsCache();
     void restoreTopology(const eurorack::RackTopology &topology);
     void updateDirtyState();
     void updateTelemetryTimer();
@@ -158,7 +191,11 @@ private:
     QString generateModuleId(const QString &typeId) const;
     void normalizeRowIndices(eurorack::RackTopology &topology) const;
 
+    void handleMidiControlChange(int channel, int controller, int value);
+    void handleMidiNoteActivity(int channel, int note, int velocity, bool isNoteOn);
+
     eurorack::PluginRegistry m_registry;
+    eurorack::MidiService m_midi;
     eurorack::RackEngine m_engine;
     FilePicker *m_filePicker = nullptr;
 
@@ -180,12 +217,16 @@ private:
     QString m_scriptStatus;
     bool m_scriptHasError = false;
     QString m_scriptDiagnostics;
+    bool m_midiLearnActive = false;
+    QString m_midiLearnTarget;
+    QString m_lastMidiActivity;
 
     bool m_playing = false;
     std::unique_ptr<QAudioSink> m_audioSink;
     std::unique_ptr<RackAudioDevice> m_audioDevice;
 
     QTimer m_telemetryTimer;
+    QVariantMap m_moduleParams;
     QVariantMap m_leds;
     double m_masterPeakL = 0.0;
     double m_masterPeakR = 0.0;

@@ -13,9 +13,14 @@ Item {
     property real stepSize: 0.0
     property var positions: []
     property bool small: false
+    property bool midiLearnMode: false
+    property bool midiLearning: false
+    property bool midiMapped: false
     property bool hovered: dragArea.containsMouse || dragArea.pressed
 
-    signal valueEdited(real nextValue)
+    signal valueEdited(real nextValue, bool commit)
+    signal dragFinished()
+    signal learnSelected()
 
     readonly property int dialSize: small ? 20 : 30
     readonly property real norm: maxValue > minValue
@@ -62,8 +67,8 @@ Item {
                 anchors.fill: parent
                 radius: width / 2
                 color: "transparent"
-                border.width: root.hovered ? 2 : 1
-                border.color: theme.accent
+                border.width: (root.hovered || root.midiLearning) ? 2 : 1
+                border.color: root.midiLearning ? (theme.colors.yellow || "#c9a227") : theme.accent
 
                 // Solid ink dial with crisp inner paper ring
                 Rectangle {
@@ -91,43 +96,75 @@ Item {
                 }
             }
 
+            // MIDI mapped dot indicator (matches eurorack-js .knob.midi-mapped::after)
+            Rectangle {
+                width: 6
+                height: 6
+                radius: 3
+                anchors.top: parent.top
+                anchors.right: parent.right
+                visible: root.midiMapped
+                color: theme.colors.yellow || "#c9a227"
+                border.width: 1
+                border.color: theme.background
+            }
+
             MouseArea {
                 id: dragArea
                 anchors.fill: parent
+                anchors.margins: -3
                 hoverEnabled: true
                 preventStealing: true
-                cursorShape: Qt.SizeVerCursor
+                cursorShape: root.midiLearnMode ? Qt.CrossCursor : Qt.SizeVerCursor
 
                 property real pressY: 0
                 property real startVal: 0
+                property bool changedDuringDrag: false
 
                 onPressed: function(mouse) {
+                    if (root.midiLearnMode) {
+                        root.learnSelected()
+                        mouse.accepted = true
+                        return
+                    }
                     pressY = mouse.y
                     startVal = root.value
+                    changedDuringDrag = false
                     mouse.accepted = true
                 }
 
                 onPositionChanged: function(mouse) {
-                    if (!pressed)
+                    if (!pressed || root.midiLearnMode)
                         return
                     const range = root.maxValue - root.minValue
                     const travel = root.stepSize > 0 ? 110.0 : 150.0
                     const next = root.snap(startVal + ((pressY - mouse.y) / travel) * range)
-                    if (Math.abs(next - root.value) > 1e-6)
-                        root.valueEdited(next)
+                    if (Math.abs(next - root.value) > 1e-6) {
+                        changedDuringDrag = true
+                        root.valueEdited(next, false)
+                    }
+                }
+
+                onReleased: {
+                    if (!root.midiLearnMode && changedDuringDrag)
+                        root.dragFinished()
+                    changedDuringDrag = false
                 }
 
                 onDoubleClicked: {
-                    root.valueEdited(root.snap(root.defaultValue))
+                    if (!root.midiLearnMode)
+                        root.valueEdited(root.snap(root.defaultValue), true)
                 }
 
                 onWheel: function(wheel) {
+                    if (root.midiLearnMode)
+                        return
                     const range = root.maxValue - root.minValue
                     const deltaStep = root.stepSize > 0 ? root.stepSize : range / 40.0
                     const dir = wheel.angleDelta.y > 0 ? 1 : -1
                     const next = root.snap(root.value + dir * deltaStep)
                     if (Math.abs(next - root.value) > 1e-6)
-                        root.valueEdited(next)
+                        root.valueEdited(next, true)
                     wheel.accepted = true
                 }
             }

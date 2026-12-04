@@ -33,9 +33,15 @@ struct CableConnection {
     QString toPort;
 };
 
+struct MidiMapping {
+    QString moduleId;
+    QString paramId;
+};
+
 struct RackTopology {
     QList<ModulePlacement> modules;
     QList<CableConnection> cables;
+    QHash<QString, MidiMapping> midiMappings; // Key: "ch:cc"
 };
 
 struct TelemetrySnapshot {
@@ -48,7 +54,8 @@ struct TelemetrySnapshot {
 // Audio-thread + UI-thread safe rack signal processor backed by a PluginRegistry.
 class RackEngine {
 public:
-    explicit RackEngine(PluginRegistry *registry, int sampleRate = 44100, int blockSize = kBlockSize);
+    explicit RackEngine(PluginRegistry *registry, MidiService *midi = nullptr,
+                        int sampleRate = 44100, int blockSize = kBlockSize);
 
     bool applyTopology(const RackTopology &topology, QString *error = nullptr);
     void setParam(const QString &moduleId, const QString &paramId, double value);
@@ -86,6 +93,7 @@ private:
     void processBlock();
 
     PluginRegistry *m_registry = nullptr;
+    MidiService *m_midi = nullptr;
     int m_sampleRate;
     int m_blockSize;
     std::unique_ptr<Graph> m_graph;

@@ -174,8 +174,9 @@ private slots:
         eurorack::PluginRegistry registry;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(registry, &err), qPrintable(err));
-        QCOMPARE(registry.allModuleIds().size(), 7);
+        QCOMPARE(registry.allModuleIds().size(), 8);
         QCOMPARE(registry.pluginForModule("vco"), QString("core"));
+        QCOMPARE(registry.pluginForModule("midi-cv"), QString("core"));
 
         // Invalid plugin: second module has normal voltage outside [min, max].
         // Atomic registration must reject the entire plugin, leaving neither module registered.
@@ -278,7 +279,7 @@ private slots:
         QCOMPARE(backend.plugins().size(), 2);
 
         // Build patch with core VCO + custom BOOST + core OUT.
-        QVERIFY(backend.loadFactoryPatch(3)); // Empty Rack (out_1)
+        QVERIFY(backend.loadFactoryPatch(4)); // Empty Rack (out_1)
         const QString vcoId = backend.addModule("vco");
         const QString boostId = backend.addModule("boost");
         QVERIFY(!vcoId.isEmpty() && !boostId.isEmpty());
@@ -316,9 +317,9 @@ private slots:
         QCOMPARE(backend.moduleCount(), 7);
         QCOMPARE(backend.cableCount(), 9);
 
-        // Render enough frames for the clock to trigger SEQ -> ADSR -> VCF/VCA -> OUT.
-        std::vector<float> stereo(8192 * 2, 0.0f);
-        backend.renderOfflineFrames(stereo.data(), 8192);
+        // Render enough frames (~370 ms at 44.1 kHz) for the ~4 Hz clock to trigger SEQ -> ADSR -> VCF/VCA -> OUT.
+        std::vector<float> stereo(16384 * 2, 0.0f);
+        backend.renderOfflineFrames(stereo.data(), 16384);
         backend.refreshTelemetryNow();
 
         float maxAmp = 0.0f;
@@ -389,7 +390,7 @@ private slots:
 
         // Re-apply the formatted script into a clean rack and verify exact state equivalence.
         Backend target(nullptr, false);
-        QVERIFY(target.loadFactoryPatch(3)); // Empty Rack
+        QVERIFY(target.loadFactoryPatch(4)); // Empty Rack
         QCOMPARE(target.moduleCount(), 1);
         QVERIFY(target.applyPatchScript(code));
         QCOMPARE(target.moduleCount(), backend.moduleCount());
@@ -428,6 +429,45 @@ private slots:
         QVERIFY(target.loadPatchFromFile(jsPath));
         QCOMPARE(target.moduleCount(), 5);
         QVERIFY(!target.dirty());
+    }
+
+    void midiCvDspAndMidiLearnWorkEndToEnd() {
+        Backend backend(nullptr, false);
+        // Load MIDI Synth factory patch (index 3: MIDI-CV -> VCO -> VCF -> VCA -> OUT + ADSR).
+        QVERIFY(backend.loadFactoryPatch(3));
+        QCOMPARE(backend.moduleCount(), 6);
+
+        // Before any note is pressed, output is silent.
+        std::vector<float> silentBuf(512 * 2, 0.0f);
+        backend.renderOfflineFrames(silentBuf.data(), 512);
+        float silentPeak = 0.0f;
+        for (float s : silentBuf)
+            silentPeak = std::max(silentPeak, std::abs(s));
+        QVERIFY(silentPeak < 0.01f);
+
+        // Trigger MIDI Note On (C4 = 60, vel 120) -> MIDI-CV gates ADSR & pitches VCO -> audible sound!
+        backend.midiService().injectNoteOn(0, 60, 120);
+        std::vector<float> activeBuf(2048 * 2, 0.0f);
+        backend.renderOfflineFrames(activeBuf.data(), 2048);
+        float activePeak = 0.0f;
+        for (float s : activeBuf)
+            activePeak = std::max(activePeak, std::abs(s));
+        QVERIFY2(activePeak > 0.05f, "MIDI-CV NoteOn should trigger audible voice");
+
+        // MIDI Learn: arm learning on vcf_1.cutoff, send CC 74 -> maps and updates cutoff live.
+        backend.setMidiLearnActive(true);
+        backend.setMidiLearnTarget("vcf_1.cutoff");
+        backend.midiService().injectControlChange(0, 74, 127);
+        QVERIFY(!backend.midiLearnActive());
+        QVERIFY(backend.midiMappings().contains("0:74"));
+        QCOMPARE(backend.moduleParams().value("vcf_1").toMap().value("cutoff").toDouble(), 1.0);
+
+        // Verify MIDI mapping persists through Patch Script export & re-import!
+        const QString code = backend.patchCode();
+        QVERIFY(code.contains(".midi(\"0:74\""));
+        Backend restored(nullptr, false);
+        QVERIFY(restored.applyPatchScript(code));
+        QVERIFY(restored.midiMappings().contains("0:74"));
     }
 
     void themeFallsBack() {
@@ -689,6 +729,40 @@ private slots:
         QTRY_VERIFY(pluginsDialog->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!pluginsDialog->property("visible").toBool());
+
+        // Real knob drag test: drag vcf_1 cutoff knob upward 60px and verify smooth update & single undo.
+        auto *cutoffKnob = item(window->contentItem(), "knob-vcf_1-cutoff");
+        QVERIFY(cutoffKnob);
+        const double beforeCutoff = backend.moduleParams().value("vcf_1").toMap().value("cutoff").toDouble();
+        const QPointF knobCenter = cutoffKnob->mapToScene(QPointF(cutoffKnob->width() * 0.5, cutoffKnob->height() * 0.4));
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, knobCenter.toPoint());
+        QTest::mouseMove(window, QPoint(int(knobCenter.x()), int(knobCenter.y() - 30)));
+        QTest::mouseMove(window, QPoint(int(knobCenter.x()), int(knobCenter.y() - 60)));
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, QPoint(int(knobCenter.x()), int(knobCenter.y() - 60)));
+        QTRY_VERIFY(backend.moduleParams().value("vcf_1").toMap().value("cutoff").toDouble() > beforeCutoff + 0.25);
+        // Single undo restores the pre-drag value cleanly.
+        QVERIFY(backend.undo());
+        QCOMPARE(backend.moduleParams().value("vcf_1").toMap().value("cutoff").toDouble(), beforeCutoff);
+
+        // Real cable drag-and-drop test: drag from vco_1.pulse (output) to vca_1.ch2In (unoccupied input).
+        auto *srcJack = item(window->contentItem(), "jack-out-vco_1-pulse");
+        auto *dstJack = item(window->contentItem(), "jack-in-vca_1-ch2In");
+        QVERIFY(srcJack && dstJack);
+        const QPoint srcPt = srcJack->mapToScene(QPointF(srcJack->width() * 0.5, srcJack->height() * 0.4)).toPoint();
+        const QPoint dstPt = dstJack->mapToScene(QPointF(dstJack->width() * 0.5, dstJack->height() * 0.4)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, srcPt);
+        QTest::mouseMove(window, QPoint((srcPt.x() + dstPt.x()) / 2, (srcPt.y() + dstPt.y()) / 2));
+        QTest::mouseMove(window, dstPt);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, dstPt);
+        QTRY_COMPARE(backend.cableCount(), 10);
+
+        // M opens the MIDI Setup dialog; Escape closes it.
+        auto *midiDialog = window->findChild<QObject *>("midiDialog");
+        QVERIFY(midiDialog);
+        QTest::keyClick(window, 'm');
+        QTRY_VERIFY(midiDialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!midiDialog->property("visible").toBool());
 
         // ? opens the shortcuts overlay; Escape closes it.
         auto *help = window->findChild<QObject *>("help");

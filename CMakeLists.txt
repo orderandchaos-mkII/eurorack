@@ -18,7 +18,7 @@ list(REMOVE_ITEM eurorack_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(eurorack_core STATIC ${eurorack_sources})
 target_include_directories(eurorack_core PUBLIC src)
 target_link_libraries(eurorack_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Multimedia)
+  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Multimedia asound)
 target_compile_options(eurorack_core PUBLIC -Wall -Wextra)
 
 add_executable(eurorack src/main.cpp src/resources.qrc)

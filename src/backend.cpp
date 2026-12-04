@@ -104,7 +104,8 @@ eurorack::CableConnection makeCable(const QString &fromMod, const QString &fromP
 Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent)
     : QObject(parent),
       m_registry(44100, eurorack::kBlockSize, this),
-      m_engine(&m_registry, 44100, eurorack::kBlockSize),
+      m_midi(loadUserPlugins, this),
+      m_engine(&m_registry, &m_midi, 44100, eurorack::kBlockSize),
       m_filePicker(filePicker) {
     QString coreError;
     eurorack::registerCorePlugin(m_registry, &coreError);
@@ -119,6 +120,11 @@ Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent)
 
     connect(&m_registry, &eurorack::PluginRegistry::pluginRegistered, this, &Backend::catalogChanged);
     connect(&m_registry, &eurorack::PluginRegistry::pluginUnregistered, this, &Backend::catalogChanged);
+    connect(this, &Backend::rackChanged, this, &Backend::patchCodeChanged);
+    connect(this, &Backend::paramsChanged, this, &Backend::patchCodeChanged);
+    connect(&m_midi, &eurorack::MidiService::controlChangeReceived, this, &Backend::handleMidiControlChange);
+    connect(&m_midi, &eurorack::MidiService::noteActivity, this, &Backend::handleMidiNoteActivity);
+    connect(&m_midi, &eurorack::MidiService::connectionChanged, this, &Backend::midiChanged);
 
     if (m_filePicker) {
         connect(m_filePicker, &FilePicker::openSelected, this, [this](const QUrl &url) {
@@ -284,7 +290,49 @@ void Backend::initFactoryPatches() {
                                  topo});
     }
 
-    // 4. Empty Rack
+    // 4. MIDI Synth: play VCO -> VCF -> VCA -> OUT from a MIDI keyboard or virtual keys
+    {
+        eurorack::RackTopology topo;
+        topo.modules = {
+            makePlacement(QStringLiteral("midi_1"), QStringLiteral("midi-cv"), 1, 0,
+                          {{QStringLiteral("channel"), 0.0},
+                           {QStringLiteral("transpose"), 0.0},
+                           {QStringLiteral("bendRange"), 2.0},
+                           {QStringLiteral("legato"), 0.0}}),
+            makePlacement(QStringLiteral("vco_1"), QStringLiteral("vco"), 1, 1,
+                          {{QStringLiteral("coarse"), 0.48},
+                           {QStringLiteral("fine"), 0.0},
+                           {QStringLiteral("glide"), 6.0}}),
+            makePlacement(QStringLiteral("vcf_1"), QStringLiteral("vcf"), 1, 2,
+                          {{QStringLiteral("cutoff"), 0.34},
+                           {QStringLiteral("resonance"), 0.38}}),
+            makePlacement(QStringLiteral("adsr_1"), QStringLiteral("adsr"), 1, 3,
+                          {{QStringLiteral("attack"), 0.03},
+                           {QStringLiteral("decay"), 0.32},
+                           {QStringLiteral("sustain"), 0.55},
+                           {QStringLiteral("release"), 0.38}}),
+            makePlacement(QStringLiteral("vca_1"), QStringLiteral("vca"), 1, 4,
+                          {{QStringLiteral("ch1Gain"), 0.85},
+                           {QStringLiteral("ch2Gain"), 0.8}}),
+            makePlacement(QStringLiteral("out_1"), QStringLiteral("out"), 1, 5,
+                          {{QStringLiteral("volume"), 0.78}}),
+        };
+        topo.cables = {
+            makeCable(QStringLiteral("midi_1"), QStringLiteral("pitch"), QStringLiteral("vco_1"), QStringLiteral("vOct")),
+            makeCable(QStringLiteral("midi_1"), QStringLiteral("gate"), QStringLiteral("adsr_1"), QStringLiteral("gate")),
+            makeCable(QStringLiteral("vco_1"), QStringLiteral("ramp"), QStringLiteral("vcf_1"), QStringLiteral("audio")),
+            makeCable(QStringLiteral("adsr_1"), QStringLiteral("env"), QStringLiteral("vcf_1"), QStringLiteral("cutoffCV")),
+            makeCable(QStringLiteral("adsr_1"), QStringLiteral("env"), QStringLiteral("vca_1"), QStringLiteral("ch1CV")),
+            makeCable(QStringLiteral("vcf_1"), QStringLiteral("lpf"), QStringLiteral("vca_1"), QStringLiteral("ch1In")),
+            makeCable(QStringLiteral("vca_1"), QStringLiteral("ch1Out"), QStringLiteral("out_1"), QStringLiteral("L")),
+            makeCable(QStringLiteral("vca_1"), QStringLiteral("ch1Out"), QStringLiteral("out_1"), QStringLiteral("R")),
+        };
+        m_factoryPatches.append({QStringLiteral("MIDI Synth"),
+                                 QStringLiteral("Monophonic MIDI-CV voice for ALSA MIDI keyboards"),
+                                 topo});
+    }
+
+    // 5. Empty Rack
     {
         eurorack::RackTopology topo;
         topo.modules = {
@@ -674,10 +722,12 @@ QString Backend::addModule(const QString &typeId, int row) {
         return {};
     }
     m_topology = next;
+    rebuildModuleParamsCache();
     clearError();
     pushHistorySnapshot();
     setSelectedModuleId(placement.id);
     emit rackChanged();
+    emit paramsChanged();
     updateDirtyState();
     return placement.id;
 }
@@ -706,11 +756,13 @@ bool Backend::removeModule(const QString &moduleId) {
         return false;
     }
     m_topology = next;
+    rebuildModuleParamsCache();
     clearError();
     if (m_selectedModuleId == moduleId)
         setSelectedModuleId(m_topology.modules.isEmpty() ? QString() : m_topology.modules.first().id);
     pushHistorySnapshot();
     emit rackChanged();
+    emit paramsChanged();
     updateDirtyState();
     return true;
 }
@@ -817,6 +869,7 @@ bool Backend::applyPatchScript(const QString &source) {
     m_rowCount = std::clamp(maxRow, 2, eurorack::kMaxRackRows);
     m_topology = res.topology;
     normalizeRowIndices(m_topology);
+    rebuildModuleParamsCache();
     clearError();
     pushHistorySnapshot();
     setSelectedModuleId(m_topology.modules.isEmpty() ? QString() : m_topology.modules.first().id);
@@ -828,6 +881,7 @@ bool Backend::applyPatchScript(const QString &source) {
                                                               : res.processOrder.join(QStringLiteral(" -> ")));
     emit scriptStatusChanged();
     emit rackChanged();
+    emit paramsChanged();
     updateDirtyState();
     refreshTelemetryNow();
     return true;
@@ -862,13 +916,178 @@ bool Backend::setModuleParam(const QString &moduleId, const QString &paramId, do
             return true;
         m.params.insert(paramId, value);
         m_engine.setParam(moduleId, paramId, value);
+
+        // Update only the live params map so QML controls update in place without
+        // recreating module panels mid-drag.
+        QVariantMap modMap = m_moduleParams.value(moduleId).toMap();
+        modMap.insert(paramId, value);
+        m_moduleParams.insert(moduleId, modMap);
+
         if (recordUndo)
             pushHistorySnapshot();
-        emit rackChanged();
+        emit paramsChanged();
         updateDirtyState();
         return true;
     }
     return false;
+}
+
+void Backend::commitHistory() {
+    pushHistorySnapshot();
+}
+
+void Backend::rebuildModuleParamsCache() {
+    QVariantMap all;
+    for (const eurorack::ModulePlacement &m : m_topology.modules) {
+        QVariantMap modMap;
+        if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(m.type)) {
+            for (const eurorack::ControlDef &k : def->ui.knobs)
+                modMap.insert(k.param, m.params.value(k.param, k.defaultValue));
+            for (const eurorack::ControlDef &s : def->ui.switches)
+                modMap.insert(s.param, m.params.value(s.param, s.defaultValue));
+            for (const eurorack::ControlDef &b : def->ui.buttons)
+                modMap.insert(b.param, m.params.value(b.param, b.defaultValue));
+        }
+        all.insert(m.id, modMap);
+    }
+    m_moduleParams = all;
+}
+
+QVariantList Backend::midiPorts() const {
+    QVariantList list;
+    for (const eurorack::MidiPortInfo &p : m_midi.listInputPorts()) {
+        QVariantMap item;
+        item.insert(QStringLiteral("id"), p.id);
+        item.insert(QStringLiteral("name"), p.name);
+        list.append(item);
+    }
+    return list;
+}
+
+void Backend::setMidiLearnActive(bool active) {
+    if (m_midiLearnActive == active)
+        return;
+    m_midiLearnActive = active;
+    if (!active)
+        m_midiLearnTarget.clear();
+    emit midiChanged();
+}
+
+void Backend::setMidiLearnTarget(const QString &target) {
+    if (m_midiLearnTarget == target)
+        return;
+    m_midiLearnTarget = target;
+    emit midiChanged();
+}
+
+QVariantMap Backend::midiMappings() const {
+    QVariantMap out;
+    for (auto it = m_topology.midiMappings.constBegin(); it != m_topology.midiMappings.constEnd(); ++it) {
+        QVariantMap entry;
+        entry.insert(QStringLiteral("moduleId"), it.value().moduleId);
+        entry.insert(QStringLiteral("paramId"), it.value().paramId);
+        out.insert(it.key(), entry);
+    }
+    return out;
+}
+
+void Backend::refreshMidiPorts() {
+    emit midiChanged();
+}
+
+bool Backend::connectMidiPort(const QString &portId) {
+    QString err;
+    if (!m_midi.connectInputPort(portId, &err)) {
+        setError(err);
+        return false;
+    }
+    clearError();
+    emit midiChanged();
+    return true;
+}
+
+void Backend::clearMidiMapping(const QString &moduleId, const QString &paramId) {
+    QStringList toRemove;
+    for (auto it = m_topology.midiMappings.constBegin(); it != m_topology.midiMappings.constEnd(); ++it) {
+        if (it.value().moduleId == moduleId && it.value().paramId == paramId)
+            toRemove.append(it.key());
+    }
+    if (toRemove.isEmpty())
+        return;
+    for (const QString &k : toRemove)
+        m_topology.midiMappings.remove(k);
+    pushHistorySnapshot();
+    emit midiChanged();
+    emit patchCodeChanged();
+    updateDirtyState();
+}
+
+void Backend::triggerTestNote(int note, bool on) {
+    if (on)
+        m_midi.injectNoteOn(0, note, 110);
+    else
+        m_midi.injectNoteOff(0, note);
+}
+
+void Backend::handleMidiControlChange(int channel, int controller, int value) {
+    const QString key = QStringLiteral("%1:%2").arg(channel).arg(controller);
+    m_lastMidiActivity = QStringLiteral("Ch %1 · CC %2 = %3").arg(channel + 1).arg(controller).arg(value);
+
+    if (m_midiLearnActive && !m_midiLearnTarget.isEmpty()) {
+        const qsizetype dot = m_midiLearnTarget.indexOf(QLatin1Char('.'));
+        if (dot > 0) {
+            const QString modId = m_midiLearnTarget.left(dot);
+            const QString paramId = m_midiLearnTarget.mid(dot + 1);
+            m_topology.midiMappings.insert(key, {modId, paramId});
+            m_midiLearnTarget.clear();
+            m_midiLearnActive = false;
+            pushHistorySnapshot();
+            emit patchCodeChanged();
+            updateDirtyState();
+        }
+    }
+
+    auto mapIt = m_topology.midiMappings.constFind(key);
+    if (mapIt != m_topology.midiMappings.constEnd()) {
+        const QString &modId = mapIt.value().moduleId;
+        const QString &paramId = mapIt.value().paramId;
+        for (const eurorack::ModulePlacement &m : m_topology.modules) {
+            if (m.id != modId)
+                continue;
+            if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(m.type)) {
+                auto applyControlList = [&](const QList<eurorack::ControlDef> &ctrls) -> bool {
+                    for (const eurorack::ControlDef &c : ctrls) {
+                        if (c.param != paramId)
+                            continue;
+                        const double norm = static_cast<double>(value) / 127.0;
+                        double scaled = c.min + norm * (c.max - c.min);
+                        if (c.step > 0.0)
+                            scaled = std::round((scaled - c.min) / c.step) * c.step + c.min;
+                        scaled = eurorack::clampVal(scaled, c.min, c.max);
+                        setModuleParam(modId, paramId, scaled, false);
+                        return true;
+                    }
+                    return false;
+                };
+                if (!applyControlList(def->ui.knobs)) {
+                    if (!applyControlList(def->ui.switches))
+                        applyControlList(def->ui.buttons);
+                }
+            }
+            break;
+        }
+    }
+    emit midiChanged();
+}
+
+void Backend::handleMidiNoteActivity(int channel, int note, int velocity, bool isNoteOn) {
+    static const char *kNoteNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    const int octave = (note / 12) - 1;
+    const QString name = QStringLiteral("%1%2").arg(QLatin1String(kNoteNames[note % 12])).arg(octave);
+    m_lastMidiActivity = isNoteOn
+                             ? QStringLiteral("Ch %1 · %2 (vel %3)").arg(channel + 1).arg(name).arg(velocity)
+                             : QStringLiteral("Ch %1 · %2 off").arg(channel + 1).arg(name);
+    emit midiChanged();
 }
 
 bool Backend::connectCable(const QString &fromModule, const QString &fromPort,
@@ -881,6 +1100,36 @@ bool Backend::connectCable(const QString &fromModule, const QString &fromPort,
         }
     }
     next.cables.append({fromModule, fromPort, toModule, toPort});
+    QString err;
+    if (!m_engine.applyTopology(next, &err)) {
+        setError(err);
+        return false;
+    }
+    m_topology = next;
+    clearError();
+    pushHistorySnapshot();
+    emit rackChanged();
+    updateDirtyState();
+    return true;
+}
+
+bool Backend::moveCable(const QString &oldToModule, const QString &oldToPort,
+                        const QString &fromModule, const QString &fromPort,
+                        const QString &newToModule, const QString &newToPort) {
+    if (oldToModule == newToModule && oldToPort == newToPort)
+        return true;
+    eurorack::RackTopology next = m_topology;
+    // Reject moving onto an already occupied destination input.
+    for (const eurorack::CableConnection &c : next.cables) {
+        if (c.toModule == newToModule && c.toPort == newToPort) {
+            setError(tr("That input jack already has a cable."));
+            return false;
+        }
+    }
+    next.cables.removeIf([&](const eurorack::CableConnection &c) {
+        return c.toModule == oldToModule && c.toPort == oldToPort;
+    });
+    next.cables.append({fromModule, fromPort, newToModule, newToPort});
     QString err;
     if (!m_engine.applyTopology(next, &err)) {
         setError(err);
@@ -971,6 +1220,7 @@ bool Backend::loadFactoryPatch(int index) {
     m_rowCount = std::clamp(maxRow, 2, eurorack::kMaxRackRows);
     m_topology = patch.topology;
     normalizeRowIndices(m_topology);
+    rebuildModuleParamsCache();
     m_patchName = patch.name;
     m_currentFilePath.clear();
     m_history.clear();
@@ -980,6 +1230,7 @@ bool Backend::loadFactoryPatch(int index) {
     clearError();
     setSelectedModuleId(m_topology.modules.isEmpty() ? QString() : m_topology.modules.first().id);
     emit rackChanged();
+    emit paramsChanged();
     emit historyChanged();
     emit patchMetaChanged();
     updateDirtyState();
@@ -1056,13 +1307,24 @@ QByteArray Backend::serializePatchJson() const {
         cablesArr.append(cObj);
     }
 
+    QJsonObject midiObj;
+    QStringList midiKeys = m_topology.midiMappings.keys();
+    std::sort(midiKeys.begin(), midiKeys.end());
+    for (const QString &mk : midiKeys) {
+        const eurorack::MidiMapping &mm = m_topology.midiMappings.value(mk);
+        QJsonObject entry;
+        entry.insert(QStringLiteral("moduleId"), mm.moduleId);
+        entry.insert(QStringLiteral("paramId"), mm.paramId);
+        midiObj.insert(mk, entry);
+    }
+
     QJsonObject root;
     root.insert(QStringLiteral("version"), 3);
     root.insert(QStringLiteral("plugins"), pluginsObj);
     root.insert(QStringLiteral("modules"), modulesArr);
     root.insert(QStringLiteral("params"), paramsObj);
     root.insert(QStringLiteral("cables"), cablesArr);
-    root.insert(QStringLiteral("midiMappings"), QJsonObject());
+    root.insert(QStringLiteral("midiMappings"), midiObj);
     return QJsonDocument(root).toJson(QJsonDocument::Indented);
 }
 
@@ -1162,6 +1424,17 @@ bool Backend::loadPatchJson(const QByteArray &jsonBytes, const QString &displayN
                             cObj.value(QStringLiteral("toPort")).toString()});
     }
 
+    const QJsonObject midiObj = root.value(QStringLiteral("midiMappings")).toObject();
+    for (auto mit = midiObj.begin(); mit != midiObj.end(); ++mit) {
+        if (!mit.value().isObject())
+            continue;
+        const QJsonObject entry = mit.value().toObject();
+        const QString modId = entry.value(QStringLiteral("moduleId")).toString();
+        const QString paramId = entry.value(QStringLiteral("paramId")).toString();
+        if (!modId.isEmpty() && !paramId.isEmpty() && modTypes.contains(modId))
+            topo.midiMappings.insert(mit.key(), {modId, paramId});
+    }
+
     QString engineErr;
     if (!m_engine.applyTopology(topo, &engineErr))
         return fail(engineErr);
@@ -1172,6 +1445,7 @@ bool Backend::loadPatchJson(const QByteArray &jsonBytes, const QString &displayN
     m_rowCount = std::clamp(maxRow, 2, eurorack::kMaxRackRows);
     m_topology = topo;
     normalizeRowIndices(m_topology);
+    rebuildModuleParamsCache();
     m_patchName = displayName.isEmpty() ? QStringLiteral("Custom Patch") : displayName;
     m_currentFilePath = filePath;
     m_history.clear();
@@ -1181,6 +1455,7 @@ bool Backend::loadPatchJson(const QByteArray &jsonBytes, const QString &displayN
     clearError();
     setSelectedModuleId(m_topology.modules.isEmpty() ? QString() : m_topology.modules.first().id);
     emit rackChanged();
+    emit paramsChanged();
     emit historyChanged();
     emit patchMetaChanged();
     updateDirtyState();
@@ -1252,8 +1527,10 @@ void Backend::restoreTopology(const eurorack::RackTopology &topology) {
         return;
     }
     m_topology = topology;
+    rebuildModuleParamsCache();
     clearError();
     emit rackChanged();
+    emit paramsChanged();
     updateDirtyState();
 }
 

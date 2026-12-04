@@ -8,6 +8,7 @@ Canvas {
     property int layoutRevision: 0
     property bool dimmed: false
     property string pendingKey: ""
+    property string detachedCableId: ""
     property real pointerX: 0
     property real pointerY: 0
     property bool pointerActive: false
@@ -24,6 +25,7 @@ Canvas {
     onLayoutRevisionChanged: requestPaint()
     onDimmedChanged: requestPaint()
     onPendingKeyChanged: requestPaint()
+    onDetachedCableIdChanged: requestPaint()
     onPointerXChanged: if (pendingKey !== "") requestPaint()
     onPointerYChanged: if (pendingKey !== "") requestPaint()
     onC0Changed: requestPaint()
@@ -83,6 +85,8 @@ Canvas {
         ctx.globalAlpha = baseAlpha
         for (let i = 0; i < cables.length; ++i) {
             const cable = cables[i]
+            if (detachedCableId !== "" && cable.id === detachedCableId)
+                continue
             const fromPt = jackCenter("out:" + cable.fromModule + "." + cable.fromPort)
             const toPt = jackCenter("in:" + cable.toModule + "." + cable.toPort)
             if (!fromPt || !toPt)

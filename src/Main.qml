@@ -19,7 +19,7 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
-    readonly property bool modalOpen: addDialog.opened || patchDialog.opened || pluginsDialog.opened || quitDialog.opened || help.opened
+    readonly property bool modalOpen: addDialog.opened || patchDialog.opened || pluginsDialog.opened || midiDialog.opened || quitDialog.opened || help.opened
     readonly property bool typing: modalOpen || patchNameInput.activeFocus || codeEditor.activeFocus
 
     property bool codeDrawerOpen: false
@@ -27,6 +27,13 @@ ApplicationWindow {
     property string pendingModuleId: ""
     property string pendingPortId: ""
     property bool pendingIsOutput: false
+    property bool cableDragActive: false
+    property real dragPointerX: 0
+    property real dragPointerY: 0
+    property string detachedCableId: ""
+    property string detachedOldToMod: ""
+    property string detachedOldToPort: ""
+    property string dropTargetKey: ""
     readonly property string pendingKey: pendingModuleId !== ""
         ? ((pendingIsOutput ? "out:" : "in:") + pendingModuleId + "." + pendingPortId)
         : ""
@@ -57,6 +64,118 @@ ApplicationWindow {
         pendingModuleId = ""
         pendingPortId = ""
         pendingIsOutput = false
+        cableDragActive = false
+        detachedCableId = ""
+        detachedOldToMod = ""
+        detachedOldToPort = ""
+        dropTargetKey = ""
+    }
+
+    function findJackNearStagePoint(sx, sy, wantOutput) {
+        let best = null
+        let bestDistSq = 26 * 26
+        const keys = Object.keys(jackItems)
+        for (let i = 0; i < keys.length; ++i) {
+            const k = keys[i]
+            const isOut = k.indexOf("out:") === 0
+            if (isOut !== wantOutput)
+                continue
+            const item = jackItems[k]
+            if (!item)
+                continue
+            const pt = item.mapToItem(rackStage, item.width * 0.5, item.height * 0.5)
+            const dx = pt.x - sx
+            const dy = pt.y - sy
+            const d2 = dx * dx + dy * dy
+            if (d2 <= bestDistSq) {
+                bestDistSq = d2
+                const body = k.slice(isOut ? 4 : 3)
+                const dot = body.lastIndexOf(".")
+                best = {
+                    key: k,
+                    moduleId: body.slice(0, dot),
+                    portId: body.slice(dot + 1),
+                    isOutput: isOut
+                }
+            }
+        }
+        return best
+    }
+
+    function beginJackDrag(moduleId, portId, isOutput, shiftHeld, jackItem, lx, ly) {
+        const pt = jackItem.mapToItem(rackStage, lx, ly)
+        dragPointerX = pt.x
+        dragPointerY = pt.y
+        cableDragActive = true
+        detachedCableId = ""
+        detachedOldToMod = ""
+        detachedOldToPort = ""
+        dropTargetKey = ""
+
+        // Dragging a connected input jack without Shift detaches that end so it can
+        // be moved atomically to another input or dropped on empty space to unplug.
+        if (!isOutput && !shiftHeld) {
+            const list = backend.cables
+            for (let i = 0; i < list.length; ++i) {
+                const c = list[i]
+                if (c.toModule === moduleId && c.toPort === portId) {
+                    detachedCableId = c.id
+                    detachedOldToMod = moduleId
+                    detachedOldToPort = portId
+                    pendingModuleId = c.fromModule
+                    pendingPortId = c.fromPort
+                    pendingIsOutput = true
+                    return
+                }
+            }
+        }
+        pendingModuleId = moduleId
+        pendingPortId = portId
+        pendingIsOutput = isOutput
+    }
+
+    function updateJackDrag(jackItem, lx, ly) {
+        if (!cableDragActive)
+            return
+        const pt = jackItem.mapToItem(rackStage, lx, ly)
+        dragPointerX = pt.x
+        dragPointerY = pt.y
+        const hit = findJackNearStagePoint(pt.x, pt.y, !pendingIsOutput)
+        dropTargetKey = hit ? hit.key : ""
+    }
+
+    function finishJackDrag(jackItem, lx, ly) {
+        if (!cableDragActive)
+            return
+        const pt = jackItem.mapToItem(rackStage, lx, ly)
+        const hit = findJackNearStagePoint(pt.x, pt.y, !pendingIsOutput)
+        if (hit) {
+            if (detachedCableId !== "") {
+                backend.moveCable(detachedOldToMod, detachedOldToPort,
+                                  pendingModuleId, pendingPortId,
+                                  hit.moduleId, hit.portId)
+            } else if (pendingIsOutput && !hit.isOutput) {
+                backend.connectCable(pendingModuleId, pendingPortId, hit.moduleId, hit.portId)
+            } else if (!pendingIsOutput && hit.isOutput) {
+                backend.connectCable(hit.moduleId, hit.portId, pendingModuleId, pendingPortId)
+            }
+        } else if (detachedCableId !== "") {
+            // Dragged a connected input jack onto empty space -> unplug cleanly.
+            backend.disconnectCable(detachedOldToMod, detachedOldToPort)
+        }
+        cancelPendingCable()
+    }
+
+    function midiMappedParamSet() {
+        const out = ({})
+        const map = backend.midiMappings
+        const keys = Object.keys(map)
+        for (let i = 0; i < keys.length; ++i) {
+            const entry = map[keys[i]]
+            if (entry && entry.moduleId && entry.paramId)
+                out[entry.moduleId + "." + entry.paramId] = keys[i]
+        }
+        return out
     }
 
     function handleJackClick(moduleId, portId, isOutput) {
@@ -105,7 +224,7 @@ ApplicationWindow {
     }
 
     function sidebarItems() {
-        const order = ["clock", "sequencer", "source", "voice", "filter", "modulation", "effect", "utility", "output"]
+        const order = ["midi", "clock", "sequencer", "source", "voice", "filter", "modulation", "effect", "utility", "output"]
         const byCat = ({})
         const catList = backend.catalog
         for (let i = 0; i < catList.length; ++i) {
@@ -145,6 +264,13 @@ ApplicationWindow {
         jackLayoutRevision += 1
     }
 
+    function unregisterJackItem(key, item) {
+        if (jackItems[key] === item) {
+            delete jackItems[key]
+            jackLayoutRevision += 1
+        }
+    }
+
     function syncCodeFromRack() {
         codeEditor.text = backend.patchCode
         codeDirtyFromRack = false
@@ -161,9 +287,10 @@ ApplicationWindow {
     Connections {
         target: backend
         function onRackChanged() {
-            win.jackItems = ({})
             win.jackLayoutRevision += 1
             repositionTimer.restart()
+        }
+        function onPatchCodeChanged() {
             if (!codeEditor.activeFocus)
                 win.syncCodeFromRack()
             else
@@ -216,6 +343,7 @@ ApplicationWindow {
     Shortcut { sequence: "R"; enabled: !win.typing; onActivated: backend.resetRack() }
     Shortcut { sequence: "A"; enabled: !win.typing; onActivated: addDialog.open() }
     Shortcut { sequence: "P"; enabled: !win.typing; onActivated: patchDialog.open() }
+    Shortcut { sequence: "M"; enabled: !win.typing; onActivated: { backend.refreshMidiPorts(); midiDialog.open() } }
     Shortcut { sequence: "G"; enabled: !win.typing; onActivated: pluginsDialog.open() }
     Shortcut { sequence: "C"; enabled: !win.typing; onActivated: backend.cablesDimmed = !backend.cablesDimmed }
     Shortcut { sequence: "Ctrl+`"; onActivated: win.toggleCodeDrawer() }
@@ -349,6 +477,29 @@ ApplicationWindow {
                         text: backend.cablesDimmed ? qsTr("Cables: Dim") : qsTr("Cables: Full")
                         active: !backend.cablesDimmed
                         onClicked: backend.cablesDimmed = !backend.cablesDimmed
+                    }
+
+                    Rectangle {
+                        Layout.preferredWidth: 2
+                        Layout.preferredHeight: 30
+                        color: theme.foreground
+                    }
+
+                    IndustrialButton {
+                        objectName: "midiButton"
+                        text: qsTr("MIDI")
+                        active: backend.midiConnectedPort !== ""
+                        onClicked: {
+                            backend.refreshMidiPorts()
+                            midiDialog.open()
+                        }
+                    }
+
+                    IndustrialButton {
+                        objectName: "midiLearnButton"
+                        text: qsTr("Learn")
+                        active: backend.midiLearnActive
+                        onClicked: backend.midiLearnActive = !backend.midiLearnActive
                     }
 
                     Item { Layout.fillWidth: true }
@@ -739,16 +890,26 @@ ApplicationWindow {
                                                 delegate: RackModulePanel {
                                                     required property var modelData
                                                     moduleData: modelData
+                                                    liveParams: backend.moduleParams[modelData.id] || ({})
                                                     moduleLeds: backend.leds[modelData.id] || ({})
                                                     connectedPorts: win.connectedPortMap()
                                                     selected: backend.selectedModuleId === modelData.id
                                                     pendingKey: win.pendingKey
+                                                    dropTargetKey: win.dropTargetKey
                                                     pendingIsOutput: win.pendingIsOutput
+                                                    midiLearnActive: backend.midiLearnActive
+                                                    midiLearnTarget: backend.midiLearnTarget
+                                                    midiMappedParams: win.midiMappedParamSet()
 
                                                     onSelectRequested: function(id) { backend.selectedModuleId = id }
                                                     onRemoveRequested: function(id) { backend.removeModule(id) }
-                                                    onParamEdited: function(id, param, value) { backend.setModuleParam(id, param, value, true) }
+                                                    onParamEdited: function(id, param, value, commit) { backend.setModuleParam(id, param, value, commit) }
+                                                    onParamDragFinished: backend.commitHistory()
+                                                    onMidiLearnSelected: function(id, param) { backend.midiLearnTarget = id + "." + param }
                                                     onClickedJack: function(id, port, isOut) { win.handleJackClick(id, port, isOut) }
+                                                    onJackDragStarted: function(id, port, isOut, sh, item, lx, ly) { win.beginJackDrag(id, port, isOut, sh, item, lx, ly) }
+                                                    onJackDragMoved: function(item, lx, ly) { win.updateJackDrag(item, lx, ly) }
+                                                    onJackDragEnded: function(item, lx, ly) { win.finishJackDrag(item, lx, ly) }
                                                     onDisconnectRequested: function(id, port, isOut) { backend.disconnectPort(id, port, isOut) }
                                                     onHoveredJack: function(id, port, label, sig, isOut, entered) {
                                                         if (entered) {
@@ -758,6 +919,7 @@ ApplicationWindow {
                                                         }
                                                     }
                                                     onJackRegistered: function(k, item) { win.registerJackItem(k, item) }
+                                                    onJackUnregistered: function(k, item) { win.unregisterJackItem(k, item) }
                                                 }
                                             }
                                         }
@@ -788,9 +950,10 @@ ApplicationWindow {
                                 layoutRevision: win.jackLayoutRevision
                                 dimmed: backend.cablesDimmed
                                 pendingKey: win.pendingKey
-                                pointerX: stageHover.point.position.x
-                                pointerY: stageHover.point.position.y
-                                pointerActive: stageHover.hovered
+                                detachedCableId: win.detachedCableId
+                                pointerX: win.cableDragActive ? win.dragPointerX : stageHover.point.position.x
+                                pointerY: win.cableDragActive ? win.dragPointerY : stageHover.point.position.y
+                                pointerActive: win.cableDragActive || stageHover.hovered
                             }
                         }
                     }
@@ -1017,6 +1180,11 @@ ApplicationWindow {
                         font.bold: win.pendingModuleId !== ""
                         color: win.pendingModuleId !== "" ? theme.accent : (theme.colors.muted || theme.foreground)
                         text: {
+                            if (backend.midiLearnActive) {
+                                return backend.midiLearnTarget !== ""
+                                    ? qsTr("MIDI Learn: move a CC controller to map %1").arg(backend.midiLearnTarget)
+                                    : qsTr("MIDI Learn: click any knob to map it to a MIDI CC")
+                            }
                             if (win.pendingModuleId !== "") {
                                 return win.pendingIsOutput
                                     ? qsTr("Patching %1.%2 — click an input jack (Esc to cancel)").arg(win.pendingModuleId).arg(win.pendingPortId)
@@ -1024,7 +1192,9 @@ ApplicationWindow {
                             }
                             if (win.hoveredJackInfo !== "")
                                 return win.hoveredJackInfo
-                            return qsTr("Click any jack to patch · Right-click a jack to unplug · Ctrl+` for Patch Code · ? for shortcuts")
+                            if (backend.lastMidiActivity !== "")
+                                return backend.lastMidiActivity
+                            return qsTr("Drag or click any jack to patch · Right-click a jack to unplug · Ctrl+` for Patch Code · ? for shortcuts")
                         }
                     }
 
@@ -1273,6 +1443,188 @@ ApplicationWindow {
         }
     }
 
+    // MIDI Setup & Virtual Test Keys Dialog
+    Dialog {
+        id: midiDialog
+        objectName: "midiDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        title: qsTr("MIDI Setup")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.width: 2
+            border.color: theme.foreground
+            radius: theme.radius
+        }
+        header: Rectangle {
+            implicitHeight: 42
+            color: theme.background
+            border.width: 2
+            border.color: theme.foreground
+            Label {
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.left: parent.left
+                anchors.leftMargin: 16
+                text: midiDialog.title.toUpperCase()
+                font.family: "monospace"
+                font.pixelSize: 12
+                font.weight: Font.Black
+                color: theme.foreground
+            }
+        }
+
+        ColumnLayout {
+            implicitWidth: 440
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Label {
+                    Layout.fillWidth: true
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    font.bold: true
+                    text: backend.midiAvailable
+                        ? (backend.midiConnectedPort !== "" ? qsTr("Connected: %1").arg(backend.midiConnectedPort) : qsTr("Select an ALSA MIDI input port"))
+                        : qsTr("ALSA MIDI sequencer unavailable")
+                }
+
+                IndustrialButton {
+                    text: qsTr("Refresh")
+                    onClicked: backend.refreshMidiPorts()
+                }
+
+                IndustrialButton {
+                    text: qsTr("Disconnect")
+                    visible: backend.midiConnectedPort !== ""
+                    onClicked: backend.connectMidiPort("")
+                }
+            }
+
+            ListView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 130
+                clip: true
+                model: backend.midiPorts
+                spacing: 4
+
+                delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool isSelected: backend.midiConnectedPort === modelData.id
+                    width: ListView.view.width
+                    height: 36
+                    color: isSelected || portArea.containsMouse ? theme.accent : "transparent"
+                    border.width: 1
+                    border.color: theme.foreground
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        Label {
+                            Layout.fillWidth: true
+                            text: modelData.name
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: isSelected || portArea.containsMouse ? theme.accentForeground : theme.foreground
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            text: modelData.id
+                            font.family: "monospace"
+                            font.pixelSize: 10
+                            color: isSelected || portArea.containsMouse ? theme.accentForeground : (theme.colors.muted || theme.foreground)
+                        }
+                    }
+
+                    MouseArea {
+                        id: portArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: backend.connectMidiPort(modelData.id)
+                    }
+                }
+
+                Label {
+                    anchors.centerIn: parent
+                    visible: backend.midiPorts.length === 0
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    color: theme.colors.muted || theme.foreground
+                    text: qsTr("No external MIDI input ports detected")
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                font.family: "monospace"
+                font.pixelSize: 10
+                font.bold: true
+                text: qsTr("Test Keys (Channel 1)").toUpperCase()
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 4
+
+                Repeater {
+                    model: [
+                        { label: "C4", note: 60 },
+                        { label: "D4", note: 62 },
+                        { label: "E4", note: 64 },
+                        { label: "F4", note: 65 },
+                        { label: "G4", note: 67 },
+                        { label: "A4", note: 69 },
+                        { label: "B4", note: 71 },
+                        { label: "C5", note: 72 }
+                    ]
+                    delegate: Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 40
+                        color: keyArea.pressed ? theme.accent : theme.background
+                        border.width: 2
+                        border.color: theme.foreground
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: modelData.label
+                            font.family: "monospace"
+                            font.pixelSize: 10
+                            font.weight: Font.Black
+                            color: keyArea.pressed ? theme.accentForeground : theme.foreground
+                        }
+
+                        MouseArea {
+                            id: keyArea
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onPressed: backend.triggerTestNote(modelData.note, true)
+                            onReleased: backend.triggerTestNote(modelData.note, false)
+                            onCanceled: backend.triggerTestNote(modelData.note, false)
+                        }
+                    }
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                font.family: "monospace"
+                font.pixelSize: 10
+                color: theme.colors.muted || theme.foreground
+                text: backend.lastMidiActivity !== "" ? backend.lastMidiActivity : qsTr("Waiting for MIDI input...")
+            }
+        }
+    }
+
     // Registered Plugins Inspector Dialog
     Dialog {
         id: pluginsDialog
@@ -1467,6 +1819,7 @@ ApplicationWindow {
                     { keys: "R", action: qsTr("Reset clocks and envelopes") },
                     { keys: "A", action: qsTr("Add a module") },
                     { keys: "P", action: qsTr("Switch or save patch") },
+                    { keys: "M", action: qsTr("Open MIDI setup") },
                     { keys: "G", action: qsTr("Show loaded plugins") },
                     { keys: "C", action: qsTr("Dim or show patch cables") },
                     { keys: "Ctrl+`", action: qsTr("Toggle patch code workbench") },

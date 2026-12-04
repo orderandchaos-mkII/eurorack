@@ -63,9 +63,10 @@ PluginRegistry::PluginRegistry(int sampleRate, int blockSize, QObject *parent)
 
 const QStringList &PluginRegistry::categoryOrder() {
     static const QStringList order{
-        QStringLiteral("source"),     QStringLiteral("voice"),   QStringLiteral("filter"),
-        QStringLiteral("modulation"), QStringLiteral("sequencer"), QStringLiteral("clock"),
-        QStringLiteral("effect"),     QStringLiteral("utility"), QStringLiteral("output"),
+        QStringLiteral("midi"),       QStringLiteral("source"),    QStringLiteral("voice"),
+        QStringLiteral("filter"),     QStringLiteral("modulation"), QStringLiteral("sequencer"),
+        QStringLiteral("clock"),      QStringLiteral("effect"),    QStringLiteral("utility"),
+        QStringLiteral("output"),
     };
     return order;
 }
