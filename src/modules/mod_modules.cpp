@@ -124,7 +124,7 @@ private:
     int m_eocPulseSamplesTarget;
 };
 
-// 2. LFO - Morphing Low Frequency Oscillator (0..5V primary & inverted secondary)
+// 2. LFO - Morphing Low Frequency Oscillator (0..5V primary + 4-shape secondary)
 class LfoModule : public CoreModuleBase {
 public:
     LfoModule(const UiContract &ui, int sr, int bs)
@@ -134,8 +134,9 @@ public:
         const double rateKnob = clampVal(param(QStringLiteral("rateKnob")), 0.0, 1.0);
         const double waveKnob = clampVal(param(QStringLiteral("waveKnob")), 0.0, 1.0);
         const bool fastRange = param(QStringLiteral("range")) >= 0.5;
-        const double minHz = fastRange ? 0.5 : 0.05;
-        const double maxHz = fastRange ? 40.0 : 5.0;
+        const double minHz = fastRange ? (1.0 / 3.3) : (1.0 / 27.0);
+        const double maxHz = fastRange ? 152.0 : 20.0;
+        const double fBase = expMap(rateKnob, minHz, maxHz);
 
         const float *rateCV = m_inputs[QStringLiteral("rateCV")].data();
         const float *waveCV = m_inputs[QStringLiteral("waveCV")].data();
@@ -149,27 +150,36 @@ public:
                 m_phase = 0.0;
             m_lastReset = rstHigh;
 
-            const double rNorm = clampVal(rateKnob + clampVal(finiteOr(rateCV[i]), 0.0, 5.0) / 5.0);
-            const double wNorm = clampVal(waveKnob + clampVal(finiteOr(waveCV[i]), 0.0, 5.0) / 5.0);
-            const double freq = expMap(rNorm, minHz, maxHz);
-            m_phase = wrapPhase(m_phase + freq / m_sampleRate);
-
-            const double sine = 0.5 + 0.5 * std::sin(kTwoPi * m_phase);
-            const double tri = 1.0 - std::abs(2.0 * m_phase - 1.0);
-            const double saw = m_phase;
-            const double sqr = m_phase < 0.5 ? 1.0 : 0.0;
-
-            double val = sine;
+            const double t = m_phase;
+            const double wNorm = clampVal(waveKnob + clampVal(finiteOr(waveCV[i]), 0.0, 5.0) / 5.0, 0.0, 1.0);
             const double pos = wNorm * 3.0;
-            if (pos < 1.0)
-                val = linearInterpolate(sine, tri, pos);
-            else if (pos < 2.0)
-                val = linearInterpolate(tri, saw, pos - 1.0);
-            else
-                val = linearInterpolate(saw, sqr, pos - 2.0);
 
-            pri[i] = static_cast<float>(val * 5.0);
-            sec[i] = static_cast<float>((1.0 - val) * 5.0);
+            // Primary waveforms (-1..+1 -> 0..5V)
+            const double pSin = std::sin(kTwoPi * t);
+            const double pTri = 2.0 * std::abs(2.0 * (t - 0.5)) - 1.0;
+            const double pSaw = 2.0 * t - 1.0;
+            const double pSqr = t < 0.5 ? 1.0 : -1.0;
+            double pVal = pSin;
+            if (pos < 1.0) pVal = linearInterpolate(pSin, pTri, pos);
+            else if (pos < 2.0) pVal = linearInterpolate(pTri, pSaw, pos - 1.0);
+            else pVal = linearInterpolate(pSaw, pSqr, pos - 2.0);
+
+            // Secondary 4-waveform morph bank (-1..+1 -> 0..5V)
+            const double s0 = std::abs(std::sin(kTwoPi * t)) - std::abs(std::cos(kTwoPi * t));
+            const double s1 = std::sin(kTwoPi * t) * std::sin(8.0 * kTwoPi * t);
+            const double s2 = 1.0 - 2.0 * t;
+            const double s3 = std::round((pTri + 1.0) * 2.0) / 2.0 - 1.0;
+            double sVal = s0;
+            if (pos < 1.0) sVal = linearInterpolate(s0, s1, pos);
+            else if (pos < 2.0) sVal = linearInterpolate(s1, s2, pos - 1.0);
+            else sVal = linearInterpolate(s2, s3, pos - 2.0);
+
+            pri[i] = static_cast<float>(clampVal((pVal * 0.5 + 0.5) * 5.0, 0.0, 5.0));
+            sec[i] = static_cast<float>(clampVal((sVal * 0.5 + 0.5) * 5.0, 0.0, 5.0));
+
+            const double freq = clampVal(fBase * std::pow(2.0, clampVal(finiteOr(rateCV[i]), 0.0, 5.0)),
+                                         0.001, m_sampleRate * 0.45);
+            m_phase = wrapPhase(m_phase + freq / m_sampleRate);
         }
     }
 
@@ -191,8 +201,8 @@ public:
         : CoreModuleBase(QStringLiteral("quad-lfo"), ui, false, sr, bs) {}
 
     void process() override {
-        static constexpr std::array<double, 3> kMinHz{0.01, 0.1, 1.0};
-        static constexpr std::array<double, 3> kMaxHz{1.0, 10.0, 100.0};
+        static constexpr std::array<double, 3> kMinHz{0.1, 1.0, 30.0};
+        static constexpr std::array<double, 3> kMaxHz{10.0, 150.0, 3500.0};
         const double rate = clampVal(param(QStringLiteral("rate")), 0.0, 1.0);
         const int range = static_cast<int>(clampVal(std::round(param(QStringLiteral("range"))), 0.0, 2.0));
         const double cvAmt = clampVal(param(QStringLiteral("rateCvAmt")), -1.0, 1.0);
@@ -207,20 +217,13 @@ public:
         float *o180 = m_outputs[QStringLiteral("out180")].data();
         float *o270 = m_outputs[QStringLiteral("out270")].data();
 
+        const double maxHz = std::min(5000.0, m_sampleRate * 0.45);
         double last0 = 0.0, last90 = 0.0, last180 = 0.0, last270 = 0.0;
         for (int i = 0; i < m_blockSize; ++i) {
             const bool rstHigh = finiteOr(rst[i]) >= 1.0;
             if (rstHigh && !m_lastReset)
                 m_phase = 0.0;
             m_lastReset = rstHigh;
-
-            const bool held = finiteOr(hold[i]) >= 1.0;
-            if (!held) {
-                const double pitch = clampVal(finiteOr(vOct[i]), -5.0, 5.0);
-                const double mod = clampVal(finiteOr(fm[i]), -5.0, 5.0) * cvAmt;
-                const double hz = clampVal(baseHz * std::pow(2.0, pitch + mod), 0.001, m_sampleRate * 0.25);
-                m_phase = wrapPhase(m_phase + hz / m_sampleRate);
-            }
 
             const double rad = kTwoPi * m_phase;
             last0 = std::sin(rad) * 5.0;
@@ -231,6 +234,14 @@ public:
             o90[i] = static_cast<float>(last90);
             o180[i] = static_cast<float>(last180);
             o270[i] = static_cast<float>(last270);
+
+            const bool held = finiteOr(hold[i]) > 2.0;
+            if (!held) {
+                const double pitch = clampVal(finiteOr(vOct[i]), -5.0, 5.0);
+                const double mod = clampVal(finiteOr(fm[i]), -5.0, 5.0) * cvAmt;
+                const double hz = clampVal(baseHz * std::pow(2.0, pitch + mod), 1.0 / 600.0, maxHz);
+                m_phase = wrapPhase(m_phase + hz / m_sampleRate);
+            }
         }
 
         m_leds[QStringLiteral("led0")] = clampVal((last0 + 5.0) / 10.0);
@@ -300,11 +311,12 @@ private:
     std::array<double, 8> m_phases{};
 };
 
-// 5. RND - Deterministic Seeded Random Voltage Generator (0..10V)
+// 5. RND - Deterministic Seeded Random Voltage Generator (0..10V, RC Smooth + 10ms Gate)
 class RndModule : public CoreModuleBase {
 public:
     RndModule(const UiContract &ui, int sr, int bs)
-        : CoreModuleBase(QStringLiteral("rnd"), ui, false, sr, bs) {}
+        : CoreModuleBase(QStringLiteral("rnd"), ui, false, sr, bs),
+          m_gatePulseSamples(std::max(1, static_cast<int>(std::lround(0.01 * sr)))) {}
 
     void onInputConnected(const QString &port) override {
         if (port == QStringLiteral("clock"))
@@ -324,12 +336,17 @@ public:
             m_activeSeed = seed;
             m_seeded = true;
             m_rng.reseed(seed);
-            m_prevTarget = m_rng.nextUnit();
-            m_nextTarget = m_rng.nextUnit();
+            m_currentValue = 0.0;
+            m_smoothValue = 0.0;
             m_phase = 0.0;
+            m_gateLeft = 0;
         }
 
+        const double sr = static_cast<double>(m_sampleRate);
         const double freq = expMap(rate, 0.1, 20.0);
+        const double slewSec = 0.25 * std::pow(0.02, rate);
+        const double slewCoeff = 1.0 - std::exp(-1.0 / (slewSec * sr));
+
         const float *clkIn = m_inputs[QStringLiteral("clock")].data();
         float *stepOut = m_outputs[QStringLiteral("step")].data();
         float *smoothOut = m_outputs[QStringLiteral("smooth")].data();
@@ -342,27 +359,28 @@ public:
                 if (clkHigh && !m_lastClk)
                     advance = true;
                 m_lastClk = clkHigh;
-                m_phase = clampVal(m_phase + freq / m_sampleRate);
             } else {
-                m_phase += freq / m_sampleRate;
+                m_phase += freq / sr;
                 if (m_phase >= 1.0) {
                     m_phase -= std::floor(m_phase);
                     advance = true;
                 }
             }
             if (advance) {
-                m_prevTarget = m_nextTarget;
-                m_nextTarget = m_rng.nextUnit();
-                if (m_clockConnected)
-                    m_phase = 0.0;
+                if (!m_clockConnected || m_rng.nextUnit() <= rate) {
+                    m_currentValue = m_rng.nextUnit();
+                    m_gateLeft = m_gatePulseSamples;
+                }
             }
-            const double smooth = 0.5 - 0.5 * std::cos(kPi * clampVal(m_phase));
-            const double smoothVal = linearInterpolate(m_prevTarget, m_nextTarget, smooth);
-            stepOut[i] = static_cast<float>(m_nextTarget * amp * 10.0);
-            smoothOut[i] = static_cast<float>(smoothVal * amp * 10.0);
-            gateOut[i] = m_nextTarget >= 0.5 ? 10.0f : 0.0f;
+
+            m_smoothValue += slewCoeff * (m_currentValue - m_smoothValue);
+            stepOut[i] = static_cast<float>(m_currentValue * amp * 10.0);
+            smoothOut[i] = static_cast<float>(m_smoothValue * amp * 10.0);
+            gateOut[i] = m_gateLeft > 0 ? 10.0f : 0.0f;
+            if (m_gateLeft > 0)
+                --m_gateLeft;
         }
-        m_leds[QStringLiteral("active")] = m_nextTarget * amp;
+        m_leds[QStringLiteral("active")] = m_currentValue * amp;
     }
 
     void reset() override {
@@ -370,17 +388,22 @@ public:
         m_seeded = false;
         m_phase = 0.0;
         m_lastClk = false;
+        m_currentValue = 0.0;
+        m_smoothValue = 0.0;
+        m_gateLeft = 0;
     }
 
 private:
     Pcg32 m_rng{0};
+    int m_gatePulseSamples;
     int m_activeSeed = 0;
     bool m_seeded = false;
     bool m_clockConnected = false;
     bool m_lastClk = false;
     double m_phase = 0.0;
-    double m_prevTarget = 0.0;
-    double m_nextTarget = 0.0;
+    double m_currentValue = 0.0;
+    double m_smoothValue = 0.0;
+    int m_gateLeft = 0;
 };
 
 // 6. ENVF - Audio Envelope Follower (Plankton Electronics ENVF contract)
@@ -435,12 +458,13 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// FUNC - Rise/Fall Function Generator (Maths-inspired)
+// FUNC - Rise/Fall Function Generator (Maths-inspired, 0.5ms..10s, 5ms EOR/EOC)
 // ---------------------------------------------------------------------------
 class FuncModule : public CoreModuleBase {
 public:
     FuncModule(const UiContract &ui, int sr, int bs)
-        : CoreModuleBase(QStringLiteral("func"), ui, false, sr, bs) {}
+        : CoreModuleBase(QStringLiteral("func"), ui, false, sr, bs),
+          m_pulseWidth(std::max(1, static_cast<int>(std::lround(0.005 * sr)))) {}
 
     void onInputConnected(const QString &port) override {
         if (port == QStringLiteral("in"))
@@ -450,6 +474,21 @@ public:
     void onInputDisconnected(const QString &port) override {
         if (port == QStringLiteral("in"))
             m_inConnected = false;
+    }
+
+    static double applyCurve(double t, double curve) {
+        const double tc = clampVal(t, 0.0, 1.0);
+        if (curve < 0.5) {
+            const double amt = (0.5 - curve) * 2.0;
+            const double pw = 0.3 + 0.7 * (1.0 - amt);
+            return tc * (1.0 - amt) + std::pow(tc, pw) * amt;
+        }
+        if (curve > 0.5) {
+            const double amt = (curve - 0.5) * 2.0;
+            const double pw = 1.0 + 3.0 * amt;
+            return tc * (1.0 - amt) + std::pow(tc, pw) * amt;
+        }
+        return tc;
     }
 
     void process() override {
@@ -470,109 +509,125 @@ public:
         float *eocBuf = m_outputs[QStringLiteral("eoc")].data();
 
         const double sr = static_cast<double>(m_sampleRate);
-        auto timeForParam = [](double p) {
-            return expMap(clampVal(p, 0.0, 1.0), 0.001, 10.0);
-        };
-        auto shapeLevel = [curve](double x) {
-            const double xc = clampVal(x, 0.0, 1.0);
-            if (std::abs(curve - 0.5) < 1e-4)
-                return xc;
-            // curve < 0.5 -> logarithmic (fast start), curve > 0.5 -> exponential (slow start)
-            const double power = curve < 0.5
-                                     ? 1.0 / (1.0 + (0.5 - curve) * 6.0)
-                                     : 1.0 + (curve - 0.5) * 6.0;
-            return std::pow(xc, power);
-        };
+        const double baseRiseSec = expMap(riseKnob, 0.0005, 10.0);
+        const double baseFallSec = expMap(fallKnob, 0.0005, 10.0);
 
         for (int i = 0; i < m_blockSize; ++i) {
             const bool trigHigh = std::isfinite(trigBuf[i]) && trigBuf[i] >= 1.0f;
             const bool trigRise = trigHigh && !m_lastTrig;
             m_lastTrig = trigHigh;
 
-            const bool cycling = cycleSwitch || (std::isfinite(cycleCv[i]) && cycleCv[i] >= 1.0f);
-            const double riseSec = timeForParam(riseKnob + finiteOr(riseCv[i]) * 0.1);
-            const double fallSec = timeForParam(fallKnob + finiteOr(fallCv[i]) * 0.1);
+            const bool cycling = cycleSwitch || (std::isfinite(cycleCv[i]) && cycleCv[i] > 2.5f);
+            const double riseSec = baseRiseSec * std::pow(2.0, clampVal(finiteOr(riseCv[i]), -5.0, 5.0) / 2.5);
+            const double fallSec = baseFallSec * std::pow(2.0, clampVal(finiteOr(fallCv[i]), -5.0, 5.0) / 2.5);
             const double riseStep = 1.0 / std::max(1.0, riseSec * sr);
             const double fallStep = 1.0 / std::max(1.0, fallSec * sr);
 
+            double levelOut = 0.0;
             if (m_inConnected) {
                 const double target = clampVal(finiteOr(inBuf[i]) / 10.0, 0.0, 1.0);
-                if (target > m_level) {
-                    m_rising = true;
-                    m_level = std::min(target, m_level + riseStep);
-                } else if (target < m_level) {
-                    m_rising = false;
-                    m_level = std::max(target, m_level - fallStep);
+                if (target > m_slewOut) {
+                    m_slewOut = std::min(target, m_slewOut + riseStep);
+                    if (m_slewOut >= target && !m_wasAtPeak) {
+                        m_eorLeft = m_pulseWidth;
+                        m_wasAtPeak = true;
+                    }
+                } else if (target < m_slewOut) {
+                    m_wasAtPeak = false;
+                    m_slewOut = std::max(target, m_slewOut - fallStep);
+                    if (m_slewOut <= target && target <= 1e-4)
+                        m_eocLeft = m_pulseWidth;
                 }
+                levelOut = m_slewOut; // Slew mode outputs raw without applyCurve!
             } else {
-                if (trigRise) {
+                if (trigRise && !m_rising && !m_falling) {
                     m_rising = true;
-                    m_active = true;
-                } else if (cycling && !m_active && m_level <= 0.0) {
+                    m_phase = 0.0;
+                } else if (cycling && !m_rising && !m_falling) {
                     m_rising = true;
-                    m_active = true;
+                    m_phase = 0.0;
                 }
 
-                if (m_active) {
-                    if (m_rising) {
-                        m_level += riseStep;
-                        if (m_level >= 1.0) {
-                            m_level = 1.0;
-                            m_rising = false;
-                        }
+                if (m_rising) {
+                    m_phase += riseStep * 0.5;
+                    if (m_phase >= 0.5) {
+                        m_phase = 0.5;
+                        m_rising = false;
+                        m_falling = true;
+                        m_eorLeft = m_pulseWidth;
+                    }
+                    levelOut = applyCurve(m_phase * 2.0, curve);
+                } else if (m_falling) {
+                    m_phase += fallStep * 0.5;
+                    if (m_phase >= 1.0) {
+                        m_phase = 0.0;
+                        m_falling = false;
+                        m_eocLeft = m_pulseWidth;
+                        levelOut = 0.0;
                     } else {
-                        m_level -= fallStep;
-                        if (m_level <= 0.0) {
-                            m_level = 0.0;
-                            if (cycling) {
-                                m_rising = true;
-                            } else {
-                                m_active = false;
-                            }
-                        }
+                        levelOut = 1.0 - applyCurve((m_phase - 0.5) * 2.0, curve);
                     }
                 }
+                m_slewOut = levelOut;
             }
 
-            const double shaped = shapeLevel(m_level);
-            const double volts = shaped * 10.0;
+            const double volts = clampVal(levelOut * 10.0, 0.0, 10.0);
             outBuf[i] = static_cast<float>(volts);
             invBuf[i] = static_cast<float>(10.0 - volts);
-            eorBuf[i] = (!m_rising && (m_active || m_level > 0.0)) ? 10.0f : 0.0f;
-            eocBuf[i] = (!m_active || (m_rising && m_level < 0.001)) ? 10.0f : 0.0f;
+            eorBuf[i] = m_eorLeft > 0 ? 10.0f : 0.0f;
+            eocBuf[i] = m_eocLeft > 0 ? 10.0f : 0.0f;
+            if (m_eorLeft > 0) --m_eorLeft;
+            if (m_eocLeft > 0) --m_eocLeft;
         }
 
-        m_leds[QStringLiteral("level")] = clampVal(m_level, 0.0, 1.0);
+        m_leds[QStringLiteral("level")] = clampVal(m_slewOut, 0.0, 1.0);
     }
 
     void reset() override {
         resetBaseBuffers();
-        m_level = 0.0;
+        m_phase = 0.0;
+        m_slewOut = 0.0;
         m_rising = false;
-        m_active = false;
+        m_falling = false;
         m_lastTrig = false;
+        m_wasAtPeak = false;
+        m_eorLeft = 0;
+        m_eocLeft = 0;
     }
 
 private:
+    int m_pulseWidth;
     bool m_inConnected = false;
-    double m_level = 0.0;
+    double m_phase = 0.0;
+    double m_slewOut = 0.0;
     bool m_rising = false;
-    bool m_active = false;
+    bool m_falling = false;
     bool m_lastTrig = false;
+    bool m_wasAtPeak = false;
+    int m_eorLeft = 0;
+    int m_eocLeft = 0;
 };
 
 // ---------------------------------------------------------------------------
-// Chaos - 3D Strange Attractor Modulation Source (Lorenz / Rossler / Chua)
+// Chaos - 3D Lorenz Strange Attractor (RK4, On-Attractor Init, 1V/Oct Rate CV)
 // ---------------------------------------------------------------------------
 class ChaosModule : public CoreModuleBase {
 public:
+    static constexpr double kInitX = 13.79322908927515;
+    static constexpr double kInitY = 12.951847112857063;
+    static constexpr double kInitZ = 34.901636990308354;
+
     ChaosModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("chaos"), ui, false, sr, bs) {}
 
     void process() override {
+        static constexpr double kSigma = 10.0;
+        static constexpr double kBeta = 8.0 / 3.0;
+
         const double rateKnob = clampVal(param(QStringLiteral("rate")), 0.0, 1.0);
         const double charKnob = clampVal(param(QStringLiteral("character")), 0.0, 1.0);
         const double depth = clampVal(param(QStringLiteral("depth")), 0.0, 1.0);
+        const double knobSpeed = expMap(rateKnob, 0.02, 20.0);
 
         const float *rateCv = m_inputs[QStringLiteral("rateCV")].data();
         const float *charCv = m_inputs[QStringLiteral("characterCV")].data();
@@ -584,73 +639,72 @@ public:
         float *outLobe = m_outputs[QStringLiteral("lobe")].data();
 
         const double sr = static_cast<double>(m_sampleRate);
+        double lastZ = 0.0;
         for (int i = 0; i < m_blockSize; ++i) {
             const bool rstHigh = std::isfinite(resetBuf[i]) && resetBuf[i] >= 1.0f;
             if (rstHigh && !m_lastReset) {
-                m_x = 0.1;
-                m_y = 0.0;
-                m_z = 0.0;
+                m_x = kInitX;
+                m_y = kInitY;
+                m_z = kInitZ;
             }
             m_lastReset = rstHigh;
 
-            const double rNorm = clampVal(rateKnob + finiteOr(rateCv[i]) * 0.1, 0.0, 1.0);
-            const double cNorm = clampVal(charKnob + finiteOr(charCv[i]) * 0.1, 0.0, 1.0);
-            // Integration speed from glacial drift to audio-rate chaos
-            const double speed = expMap(rNorm, 0.04, 45.0);
-            const double dt = std::min(0.008, speed / sr);
+            const double speed = clampVal(knobSpeed * std::pow(2.0, clampVal(finiteOr(rateCv[i]), -5.0, 5.0)),
+                                          0.000625, 20.0);
+            const double dt = speed / sr;
+            const double rho = 24.0 + 12.0 * clampVal(charKnob + clampVal(finiteOr(charCv[i]), -5.0, 5.0) / 5.0, 0.0, 1.0);
 
-            // Morph Lorenz parameters smoothly via character (rho 20..36, sigma 8..14, beta 2..3.4)
-            const double sigma = 8.0 + cNorm * 6.0;
-            const double rho = 22.0 + cNorm * 14.0;
-            const double beta = 2.2 + cNorm * 1.2;
+            auto deriv = [rho](double x, double y, double z, double &dx, double &dy, double &dz) {
+                dx = kSigma * (y - x);
+                dy = x * (rho - z) - y;
+                dz = x * y - kBeta * z;
+            };
 
-            // RK2 midpoint step keeps Lorenz numerically stable even at audio-rate speeds
-            const double dx1 = sigma * (m_y - m_x);
-            const double dy1 = m_x * (rho - m_z) - m_y;
-            const double dz1 = m_x * m_y - beta * m_z;
+            double k1x, k1y, k1z, k2x, k2y, k2z, k3x, k3y, k3z, k4x, k4y, k4z;
+            deriv(m_x, m_y, m_z, k1x, k1y, k1z);
+            deriv(m_x + 0.5 * dt * k1x, m_y + 0.5 * dt * k1y, m_z + 0.5 * dt * k1z, k2x, k2y, k2z);
+            deriv(m_x + 0.5 * dt * k2x, m_y + 0.5 * dt * k2y, m_z + 0.5 * dt * k2z, k3x, k3y, k3z);
+            deriv(m_x + dt * k3x, m_y + dt * k3y, m_z + dt * k3z, k4x, k4y, k4z);
 
-            const double mx = m_x + 0.5 * dt * dx1;
-            const double my = m_y + 0.5 * dt * dy1;
-            const double mz = m_z + 0.5 * dt * dz1;
-
-            m_x += dt * (sigma * (my - mx));
-            m_y += dt * (mx * (rho - mz) - my);
-            m_z += dt * (mx * my - beta * mz);
+            m_x += (dt / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
+            m_y += (dt / 6.0) * (k1y + 2.0 * k2y + 2.0 * k3y + k4y);
+            m_z += (dt / 6.0) * (k1z + 2.0 * k2z + 2.0 * k3z + k4z);
 
             if (!std::isfinite(m_x) || !std::isfinite(m_y) || !std::isfinite(m_z)
-                || std::abs(m_x) > 100.0 || std::abs(m_y) > 100.0 || std::abs(m_z) > 120.0) {
-                m_x = 0.1;
-                m_y = 0.0;
-                m_z = 0.0;
+                || std::abs(m_x) > 1000.0 || std::abs(m_y) > 1000.0 || std::abs(m_z) > 1000.0) {
+                m_x = kInitX;
+                m_y = kInitY;
+                m_z = kInitZ;
             }
 
-            const double vx = clampVal((m_x / 20.0) * 5.0 * depth, -5.0, 5.0);
-            const double vy = clampVal((m_y / 25.0) * 5.0 * depth, -5.0, 5.0);
-            const double vz = clampVal(((m_z - 25.0) / 20.0) * 5.0 * depth, -5.0, 5.0);
+            const double vx = depth * softLimitVoltage(0.25 * m_x, 5.0, 0.9);
+            const double vy = depth * softLimitVoltage(0.20 * m_y, 5.0, 0.9);
+            const double vz = depth * softLimitVoltage(0.20 * (m_z - (rho - 1.0)), 5.0, 0.9);
             outX[i] = static_cast<float>(vx);
             outY[i] = static_cast<float>(vy);
             outZ[i] = static_cast<float>(vz);
             outLobe[i] = m_x >= 0.0 ? 10.0f : 0.0f;
+            lastZ = vz;
         }
 
-        m_leds[QStringLiteral("xLed")] = clampVal((m_x / 20.0) * 0.5 + 0.5, 0.0, 1.0);
-        m_leds[QStringLiteral("yLed")] = clampVal((m_y / 25.0) * 0.5 + 0.5, 0.0, 1.0);
-        m_leds[QStringLiteral("zLed")] = clampVal(m_z / 50.0, 0.0, 1.0);
+        m_leds[QStringLiteral("xLed")] = clampVal(0.25 * m_x / 10.0 + 0.5, 0.0, 1.0);
+        m_leds[QStringLiteral("yLed")] = clampVal(0.20 * m_y / 10.0 + 0.5, 0.0, 1.0);
+        m_leds[QStringLiteral("zLed")] = clampVal(lastZ / 10.0 + 0.5, 0.0, 1.0);
         m_leds[QStringLiteral("lobeLed")] = m_x >= 0.0 ? 1.0 : 0.0;
     }
 
     void reset() override {
         resetBaseBuffers();
-        m_x = 0.1;
-        m_y = 0.0;
-        m_z = 0.0;
+        m_x = kInitX;
+        m_y = kInitY;
+        m_z = kInitZ;
         m_lastReset = false;
     }
 
 private:
-    double m_x = 0.1;
-    double m_y = 0.0;
-    double m_z = 0.0;
+    double m_x = kInitX;
+    double m_y = kInitY;
+    double m_z = kInitZ;
     bool m_lastReset = false;
 };
 

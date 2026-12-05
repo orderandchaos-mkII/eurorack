@@ -64,6 +64,19 @@ inline double softLimitVoltage(double value, double limit, double kneeRatio = 0.
     return (value < 0.0 ? -1.0 : 1.0) * std::min(safeLimit, limited);
 }
 
+// Bus audio rail limiter matching eurorack-js: exact linear through ±4.5 V,
+// smooth C^2 algebraic shoulder to ±5.0 V.
+inline double softLimitBusAudio(double value) {
+    if (!std::isfinite(value))
+        return 0.0;
+    const double mag = std::abs(value);
+    if (mag <= 4.5)
+        return value;
+    const double e = mag - 4.5;
+    const double limited = 4.5 + 0.5 * (e / std::hypot(0.5, e));
+    return (value < 0.0 ? -1.0 : 1.0) * std::min(5.0, limited);
+}
+
 inline double quietVal(double v) {
     return std::abs(v) < 1e-24 ? 0.0 : v;
 }
@@ -190,6 +203,15 @@ public:
         m_writeUp = 0;
         m_writeDown = 0;
         odd = 0.0;
+    }
+
+    void copyFrom(const Oversampler2x &other) {
+        m_input = other.m_input;
+        m_evenHistory = other.m_evenHistory;
+        m_oddHistory = other.m_oddHistory;
+        m_writeUp = other.m_writeUp;
+        m_writeDown = other.m_writeDown;
+        odd = other.odd;
     }
 
     double odd = 0.0;

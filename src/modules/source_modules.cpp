@@ -93,7 +93,8 @@ public:
     NseModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("nse"), ui, false, sr, bs),
           m_rng(1337),
-          m_envDecay(std::exp(-1.0 / (0.045 * sr))) {}
+          m_maxHoldSamples(static_cast<double>(sr) * (501.0 / 44100.0)),
+          m_attackSamples(std::max(1, static_cast<int>(std::lround(0.001 * sr)))) {}
 
     void process() override {
         const double rate = clampVal(param(QStringLiteral("rate")), 0.0, 1.0);
@@ -102,66 +103,114 @@ public:
         float *out = m_outputs[QStringLiteral("noise")].data();
 
         const double sr = static_cast<double>(m_sampleRate);
-        const double stepFreq = expMap(rate, 25.0, sr);
-        const double inc = std::min(1.0, stepFreq / sr);
+        if (!vcaMode && m_lastVcaMode) {
+            m_envPhase = 0;
+            m_vcaLevel = 0.0;
+        }
+        m_lastVcaMode = vcaMode;
 
-        double peak = 0.0;
+        const int downsampleFactor = vcaMode
+                                         ? 1
+                                         : std::max(1, static_cast<int>(std::lround(
+                                                           1.0 + (1.0 - rate) * (1.0 - rate) * (m_maxHoldSamples - 1.0))));
+        const int decaySamples = std::max(1, static_cast<int>(std::lround(0.01 * sr + rate * (0.5 * sr - 0.01 * sr))));
+
         for (int i = 0; i < m_blockSize; ++i) {
             const bool tHigh = std::isfinite(trig[i]) && trig[i] >= 1.0f;
-            if (tHigh && !m_lastTrig) {
-                m_env = 1.0;
-                if (!vcaMode)
-                    m_held = m_rng.nextBipolar() * 5.0;
+            if (vcaMode && tHigh && !m_lastTrig) {
+                m_envPhase = 1;
+                m_envStart = m_vcaLevel;
+                m_envSample = 0;
             }
             m_lastTrig = tHigh;
 
-            m_phase += inc;
-            if (m_phase >= 1.0) {
-                m_phase -= std::floor(m_phase);
+            if (m_sampleCounter >= downsampleFactor || downsampleFactor == 1) {
+                m_sampleCounter = 0;
                 m_held = m_rng.nextBipolar() * 5.0;
             }
+            ++m_sampleCounter;
 
-            const double y = vcaMode ? (m_held * m_env) : m_held;
-            m_env *= m_envDecay;
-            if (m_env < 1e-6)
-                m_env = 0.0;
+            double y = m_held;
+            if (vcaMode) {
+                if (m_envPhase == 1) {
+                    ++m_envSample;
+                    const double frac = std::min(1.0, static_cast<double>(m_envSample) / static_cast<double>(m_attackSamples));
+                    m_vcaLevel = m_envStart + (1.0 - m_envStart) * frac;
+                    if (m_envSample >= m_attackSamples) {
+                        m_envPhase = 2;
+                        m_envSample = 0;
+                    }
+                } else if (m_envPhase == 2) {
+                    ++m_envSample;
+                    m_vcaLevel = std::max(0.0, 1.0 - static_cast<double>(m_envSample) / static_cast<double>(decaySamples));
+                    if (m_envSample >= decaySamples) {
+                        m_envPhase = 0;
+                        m_vcaLevel = 0.0;
+                    }
+                } else {
+                    m_vcaLevel = 0.0;
+                }
+                y = m_held * m_vcaLevel;
+            }
             out[i] = static_cast<float>(y);
-            peak = std::max(peak, std::abs(y));
         }
 
-        m_leds[QStringLiteral("active")] = clampVal(peak / 5.0, 0.0, 1.0);
+        m_leds[QStringLiteral("active")] = vcaMode ? clampVal(m_vcaLevel, 0.0, 1.0) : 1.0;
     }
 
     void reset() override {
         resetBaseBuffers();
         m_rng.reseed(1337);
-        m_phase = 0.0;
+        m_sampleCounter = 0;
         m_held = 0.0;
-        m_env = 0.0;
+        m_envPhase = 0;
+        m_envSample = 0;
+        m_envStart = 0.0;
+        m_vcaLevel = 0.0;
         m_lastTrig = false;
+        m_lastVcaMode = false;
     }
 
 private:
     Pcg32 m_rng;
-    double m_envDecay;
-    double m_phase = 0.0;
+    double m_maxHoldSamples;
+    int m_attackSamples;
+    int m_sampleCounter = 0;
     double m_held = 0.0;
-    double m_env = 0.0;
+    int m_envPhase = 0;
+    int m_envSample = 0;
+    double m_envStart = 0.0;
+    double m_vcaLevel = 0.0;
     bool m_lastTrig = false;
+    bool m_lastVcaMode = false;
 };
 
 // ---------------------------------------------------------------------------
-// WAVE - Dual-Collection 5-Bank Morphing Wavetable Oscillator
+// WAVE - Dual-Collection 10-Bank 16-Frame Octave-Bandlimited Wavetable Oscillator
 // ---------------------------------------------------------------------------
 class WavetableModule : public CoreModuleBase {
 public:
-    static constexpr int kTableSize = 256;
-    static constexpr int kFrames = 8;
-    static constexpr int kBanks = 5;
+    static constexpr int kTableSize = 2048;
+    static constexpr int kTableMask = kTableSize - 1;
+    static constexpr int kFrames = 16;
+    static constexpr int kBanksPerCol = 5;
+    static constexpr int kTotalBanks = 10;
+    static constexpr int kMipLevels = 9;
+    static constexpr int kMaxHarmonics = 256;
 
     WavetableModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("wavetable"), ui, false, sr, bs),
-          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))) {}
+          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.08))),
+          m_syncLedDecay(std::exp(-static_cast<double>(bs) / (sr * 0.05))),
+          m_pitchSlew(sr, 4.0),
+          m_posSlew(sr, 2.0),
+          m_lvlSlew(sr, 2.0),
+          m_bankSmooth(1.0 - std::exp(-1.0 / (0.004 * sr))),
+          m_studioSmooth(1.0 - std::exp(-1.0 / (0.008 * sr))),
+          m_dcStep(1.0 - std::exp(-kTwoPi * 7.0 / sr)) {
+        m_bankWeights.fill(0.0);
+        m_bankWeights[0] = 1.0;
+    }
 
     void process() override {
         const auto &tables = wavetables();
@@ -171,9 +220,20 @@ public:
         const double posKnob = clampVal(param(QStringLiteral("position")), 0.0, 1.0);
         const double scanAmt = clampVal(param(QStringLiteral("scanAmt")), 0.0, 1.0);
         const double fmAmt = clampVal(param(QStringLiteral("fmAmt")), 0.0, 1.0);
-        const double level = clampVal(param(QStringLiteral("level")), 0.0, 1.0);
+        const double levelKnob = clampVal(param(QStringLiteral("level")), 0.0, 1.0);
         const bool smooth = param(QStringLiteral("interp")) >= 0.5;
         const int col = param(QStringLiteral("collection")) >= 0.5 ? 1 : 0;
+
+        if (m_first) {
+            m_pitchSlew.reset(coarse);
+            m_posSlew.reset(posKnob);
+            m_lvlSlew.reset(levelKnob);
+            const int b0 = col * kBanksPerCol + static_cast<int>(std::round(bankKnob));
+            m_bankWeights.fill(0.0);
+            m_bankWeights[static_cast<size_t>(std::clamp(b0, 0, kTotalBanks - 1))] = 1.0;
+            m_studioMix = static_cast<double>(col);
+            m_first = false;
+        }
 
         const float *vOct = m_inputs[QStringLiteral("vOct")].data();
         const float *fm = m_inputs[QStringLiteral("fm")].data();
@@ -182,148 +242,337 @@ public:
         const float *sync = m_inputs[QStringLiteral("sync")].data();
         float *out = m_outputs[QStringLiteral("out")].data();
 
-        const double baseFreq = expMap(coarse, 16.35, 4186.0);
         const double sr = static_cast<double>(m_sampleRate);
+        const double maxHz = std::min(20000.0, sr * 0.45);
         double peak = 0.0;
         bool synced = false;
 
         for (int i = 0; i < m_blockSize; ++i) {
-            const bool sHigh = std::isfinite(sync[i]) && sync[i] >= 1.0f;
-            if (sHigh && !m_lastSync) {
-                m_phase = 0.0;
+            const double sCoarse = m_pitchSlew.process(coarse);
+            const double sPos = smooth ? m_posSlew.process(posKnob) : posKnob;
+            const double sLvl = m_lvlSlew.process(levelKnob);
+            m_studioMix += m_studioSmooth * (static_cast<double>(col) - m_studioMix);
+
+            const double baseHz = expMap(sCoarse, 10.0, 10000.0);
+            const double vOctVal = clampVal(finiteOr(vOct[i]), -10.0, 10.0);
+            const double fmMod = clampVal(finiteOr(fm[i]), -10.0, 10.0) * fmAmt * 200.0;
+            const double freq = clampVal(baseHz * std::pow(2.0, vOctVal + fine / 12.0) + fmMod, 0.1, maxHz);
+            const double inc = freq / sr;
+
+            const double syncV = finiteOr(sync[i]);
+            const bool syncRising = (syncV > 2.5 && m_lastSyncV <= 2.5);
+            double syncFrac = 0.0;
+            if (syncRising) {
+                const double denom = syncV - m_lastSyncV;
+                syncFrac = (denom > 1e-9) ? clampVal((2.5 - m_lastSyncV) / denom, 0.0, 1.0) : 0.0;
                 synced = true;
             }
-            m_lastSync = sHigh;
+            m_lastSyncV = syncV;
 
-            const double pitch = clampVal(finiteOr(vOct[i]), -10.0, 10.0);
-            const double fmMod = finiteOr(fm[i]) * fmAmt * 300.0;
-            const double freq = clampVal(baseFreq * std::pow(2.0, pitch + fine / 12.0) + fmMod,
-                                         0.5, sr * 0.45);
-            m_phase = wrapPhase(m_phase + freq / sr);
+            const int targetBank = col * kBanksPerCol
+                                   + static_cast<int>(std::round(clampVal(bankKnob + finiteOr(bankCv[i]), 0.0, 4.0)));
+            for (int b = 0; b < kTotalBanks; ++b)
+                m_bankWeights[static_cast<size_t>(b)] += m_bankSmooth * ((b == targetBank ? 1.0 : 0.0) - m_bankWeights[static_cast<size_t>(b)]);
 
-            const int bIdx = static_cast<int>(
-                clampVal(std::round(bankKnob + finiteOr(bankCv[i]) * 0.8), 0.0, 4.0));
-            const double pNorm = clampVal(posKnob + (finiteOr(posCv[i]) / 5.0) * scanAmt, 0.0, 1.0);
+            const double pNorm = clampVal(sPos + (finiteOr(posCv[i]) / 5.0) * scanAmt, 0.0, 1.0);
             const double framePos = pNorm * (kFrames - 1);
             const int f0 = std::min(kFrames - 1, static_cast<int>(std::floor(framePos)));
             const int f1 = std::min(kFrames - 1, f0 + 1);
             const double fFrac = smooth ? (framePos - f0) : 0.0;
 
-            const double tablePos = m_phase * kTableSize;
-            const int idx0 = static_cast<int>(tablePos) & (kTableSize - 1);
-            const int idx1 = (idx0 + 1) & (kTableSize - 1);
-            const double tFrac = tablePos - std::floor(tablePos);
+            // Bandlimited mipmap selection + crossfade
+            const double allowedHarm = std::max(1.0, (0.45 * sr) / std::max(1.0, freq));
+            int mipHi = 0;
+            static constexpr int kLimits[kMipLevels] = {256, 128, 64, 32, 16, 8, 4, 2, 1};
+            while (mipHi < kMipLevels - 1 && kLimits[mipHi] > allowedHarm)
+                ++mipHi;
+            const int mipLo = std::max(0, mipHi - 1);
+            double mipBlend = 0.0;
+            if (mipHi != mipLo) {
+                const double ratio = (static_cast<double>(kLimits[mipHi]) * 2.0) / allowedHarm;
+                mipBlend = clampVal(std::log2(std::max(1e-6, ratio)), 0.0, 1.0);
+            }
 
-            const auto &tbl0 = tables[static_cast<size_t>(col * kBanks + bIdx)][static_cast<size_t>(f0)];
-            const auto &tbl1 = tables[static_cast<size_t>(col * kBanks + bIdx)][static_cast<size_t>(f1)];
-            const double s0 = linearInterpolate(tbl0[static_cast<size_t>(idx0)], tbl0[static_cast<size_t>(idx1)], tFrac);
-            const double s1 = linearInterpolate(tbl1[static_cast<size_t>(idx0)], tbl1[static_cast<size_t>(idx1)], tFrac);
-            const double sample = linearInterpolate(s0, s1, fFrac) * 5.0 * level;
+            if (syncRising) {
+                // Fractional hard sync reset (smooth BLEP step transition in Studio mode)
+                const double oldSample = sampleBanks(tables, m_phase, f0, f1, fFrac, mipLo, mipHi, mipBlend);
+                m_phase = wrapPhase((1.0 - syncFrac) * inc);
+                const double newSample = sampleBanks(tables, m_phase, f0, f1, fFrac, mipLo, mipHi, mipBlend);
+                m_syncStepResidual = (oldSample - newSample) * m_studioMix;
+            } else {
+                m_phase = wrapPhase(m_phase + inc);
+                m_syncStepResidual *= 0.25;
+            }
 
-            out[i] = static_cast<float>(softLimitVoltage(sample, 5.0));
-            peak = std::max(peak, std::abs(sample));
+            double sample = sampleBanks(tables, m_phase, f0, f1, fFrac, mipLo, mipHi, mipBlend);
+            if (std::abs(m_syncStepResidual) > 1e-6)
+                sample += m_syncStepResidual * 0.5;
+
+            m_dcState += m_dcStep * (sample - m_dcState);
+            const double studioSample = (sample - m_dcState) * 0.9;
+            const double finalSample = linearInterpolate(sample, studioSample, m_studioMix);
+            const double volts = clampVal(finalSample * sLvl * 5.0, -5.0, 5.0);
+
+            out[i] = static_cast<float>(volts);
+            peak = std::max(peak, std::abs(volts));
         }
 
         m_leds[QStringLiteral("level")] =
             clampVal(std::max(peak / 5.0, m_leds[QStringLiteral("level")] * m_ledDecay), 0.0, 1.0);
-        m_leds[QStringLiteral("sync")] = synced ? 1.0 : m_leds[QStringLiteral("sync")] * m_ledDecay;
+        m_leds[QStringLiteral("sync")] = synced ? 1.0 : m_leds[QStringLiteral("sync")] * m_syncLedDecay;
     }
 
     void reset() override {
         resetBaseBuffers();
         m_phase = 0.0;
-        m_lastSync = false;
+        m_lastSyncV = 0.0;
+        m_syncStepResidual = 0.0;
+        m_dcState = 0.0;
+        m_first = true;
     }
 
 private:
-    using Frame = std::array<float, kTableSize>;
-    using Bank = std::array<Frame, kFrames>;
+    static double catmullRom(const std::vector<float> &tbl, double phase) {
+        const double pos = phase * kTableSize;
+        const int i1 = static_cast<int>(pos) & kTableMask;
+        const int i0 = (i1 - 1) & kTableMask;
+        const int i2 = (i1 + 1) & kTableMask;
+        const int i3 = (i1 + 2) & kTableMask;
+        const double t = pos - std::floor(pos);
+        const double y0 = tbl[static_cast<size_t>(i0)];
+        const double y1 = tbl[static_cast<size_t>(i1)];
+        const double y2 = tbl[static_cast<size_t>(i2)];
+        const double y3 = tbl[static_cast<size_t>(i3)];
+        const double a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+        const double a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        const double a2 = -0.5 * y0 + 0.5 * y2;
+        return ((a0 * t + a1) * t + a2) * t + y1;
+    }
 
-    static const std::array<Bank, kBanks * 2> &wavetables() {
-        static const std::array<Bank, kBanks * 2> kTables = []() {
-            std::array<Bank, kBanks * 2> all{};
-            for (int col = 0; col < 2; ++col) {
-                for (int b = 0; b < kBanks; ++b) {
-                    for (int f = 0; f < kFrames; ++f) {
-                        const double morph = static_cast<double>(f) / (kFrames - 1);
-                        double maxV = 1e-6;
-                        for (int n = 0; n < kTableSize; ++n) {
-                            const double ph = static_cast<double>(n) / kTableSize;
-                            const double a = kTwoPi * ph;
-                            double v = 0.0;
-                            if (col == 0) {
-                                switch (b) {
-                                case 0: // Analog morph: sine -> tri -> saw -> pulse
-                                    v = (1.0 - morph) * std::sin(a)
-                                        + morph * (std::sin(a) + 0.5 * std::sin(2.0 * a) + 0.33 * std::sin(3.0 * a)
-                                                   + 0.25 * std::sin(4.0 * a) + 0.2 * std::sin(5.0 * a));
-                                    break;
-                                case 1: // Vocal formants
-                                    v = std::sin(a) + 0.7 * std::sin((2.0 + morph * 5.0) * a)
-                                        + 0.4 * std::sin((5.0 + morph * 6.0) * a);
-                                    break;
-                                case 2: // Harmonic organ drawbars
-                                    for (int h = 1; h <= 8; ++h)
-                                        v += std::sin(h * a) * std::pow(0.5 + 0.45 * morph, h - 1) / h;
-                                    break;
-                                case 3: // Phase-modulated FM bells
-                                    v = std::sin(a + (0.2 + morph * 3.5) * std::sin(3.0 * a));
-                                    break;
-                                default: // Wavefolded Chebyshev
-                                    v = std::sin(a * (1.0 + morph * 0.5) + morph * 2.2 * std::sin(2.0 * a))
-                                        + 0.4 * std::cos(5.0 * a * (1.0 + 0.5 * morph));
-                                    break;
-                                }
-                            } else {
-                                switch (b) {
-                                case 0: // Studio warm brass
-                                    for (int h = 1; h <= 10; ++h)
-                                        v += std::sin(h * a) * std::exp(-0.18 * h * (1.2 - morph)) / std::sqrt(h);
-                                    break;
-                                case 1: // Hollow woodwind (odd harmonics)
-                                    for (int h = 1; h <= 11; h += 2)
-                                        v += std::sin(h * a) * std::pow(0.4 + 0.55 * morph, (h - 1) * 0.5) / h;
-                                    break;
-                                case 2: // PPG glass digital
-                                    v = 0.6 * std::sin(a) + 0.5 * std::sin((4.0 + std::round(morph * 6.0)) * a)
-                                        + 0.35 * std::sin((7.0 + std::round(morph * 5.0)) * a);
-                                    break;
-                                case 3: // Sync-like sweep
-                                    v = std::sin(a * (1.0 + morph * 5.0)) * (1.0 - ph);
-                                    break;
-                                default: // Metallic cluster
-                                    v = std::sin(a) + 0.6 * std::sin(2.76 * a * (1.0 + morph))
-                                        + 0.5 * std::sin(5.40 * a) + 0.3 * std::sin(8.93 * a);
-                                    break;
-                                }
+    struct BankStorage {
+        // [bank][frame][mip] -> vector<float>(kTableSize)
+        std::vector<std::vector<std::vector<std::vector<float>>>> data;
+    };
+
+    double sampleBanks(const BankStorage &tables, double phase, int f0, int f1, double fFrac,
+                       int mipLo, int mipHi, double mipBlend) const {
+        double sum = 0.0;
+        for (int b = 0; b < kTotalBanks; ++b) {
+            const double w = m_bankWeights[static_cast<size_t>(b)];
+            if (w < 1e-4)
+                continue;
+            const auto &bank = tables.data[static_cast<size_t>(b)];
+            auto readFrame = [&](int f) {
+                const double sLo = catmullRom(bank[static_cast<size_t>(f)][static_cast<size_t>(mipLo)], phase);
+                if (mipLo == mipHi || mipBlend <= 1e-4)
+                    return sLo;
+                const double sHi = catmullRom(bank[static_cast<size_t>(f)][static_cast<size_t>(mipHi)], phase);
+                return linearInterpolate(sLo, sHi, mipBlend);
+            };
+            const double s0 = readFrame(f0);
+            const double val = (fFrac > 1e-4 && f1 != f0) ? linearInterpolate(s0, readFrame(f1), fFrac) : s0;
+            sum += val * w;
+        }
+        return sum;
+    }
+
+    static double smoothstep(double edge0, double edge1, double x) {
+        const double t = clampVal((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
+    }
+
+    static double pseudoRandom(int seed) {
+        uint32_t x = static_cast<uint32_t>(seed) * 747796405u + 2891336453u;
+        x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+        x = (x >> 22u) ^ x;
+        return static_cast<double>(x) / 4294967296.0;
+    }
+
+    static const BankStorage &wavetables() {
+        static const BankStorage kStorage = []() {
+            static constexpr int kLimits[kMipLevels] = {256, 128, 64, 32, 16, 8, 4, 2, 1};
+            // Precompute sin/cos lookup for harmonic synthesis (1..256)
+            BankStorage st;
+            st.data.resize(kTotalBanks);
+            std::vector<double> sinC(kMaxHarmonics + 1), cosC(kMaxHarmonics + 1);
+            std::vector<double> accum(kTableSize);
+
+            for (int b = 0; b < kTotalBanks; ++b) {
+                st.data[static_cast<size_t>(b)].resize(kFrames);
+                for (int f = 0; f < kFrames; ++f) {
+                    std::fill(sinC.begin(), sinC.end(), 0.0);
+                    std::fill(cosC.begin(), cosC.end(), 0.0);
+                    const double t = static_cast<double>(f) / static_cast<double>(kFrames - 1);
+
+                    if (b == 0) { // Basic
+                        auto anchor = [](int a, int h) -> double {
+                            switch (a) {
+                            case 0: return h == 1 ? 1.0 : 0.0;
+                            case 1: return (h & 1) ? (((((h - 1) / 2) & 1) ? -1.0 : 1.0) * 1.25 / (h * h)) : 0.0;
+                            case 2: return ((h & 1) ? 1.0 : -1.0) * 0.85 / h;
+                            case 3: return (h & 1) ? (1.0 / h) : 0.0;
+                            default: return 1.25 * std::sin(kPi * h * 0.28) / h;
                             }
-                            all[static_cast<size_t>(col * kBanks + b)][static_cast<size_t>(f)][static_cast<size_t>(n)] =
-                                static_cast<float>(v);
-                            maxV = std::max(maxV, std::abs(v));
+                        };
+                        const double pos = t * 4.0;
+                        const int a0 = std::min(3, static_cast<int>(std::floor(pos)));
+                        const double fr = pos - a0;
+                        for (int h = 1; h <= kMaxHarmonics; ++h)
+                            sinC[static_cast<size_t>(h)] = linearInterpolate(anchor(a0, h), anchor(a0 + 1, h), fr);
+                    } else if (b == 1) { // Bright
+                        const double slope = 2.35 - t * 1.65;
+                        for (int h = 1; h <= kMaxHarmonics; ++h) {
+                            const double ripple = 0.88 + 0.12 * std::sin(h * (0.35 + t * 1.8));
+                            const double sign = ((h & 1) == 0 && t < 0.3) ? -1.0 : 1.0;
+                            sinC[static_cast<size_t>(h)] = sign * ripple / std::pow(h, slope);
                         }
-                        for (float &s : all[static_cast<size_t>(col * kBanks + b)][static_cast<size_t>(f)])
-                            s = static_cast<float>(s / maxV);
+                    } else if (b == 2) { // Hollow
+                        const double duty = 0.5 - t * 0.37;
+                        const double evenMix = smoothstep(0.35, 1.0, t);
+                        for (int h = 1; h <= kMaxHarmonics; ++h) {
+                            double amp = std::abs(std::sin(kPi * h * duty)) / h;
+                            if ((h & 1) == 0)
+                                amp *= 0.12 + evenMix * 0.78;
+                            const double ph = -kPi * h * duty;
+                            sinC[static_cast<size_t>(h)] = amp * std::cos(ph);
+                            cosC[static_cast<size_t>(h)] = amp * std::sin(ph);
+                        }
+                    } else if (b == 3) { // Formant
+                        static constexpr double kV[5][3] = {
+                            {2.0, 4.5, 9.0}, {2.8, 6.0, 13.5}, {4.2, 8.0, 18.0},
+                            {5.8, 11.5, 24.0}, {8.5, 16.0, 32.0}
+                        };
+                        const double pos = t * 4.0;
+                        const int v0 = std::min(3, static_cast<int>(std::floor(pos)));
+                        const double vf = pos - v0;
+                        double c[3];
+                        for (int k = 0; k < 3; ++k)
+                            c[k] = linearInterpolate(kV[v0][k], kV[v0 + 1][k], vf);
+                        for (int h = 1; h <= kMaxHarmonics; ++h) {
+                            double amp = 0.03 / std::pow(h, 1.15);
+                            for (int k = 0; k < 3; ++k) {
+                                const double w = 0.9 + c[k] * (0.15 + k * 0.03);
+                                const double d = (h - c[k]) / w;
+                                amp += (1.2 - k * 0.25) * std::exp(-d * d) / std::pow(h, 0.35);
+                            }
+                            sinC[static_cast<size_t>(h)] = amp;
+                        }
+                    } else if (b == 4) { // Digital
+                        const double noisyMix = smoothstep(0.55, 1.0, t);
+                        const int comb = 2 + static_cast<int>(std::floor(t * 7.0));
+                        for (int h = 1; h <= kMaxHarmonics; ++h) {
+                            const double fold = std::abs(std::sin(h * (0.72 + t * 5.7)));
+                            const double cb = (h % comb == 0) ? 1.4 : 0.22;
+                            const double r = pseudoRandom((f + 1) * 97 + h * 13);
+                            const double ord = (0.35 + 0.45 * fold + 0.2 * cb) / std::pow(h, 0.82);
+                            const double nsy = (0.18 + r * 0.82) / std::pow(h, 0.68);
+                            const double amp = linearInterpolate(ord, nsy, noisyMix);
+                            const double ph = (1.0 - noisyMix) * h * t * 0.9 + noisyMix * r * kTwoPi;
+                            sinC[static_cast<size_t>(h)] = amp * std::cos(ph);
+                            cosC[static_cast<size_t>(h)] = amp * std::sin(ph);
+                        }
+                    } else { // Studio families 0..4
+                        const int fam = b - kBanksPerCol;
+                        for (int h = 1; h <= kMaxHarmonics; ++h) {
+                            if (fam == 0) {
+                                cosC[static_cast<size_t>(h)] = std::sin(kPi * h * (0.5 - 0.44 * t)) / h;
+                            } else if (fam == 1) {
+                                const double d = (h - 3.0 - 6.0 * t) / (1.4 + t);
+                                const double body = 0.7 + 1.2 * std::exp(-d * d);
+                                const double br = 0.92 + 0.72 * t;
+                                sinC[static_cast<size_t>(h)] = body * (1.0 - ((h & 1) == 0 ? 0.42 * t : 0.0)) / std::pow(h, br);
+                            } else if (fam == 2) {
+                                const double f1 = (h - 3.0 - t * 3.2) / 0.95;
+                                const double f2 = (h - 13.0 + t * 6.7) / 1.6;
+                                const double f3 = (h - 19.0 - t * 4.2) / 2.7;
+                                sinC[static_cast<size_t>(h)] =
+                                    (0.09 + 1.4 * std::exp(-f1 * f1) + 1.8 * std::exp(-f2 * f2) + 0.8 * std::exp(-f3 * f3))
+                                    / std::pow(h, 0.7);
+                            } else if (fam == 3) {
+                                const double bell = h == 1 ? 0.7 : h == 3 ? 0.62 : h == 7 ? 0.52 : h == 12 ? 0.34 : 0.0;
+                                const double glass = h == 1 ? 0.65 : h == 4 ? 0.65 : h == 11 ? 0.48 : h == 19 ? 0.39 : 0.0;
+                                sinC[static_cast<size_t>(h)] = bell + t * (glass - bell);
+                            } else {
+                                const double teeth = 0.5 + 0.5 * std::cos(kTwoPi * h / (3.2 + 5.8 * t));
+                                const double ph = 0.9 * std::sin(0.7 * h + 2.0 * t);
+                                const double amp = (0.14 + teeth * teeth * teeth) / std::pow(h, 1.32 - 0.58 * t);
+                                sinC[static_cast<size_t>(h)] = amp * std::cos(ph);
+                                cosC[static_cast<size_t>(h)] = amp * std::sin(ph);
+                            }
+                        }
+                    }
+
+                    if (std::hypot(sinC[1], cosC[1]) < 0.001)
+                        sinC[1] += 0.05;
+
+                    // Synthesize incrementally from 1 harmonic up to 256 and snapshot at each mip level!
+                    auto &mips = st.data[static_cast<size_t>(b)][static_cast<size_t>(f)];
+                    mips.resize(kMipLevels);
+                    std::fill(accum.begin(), accum.end(), 0.0);
+                    int nextMip = kMipLevels - 1; // 1, 2, 4, ..., 256
+                    for (int h = 1; h <= kMaxHarmonics; ++h) {
+                        const double sc = sinC[static_cast<size_t>(h)];
+                        const double cc = cosC[static_cast<size_t>(h)];
+                        if (sc != 0.0 || cc != 0.0) {
+                            const double step = kTwoPi * static_cast<double>(h) / static_cast<double>(kTableSize);
+                            const double cStep = std::cos(step);
+                            const double sStep = std::sin(step);
+                            double cosN = 1.0;
+                            double sinN = 0.0;
+                            for (int n = 0; n < kTableSize; ++n) {
+                                accum[static_cast<size_t>(n)] += sc * sinN + cc * cosN;
+                                const double nextCos = cosN * cStep - sinN * sStep;
+                                sinN = sinN * cStep + cosN * sStep;
+                                cosN = nextCos;
+                            }
+                        }
+                        if (nextMip >= 0 && h == kLimits[nextMip]) {
+                            double mean = 0.0;
+                            for (double v : accum)
+                                mean += v;
+                            mean /= static_cast<double>(kTableSize);
+                            double pk = 1e-6;
+                            for (double v : accum)
+                                pk = std::max(pk, std::abs(v - mean));
+                            auto &tbl = mips[static_cast<size_t>(nextMip)];
+                            tbl.resize(kTableSize);
+                            for (int n = 0; n < kTableSize; ++n)
+                                tbl[static_cast<size_t>(n)] = static_cast<float>((accum[static_cast<size_t>(n)] - mean) / pk);
+                            --nextMip;
+                        }
                     }
                 }
             }
-            return all;
+            return st;
         }();
-        return kTables;
+        return kStorage;
     }
 
     double m_ledDecay;
+    double m_syncLedDecay;
+    SlewFilter m_pitchSlew, m_posSlew, m_lvlSlew;
+    double m_bankSmooth;
+    double m_studioSmooth;
+    double m_dcStep;
+    std::array<double, kTotalBanks> m_bankWeights{};
+    double m_studioMix = 0.0;
     double m_phase = 0.0;
-    bool m_lastSync = false;
+    double m_lastSyncV = 0.0;
+    double m_syncStepResidual = 0.0;
+    double m_dcState = 0.0;
+    bool m_first = true;
 };
 
 // ---------------------------------------------------------------------------
-// CPLX VCO - Thru-Zero FM & Harmonic Complex Oscillator
+// CPLX VCO - Thru-Zero FM & 31-Partial Bandlimited Harmonic Complex Oscillator
 // ---------------------------------------------------------------------------
 class ComplexVcoModule : public CoreModuleBase {
 public:
+    static constexpr int kMaxHarmonic = 31;
+
     ComplexVcoModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("complex-vco"), ui, false, sr, bs),
-          m_acCoeff(std::exp(-kTwoPi * 12.0 / sr)) {}
+          m_acCoeff(std::exp(-kTwoPi * 16.0 / sr)) {}
 
     void process() override {
         const double coarse = clampVal(param(QStringLiteral("coarse")), 0.0, 1.0);
@@ -354,14 +603,28 @@ public:
         float *outOdd = m_outputs[QStringLiteral("odd")].data();
         float *outFull = m_outputs[QStringLiteral("full")].data();
 
-        const double baseFreq = lfMode ? expMap(coarse, 0.05, 80.0) : expMap(coarse, 16.35, 4186.0);
+        const double baseFreq = lfMode ? expMap(coarse, 0.003, 30.0) : expMap(coarse, 10.0, 5000.0);
         const double sr = static_cast<double>(m_sampleRate);
-        double lastCore = 0.0;
+        const double taperLo = sr * 0.40;
+        const double taperHi = sr * 0.45;
+        static constexpr double kTriScale = 8.0 / (kPi * kPi);
+        static constexpr double kEvenNorm = 1.65;
+        static constexpr double kOddNorm = 1.35;
+        double lastFull = 0.0;
+
+        auto nyquistGain = [&](double f) -> double {
+            if (f <= taperLo) return 1.0;
+            if (f >= taperHi) return 0.0;
+            const double t = (taperHi - f) / (taperHi - taperLo);
+            return t * t * (3.0 - 2.0 * t);
+        };
 
         for (int i = 0; i < m_blockSize; ++i) {
             const bool rst = std::isfinite(resetIn[i]) && resetIn[i] >= 1.0f;
-            if (rst && !m_lastReset)
+            if (rst && !m_lastReset) {
                 m_phase = 0.0;
+                m_corePhase = 0.0;
+            }
             m_lastReset = rst;
 
             const bool flp = std::isfinite(flipIn[i]) && flipIn[i] >= 1.0f;
@@ -370,47 +633,90 @@ public:
             m_lastFlip = flp;
 
             const double pitch = clampVal(finiteOr(vOct[i]) + finiteOr(expFm[i]) * expFmAmt, -10.0, 10.0);
-            const double carrierFreq = baseFreq * std::pow(2.0, pitch + fine / 12.0);
+            const double pitched = baseFreq * std::pow(2.0, pitch + fine / 12.0);
 
-            double tzRaw = finiteOr(tzFm[i], 5.0);
+            double linIn = finiteOr(tzFm[i]) + (tzBias ? 5.0 : 0.0);
             if (tzAc) {
-                m_acLp = m_acLp * m_acCoeff + tzRaw * (1.0 - m_acCoeff);
-                tzRaw -= m_acLp;
+                m_acOut = quietVal(m_acCoeff * (m_acOut + linIn - m_acIn));
+                m_acIn = linIn;
+                linIn = m_acOut;
             }
-            const double tzScale = tzBias ? (tzRaw / 5.0) : (1.0 + (tzRaw / 5.0) * tzFmAmt * 4.0);
-            const double effectiveFreq = clampVal(carrierFreq * tzScale * m_dir, -sr * 0.45, sr * 0.45);
-            m_phase = wrapPhase(m_phase + effectiveFreq / sr);
+            const double freq = clampVal(pitched + baseFreq * 2.0 * (linIn / 5.0) * tzFmAmt,
+                                         -taperHi, taperHi) * m_dir;
+            const double absFreq = std::abs(freq);
+            const double inc = freq / sr;
+            m_phase = wrapPhase(m_phase + inc);
+            m_corePhase = wrapPhase(m_corePhase + inc * 0.5);
 
-            const double pMod = wrapPhase(m_phase + (finiteOr(phaseCv[i]) / 5.0) * phaseAmt * 0.5);
-            const double theta = kTwoPi * pMod;
+            // Bandlimited Fourier triangle on independent 0.5x corePhase (unaffected by PM!)
+            const double coreAngle = kTwoPi * m_corePhase;
+            const double cCos1 = std::cos(coreAngle);
+            const double cSin1 = std::sin(coreAngle);
+            double coreCos = cCos1;
+            double coreSin = cSin1;
+            const double cCos2 = cCos1 * cCos1 - cSin1 * cSin1;
+            const double cSin2 = 2.0 * cSin1 * cCos1;
+            double coreTri = 0.0;
+            const double coreHz = absFreq * 0.5;
+            for (int h = 1; h <= kMaxHarmonic; h += 2) {
+                const double g = nyquistGain(coreHz * h);
+                if (g <= 0.0)
+                    break;
+                coreTri += g * coreCos / static_cast<double>(h * h);
+                const double nc = coreCos * cCos2 - coreSin * cSin2;
+                coreSin = coreSin * cCos2 + coreCos * cSin2;
+                coreCos = nc;
+            }
+            coreTri *= kTriScale;
 
-            const double coreTri = 4.0 * std::abs(pMod - 0.5) - 1.0;
-            const double fund = std::sin(theta);
-            const double even = std::sin(2.0 * theta) * 0.65 + std::sin(4.0 * theta) * 0.35;
-            const double odd = std::sin(3.0 * theta) * 0.65 + std::sin(5.0 * theta) * 0.35;
+            // Phase-modulated 31-partial fund / even / odd harmonics via Chebyshev trig recurrence
+            const double modPhase = wrapPhase(m_phase + (finiteOr(phaseCv[i]) / 5.0) * phaseAmt * 2.5);
+            const double theta = kTwoPi * modPhase;
+            const double cos1 = std::cos(theta);
+            const double sin1 = std::sin(theta);
+            double cosH = cos1;
+            double sinH = sin1;
+            const double fund = sin1 * nyquistGain(absFreq);
+            double even = 0.0;
+            double odd = 0.0;
+            for (int h = 2; h <= kMaxHarmonic; ++h) {
+                const double nc = cosH * cos1 - sinH * sin1;
+                sinH = sinH * cos1 + cosH * sin1;
+                cosH = nc;
+                const double g = nyquistGain(absFreq * h);
+                if (g <= 0.0)
+                    break;
+                if ((h & 1) == 0)
+                    even += (g / static_cast<double>(h)) * sinH;
+                else
+                    odd += (g / static_cast<double>(h)) * sinH;
+            }
+            even /= kEvenNorm;
+            odd /= kOddNorm;
 
-            const double fG = fundLvl * (finiteOr(fundAm[i], 5.0) / 5.0);
-            const double eG = evenLvl * (finiteOr(evenAm[i], 5.0) / 5.0);
-            const double oG = oddLvl * (finiteOr(oddAm[i], 5.0) / 5.0);
-            const double full = (fund * fG + even * eG + odd * oG);
+            const double fV = fund * fundLvl * clampVal(finiteOr(fundAm[i], 5.0) / 5.0, -2.0, 2.0) * 5.0;
+            const double eV = even * evenLvl * clampVal(finiteOr(evenAm[i], 5.0) / 5.0, -2.0, 2.0) * 5.0;
+            const double oV = odd * oddLvl * clampVal(finiteOr(oddAm[i], 5.0) / 5.0, -2.0, 2.0) * 5.0;
+            const double fullV = softLimitVoltage(fV + eV + oV, 5.0);
 
             outCore[i] = static_cast<float>(softLimitVoltage(coreTri * 5.0, 5.0));
-            outFund[i] = static_cast<float>(softLimitVoltage(fund * 5.0, 5.0));
-            outEven[i] = static_cast<float>(softLimitVoltage(even * 5.0, 5.0));
-            outOdd[i] = static_cast<float>(softLimitVoltage(odd * 5.0, 5.0));
-            outFull[i] = static_cast<float>(softLimitVoltage(full * 4.0, 5.0));
-            lastCore = coreTri;
+            outFund[i] = static_cast<float>(softLimitVoltage(fV, 5.0));
+            outEven[i] = static_cast<float>(softLimitVoltage(eV, 5.0));
+            outOdd[i] = static_cast<float>(softLimitVoltage(oV, 5.0));
+            outFull[i] = static_cast<float>(fullV);
+            lastFull = fullV / 5.0;
         }
 
-        m_leds[QStringLiteral("positive")] = lastCore >= 0.0 ? clampVal(lastCore, 0.0, 1.0) : 0.0;
-        m_leds[QStringLiteral("negative")] = lastCore < 0.0 ? clampVal(-lastCore, 0.0, 1.0) : 0.0;
+        m_leds[QStringLiteral("positive")] = lastFull >= 0.0 ? clampVal(lastFull, 0.0, 1.0) : 0.0;
+        m_leds[QStringLiteral("negative")] = lastFull < 0.0 ? clampVal(-lastFull, 0.0, 1.0) : 0.0;
     }
 
     void reset() override {
         resetBaseBuffers();
         m_phase = 0.0;
+        m_corePhase = 0.0;
         m_dir = 1.0;
-        m_acLp = 0.0;
+        m_acIn = m_acOut = 0.0;
         m_lastReset = false;
         m_lastFlip = false;
     }
@@ -418,14 +724,16 @@ public:
 private:
     double m_acCoeff;
     double m_phase = 0.0;
+    double m_corePhase = 0.0;
     double m_dir = 1.0;
-    double m_acLp = 0.0;
+    double m_acIn = 0.0;
+    double m_acOut = 0.0;
     bool m_lastReset = false;
     bool m_lastFlip = false;
 };
 
 // ---------------------------------------------------------------------------
-// ENSEMBLE - 16-Oscillator Harmonic & Chord Ensemble Voice (4ms-inspired)
+// ENSEMBLE - 16-Oscillator Scale/CrossFM/Twist/Warp/Brass Ensemble (4ms-inspired)
 // ---------------------------------------------------------------------------
 class EnsembleVcoModule : public CoreModuleBase {
 public:
@@ -433,25 +741,31 @@ public:
 
     EnsembleVcoModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("ensemble-vco"), ui, false, sr, bs),
-          m_rng(404) {
-        m_phases.fill(0.0);
-        m_frozenRatios.fill(1.0);
-        for (int i = 0; i < kMaxOsc; ++i)
-            m_driftPhase[static_cast<size_t>(i)] = m_rng.nextUnit();
+          m_rng(404),
+          m_smooth8ms(1.0 - std::exp(-1.0 / (0.008 * sr))),
+          m_dcStep(1.0 - std::exp(-kTwoPi * 10.0 / sr)) {
+        reset();
     }
 
     void process() override {
-        static const double kScaleIntervals[10][8] = {
-            {0, 12, 19, 24, 28, 31, 34, 36}, // 0: harmonic series
-            {0, 2, 4, 5, 7, 9, 11, 12},      // 1: major
-            {0, 2, 3, 5, 7, 8, 10, 12},      // 2: minor
-            {0, 4, 7, 11, 12, 16, 19, 23},   // 3: maj7
-            {0, 3, 7, 10, 12, 15, 19, 22},   // 4: min7
-            {0, 2, 7, 12, 14, 19, 24, 26},   // 5: sus2/5ths
-            {0, 2, 4, 7, 9, 12, 14, 16},     // 6: pentatonic maj
-            {0, 3, 5, 7, 10, 12, 15, 17},    // 7: pentatonic min
-            {0, 2, 4, 6, 8, 10, 12, 14},     // 8: wholetone
-            {0, 7, 12, 19, 24, 31, 36, 43},  // 9: fifths stack
+        // Exact 3x10 SCALE_GROUPS from eurorack-js/src/js/modules/ensemble-vco/index.js
+        static const std::vector<double> kScales[3][10] = {
+            {
+                {0,1,2,3,4,5,6,7,8,9,10,11}, {0,2,4,5,7,9,11}, {0,2,3,5,7,8,10},
+                {0,2,3,5,7,9,10}, {0,2,4,7,9}, {0,3,5,7,10}, {0,2,5,7,10},
+                {0,1,4,5,7,8,11}, {0,2,4,6,8,10}, {0,3,6,9}
+            },
+            {
+                {0,12}, {0,7.02,12}, {0,3.86,7.02,10.88,12}, {0,5.04,7.02,12},
+                {0,2.04,3.86,5.51,7.02,8.41,9.69,10.88,12}, {0,4.98,9.69,12},
+                {0,6,12}, {0,2.31,4.62,6.93,9.24,12}, {0,1.12,4.77,7.31,10.16,12},
+                {0,0.14,7.02,7.16,12}
+            },
+            {
+                {0,5,9,14}, {0,3,7,10,15}, {0,4,11,16}, {0,2.5,6.5,10.5,15},
+                {0,1.7,5.4,9.8,14.3}, {0,6.8,11.1,17}, {0,3.2,8.1,13.7},
+                {0,2,7,12,19}, {0,4.5,9.5,15.5}, {0,1,4,8,13,19}
+            }
         };
 
         const double rootKnob = clampVal(param(QStringLiteral("root")), 0.0, 1.0);
@@ -461,16 +775,27 @@ public:
         const double scaleKnob = clampVal(param(QStringLiteral("scale")), 0.0, 9.0);
         const int scaleGroup = static_cast<int>(clampVal(std::round(param(QStringLiteral("scaleGroup"))), 0.0, 2.0));
         const double detune = clampVal(param(QStringLiteral("detune")), 0.0, 1.0);
-        const bool brassWave = param(QStringLiteral("wave")) >= 0.5;
-        const double drift = clampVal(param(QStringLiteral("drift")), 0.0, 1.0);
+        const double waveTarget = param(QStringLiteral("wave")) >= 0.5 ? 1.0 : 0.0;
+        const double driftTarget = clampVal(param(QStringLiteral("drift")), 0.0, 1.0);
         const int oscCount = static_cast<int>(clampVal(std::round(param(QStringLiteral("oscillatorCount"))), 1.0, 16.0));
         const double balanceKnob = clampVal(param(QStringLiteral("balance")), 0.0, 1.0);
         const double crossFmKnob = clampVal(param(QStringLiteral("crossFm")), 0.0, 1.0);
+        const int crossFmMode = static_cast<int>(clampVal(std::round(param(QStringLiteral("crossFmMode"))), 0.0, 2.0));
         const double twistKnob = clampVal(param(QStringLiteral("twist")), 0.0, 1.0);
+        const int twistMode = static_cast<int>(clampVal(std::round(param(QStringLiteral("twistMode"))), 0.0, 2.0));
         const double warpKnob = clampVal(param(QStringLiteral("warp")), 0.0, 1.0);
+        const int warpMode = static_cast<int>(clampVal(std::round(param(QStringLiteral("warpMode"))), 0.0, 2.0));
+        const double crossfade = clampVal(param(QStringLiteral("crossfade")), 0.0, 1.0);
         const int stereoMode = static_cast<int>(clampVal(std::round(param(QStringLiteral("stereoMode"))), 0.0, 2.0));
-        const bool frozenParam = param(QStringLiteral("freeze")) >= 0.5;
+        const int freezeMode = static_cast<int>(clampVal(std::round(param(QStringLiteral("freezeMode"))), 0.0, 2.0));
+        const bool freezeParam = param(QStringLiteral("freeze")) >= 0.5;
         const bool learnOn = param(QStringLiteral("learnMode")) >= 0.5;
+
+        if (m_first) {
+            m_waveMix = waveTarget;
+            m_driftAmt = driftTarget;
+            m_first = false;
+        }
 
         const float *rootCv = m_inputs[QStringLiteral("root")].data();
         const float *pitchCv = m_inputs[QStringLiteral("pitch")].data();
@@ -487,111 +812,249 @@ public:
         float *outB = m_outputs[QStringLiteral("outB")].data();
 
         const double sr = static_cast<double>(m_sampleRate);
-        const double baseRootHz = expMap(rootKnob, 32.7, 523.25);
+        const double baseRootHz = expMap(rootKnob, 27.5, 440.0);
+        int lastScaleIdx = 0;
 
-        // Compute per-block target oscillator ratios (frozen if freeze active)
-        const int sIdx = static_cast<int>(clampVal(std::round(scaleKnob + finiteOr(scaleCv[0]) * 1.5), 0.0, 9.0));
-        const double spread = clampVal(spreadKnob + finiteOr(spreadCv[0]) * 0.15, 0.0, 1.0);
-        const double balance = clampVal(balanceKnob + finiteOr(balCv[0]) * 0.15, 0.0, 1.0);
-        const double crossFm = clampVal(crossFmKnob + finiteOr(fmCv[0]) * 0.15, 0.0, 1.0);
-        const double twist = clampVal(twistKnob + finiteOr(twistCv[0]) * 0.15, 0.0, 1.0);
-        const double warp = clampVal(warpKnob + finiteOr(warpCv[0]) * 0.15, 0.0, 1.0);
-
-        const bool frozen = frozenParam || (std::isfinite(freezeTrig[0]) && freezeTrig[0] >= 1.0f);
-        double ratios[kMaxOsc];
-        for (int o = 0; o < oscCount; ++o) {
-            if (frozen) {
-                ratios[o] = m_frozenRatios[static_cast<size_t>(o)];
-                continue;
+        auto quantizeScale = [](double posSemi, const std::vector<double> &notes, int group, double xf) -> double {
+            const int n = static_cast<int>(notes.size());
+            if (n <= 1) return 0.0;
+            double octShift = 0.0;
+            double degPos = posSemi;
+            if (group < 2) {
+                const double span = (group == 0) ? 12.0 : std::max(1.0, notes.back());
+                octShift = std::floor(posSemi / span) * span;
+                degPos = posSemi - octShift;
             }
-            double semi = 0.0;
-            if (scaleGroup == 0 && sIdx == 0) {
-                // Pure harmonic / overtone spread
-                const double harmonic = 1.0 + o * (0.25 + spread * 1.5);
-                semi = 12.0 * std::log2(harmonic);
-            } else {
-                const int deg = o % 8;
-                const int oct = o / 8;
-                semi = kScaleIntervals[sIdx][deg] * (0.25 + spread * 1.1) + oct * 12.0 * (0.5 + spread);
-                if (scaleGroup == 2)
-                    semi += (o % 3) * 0.07; // microtonal shimmer
+            const int maxIdx = (group == 1) ? std::max(1, n - 1) : n;
+            const double scaled = clampVal(degPos / 12.0, 0.0, 4.0) * static_cast<double>(maxIdx);
+            const int i0 = std::clamp(static_cast<int>(std::floor(scaled)), 0, n - 1);
+            const int i1 = std::min(n - 1, i0 + 1);
+            const double frac = scaled - std::floor(scaled);
+            const double s = frac * frac * (3.0 - 2.0 * frac);
+            return octShift + linearInterpolate(notes[static_cast<size_t>(i0)], notes[static_cast<size_t>(i1)], s * xf);
+        };
+
+        auto twistPhase = [](double ph, double amt, int mode, bool &silent) -> double {
+            silent = false;
+            if (amt <= 1e-4) return ph;
+            if (mode == 0) {
+                const double pw = 1.0 + 5.0 * amt;
+                return ph < 0.5 ? (0.5 * std::pow(2.0 * ph, pw)) : (1.0 - 0.5 * std::pow(2.0 * (1.0 - ph), pw));
             }
-            const double detuneSemi = ((o & 1) ? 1.0 : -1.0) * detune * 0.35 * (1.0 + (o % 4) * 0.25);
-            const double driftLfo = std::sin(kTwoPi * m_driftPhase[static_cast<size_t>(o)]) * drift * 0.18;
-            ratios[o] = std::pow(2.0, (semi + detuneSemi + driftLfo) / 12.0);
-            m_frozenRatios[static_cast<size_t>(o)] = ratios[o];
-        }
-
-        for (int o = 0; o < oscCount; ++o) {
-            m_driftPhase[static_cast<size_t>(o)] =
-                wrapPhase(m_driftPhase[static_cast<size_t>(o)] + (0.08 + o * 0.017) * m_blockSize / sr);
-        }
-
-        const double normGain = 1.0 / std::sqrt(static_cast<double>(oscCount));
-        for (int i = 0; i < m_blockSize; ++i) {
-            const double rootPitch = clampVal(finiteOr(rootCv[i]) + pitchKnob + finiteOr(pitchCv[i]) + fineKnob / 12.0,
-                                              -6.0, 6.0);
-            const double f0 = baseRootHz * std::pow(2.0, rootPitch);
-
-            double sumA = 0.0;
-            double sumB = 0.0;
-            double prevSample = 0.0;
-
-            for (int o = 0; o < oscCount; ++o) {
-                const double freq = clampVal(f0 * ratios[o], 10.0, sr * 0.45);
-                double &ph = m_phases[static_cast<size_t>(o)];
-                ph = wrapPhase(ph + freq / sr);
-
-                const double modPh = wrapPhase(ph + prevSample * crossFm * 0.12);
-                const double warped = std::pow(modPh, 1.0 + warp * 1.8);
-                double s = brassWave
-                               ? std::tanh(2.4 * std::sin(kTwoPi * warped) + 0.6 * std::sin(kTwoPi * 2.0 * warped))
-                               : std::sin(kTwoPi * warped);
-                if (twist > 0.001)
-                    s = std::sin(s * (1.0 + twist * 2.6) * kPi * 0.5);
-
-                // Spectral tilt across oscillators via balance
-                const double pos = oscCount > 1 ? static_cast<double>(o) / (oscCount - 1) : 0.5;
-                const double tilt = 1.0 - std::abs(pos - balance) * 0.7;
-                s *= tilt;
-                prevSample = s;
-
-                double panA = 0.707;
-                double panB = 0.707;
-                if (stereoMode == 0) { // alternating odd/even
-                    panA = (o % 2 == 0) ? 1.0 : 0.25;
-                    panB = (o % 2 == 1) ? 1.0 : 0.25;
-                } else if (stereoMode == 1) { // spectral L->R fan
-                    panA = 1.0 - pos * 0.85;
-                    panB = 0.15 + pos * 0.85;
+            if (mode == 1) {
+                const double width = std::max(0.05, 1.0 - 0.9 * amt);
+                if (ph >= width) {
+                    silent = true;
+                    return 0.0;
                 }
-                sumA += s * panA;
-                sumB += s * panB;
+                return ph / width;
+            }
+            const double steps = std::max(4.0, std::round(64.0 - 60.0 * amt));
+            return std::floor(ph * steps) / steps;
+        };
+
+        auto warpSample = [](double x, double amt, int mode) -> double {
+            if (amt <= 1e-4) return x;
+            if (mode == 0) { // Fold
+                const double d = x * (1.0 + 6.0 * amt);
+                const double folded = std::sin(kPi * 0.5 * d);
+                return linearInterpolate(x, folded, std::min(1.0, amt * 2.0));
+            }
+            if (mode == 1) { // Chebyshev T_order(x)
+                const int order = static_cast<int>(std::round(1.0 + 15.0 * amt));
+                double t0 = 1.0, t1 = x;
+                for (int k = 2; k <= order; ++k) {
+                    const double t2 = 2.0 * x * t1 - t0;
+                    t0 = t1;
+                    t1 = t2;
+                }
+                return t1;
+            }
+            const double segs = std::round(2.0 + 6.0 * amt);
+            const double q = std::round(x * segs) / segs;
+            return linearInterpolate(x, q, amt);
+        };
+
+        auto brassSaw = [](double ph, double halfInc) -> double {
+            if (halfInc > 0.023) {
+                const double blend = clampVal((halfInc - 0.023) / (0.055 - 0.023), 0.0, 1.0);
+                double saw = 2.0 * ph - 1.0 - polyBlep(ph, halfInc);
+                if (blend > 0.0) {
+                    const int lim = std::max(1, static_cast<int>(std::floor(0.25 / halfInc)));
+                    double add = 0.0;
+                    for (int h = 1; h <= lim; ++h)
+                        add += std::sin(kTwoPi * h * ph) / static_cast<double>(h);
+                    add *= -2.0 / kPi;
+                    saw = linearInterpolate(saw, add, blend);
+                }
+                return saw;
+            }
+            return 2.0 * ph - 1.0 - polyBlep(ph, halfInc);
+        };
+
+        for (int i = 0; i < m_blockSize; ++i) {
+            m_waveMix += m_smooth8ms * (waveTarget - m_waveMix);
+            m_driftAmt += m_smooth8ms * (driftTarget - m_driftAmt);
+
+            const bool fTrigHigh = std::isfinite(freezeTrig[i]) && freezeTrig[i] > 2.5f;
+            if (fTrigHigh && !m_lastFreezeTrig)
+                m_freezeLatched = !m_freezeLatched;
+            m_lastFreezeTrig = fTrigHigh;
+            const bool isFrozen = freezeParam ^ m_freezeLatched;
+
+            const int sIdx = static_cast<int>(std::round(clampVal(scaleKnob + (finiteOr(scaleCv[i]) / 5.0) * 9.0, 0.0, 9.0)));
+            lastScaleIdx = sIdx;
+            const auto &notes = kScales[scaleGroup][sIdx];
+
+            const double spread = clampVal(spreadKnob + finiteOr(spreadCv[i]) / 5.0, 0.0, 1.0);
+            const double balance = clampVal(balanceKnob + finiteOr(balCv[i]) / 5.0, 0.0, 1.0);
+            const double crossFm = clampVal(crossFmKnob + finiteOr(fmCv[i]) / 5.0, 0.0, 1.0);
+            const double twist = clampVal(twistKnob + finiteOr(twistCv[i]) / 5.0, 0.0, 1.0);
+            const double warp = clampVal(warpKnob + finiteOr(warpCv[i]) / 5.0, 0.0, 1.0);
+            const double rootSemi = clampVal(finiteOr(rootCv[i]), -5.0, 5.0) * 12.0;
+            const double postSemi = pitchKnob * 24.0 + clampVal(finiteOr(pitchCv[i]), -5.0, 5.0) * 12.0 + fineKnob;
+
+            // Update slow piecewise-linear ±6 cent seeded drift
+            for (int v = 0; v < oscCount; ++v) {
+                const size_t vi = static_cast<size_t>(v);
+                if (--m_driftRem[vi] <= 0) {
+                    m_driftRem[vi] = static_cast<int>(sr * (2.0 + m_rng.nextUnit() * 4.0));
+                    m_driftTarget[vi] = m_rng.nextBipolar() * 0.06; // ±6 cents in semitones
+                }
+                m_driftVal[vi] += (m_driftTarget[vi] - m_driftVal[vi]) / static_cast<double>(std::max(1, m_driftRem[vi]));
             }
 
-            const double aV = softLimitVoltage(sumA * normGain * 4.5, 5.0);
-            const double bV = softLimitVoltage(sumB * normGain * 4.5, 5.0);
-            outA[i] = static_cast<float>(aV);
-            outB[i] = static_cast<float>(bV);
-            outMono[i] = static_cast<float>((aV + bV) * 0.5);
+            // Snapshot previous sines for voice-order-independent Cross-FM
+            const std::array<double, kMaxOsc> modSines = m_prevSines;
+
+            // Compute balance weights
+            std::array<double, kMaxOsc> weights{};
+            double wSq = 0.0;
+            for (int v = 0; v < oscCount; ++v) {
+                const double pos = oscCount > 1 ? static_cast<double>(v) / static_cast<double>(oscCount - 1) : 0.0;
+                const double w = balance < 0.5
+                                     ? std::exp(-pos * (0.5 - balance) * 8.0)
+                                     : std::exp(-(1.0 - pos) * (balance - 0.5) * 8.0);
+                weights[static_cast<size_t>(v)] = w;
+                wSq += w * w;
+            }
+            const double invNorm = 1.0 / std::sqrt(std::max(1e-9, wSq));
+
+            double sumMono = 0.0, sumA = 0.0, sumB = 0.0;
+            double bEvenM = 0.0, bOddM = 0.0, bEvenA = 0.0, bOddA = 0.0, bEvenB = 0.0, bOddB = 0.0;
+            const bool doBrass = m_waveMix > 1e-4;
+
+            for (int v = 0; v < oscCount; ++v) {
+                const size_t vi = static_cast<size_t>(v);
+                const bool voiceFrozen = isFrozen && (freezeMode == 0 ? (v == 0)
+                                                      : (freezeMode == 1 ? (v < oscCount / 2) : ((v & 1) == 0)));
+                double hz = m_frozenHz[vi];
+                if (!voiceFrozen) {
+                    const double qSemi = quantizeScale(rootSemi + spread * static_cast<double>(v) * 2.5,
+                                                       notes, scaleGroup, crossfade);
+                    const double detOffset = oscCount > 1
+                                                 ? ((static_cast<double>(v) / (oscCount - 1)) * 2.0 - 1.0) * (detune * 0.4)
+                                                 : 0.0;
+                    const double totalSemi = qSemi + postSemi + detOffset + m_driftVal[vi] * m_driftAmt;
+                    hz = clampVal(baseRootHz * std::pow(2.0, totalSemi / 12.0), 8.0, sr * 0.44);
+                    m_frozenHz[vi] = hz;
+                }
+
+                const double fmSrc = (crossFmMode == 0) ? modSines[0]
+                                     : (crossFmMode == 1 ? modSines[static_cast<size_t>((v + oscCount - 1) % oscCount)]
+                                                         : modSines[static_cast<size_t>(oscCount - 1)]);
+                const double modHz = clampVal(hz * (1.0 + fmSrc * crossFm * 0.45), 8.0, sr * 0.44);
+                const double inc = modHz / sr;
+                const double halfInc = inc * 0.5;
+                const double ph0 = m_phases[vi];
+                const double phHalf = wrapPhase(ph0 + halfInc);
+                m_phases[vi] = wrapPhase(ph0 + inc);
+
+                const double w = weights[vi] * invNorm;
+                const bool toA = (stereoMode == 0) ? ((v & 1) == 0)
+                                 : (stereoMode == 1 ? (v < oscCount / 2) : (v == 0));
+
+                // Sine path
+                bool sil = false;
+                const double tp = twistPhase(ph0, twist, twistMode, sil);
+                const double sineVal = sil ? 0.0 : warpSample(std::sin(kTwoPi * tp), warp, warpMode);
+                m_prevSines[vi] = sineVal;
+                const double sw = sineVal * w;
+                sumMono += sw;
+                if (toA) sumA += sw; else sumB += sw;
+
+                // 2x oversampled Brass path
+                if (doBrass) {
+                    bool sil0 = false, sil1 = false;
+                    const double tp0 = twistPhase(ph0, twist, twistMode, sil0);
+                    const double tp1 = twistPhase(phHalf, twist, twistMode, sil1);
+                    const double br0 = sil0 ? 0.0 : warpSample(brassSaw(tp0, halfInc), warp, warpMode);
+                    const double br1 = sil1 ? 0.0 : warpSample(brassSaw(tp1, halfInc), warp, warpMode);
+                    bEvenM += br0 * w; bOddM += br1 * w;
+                    if (toA) { bEvenA += br0 * w; bOddA += br1 * w; }
+                    else { bEvenB += br0 * w; bOddB += br1 * w; }
+                }
+            }
+
+            double finalM = softLimitVoltage(sumMono * 4.0, 5.0);
+            double finalA = softLimitVoltage(sumA * 4.0, 5.0);
+            double finalB = softLimitVoltage(sumB * 4.0, 5.0);
+
+            if (doBrass) {
+                const double bm = m_osMono.down(softLimitVoltage(bEvenM * 3.0, 4.5), softLimitVoltage(bOddM * 3.0, 4.5));
+                const double ba = m_osA.down(softLimitVoltage(bEvenA * 3.0, 4.5), softLimitVoltage(bOddA * 3.0, 4.5));
+                const double bb = m_osB.down(softLimitVoltage(bEvenB * 3.0, 4.5), softLimitVoltage(bOddB * 3.0, 4.5));
+                m_dcM += m_dcStep * (bm - m_dcM);
+                m_dcA += m_dcStep * (ba - m_dcA);
+                m_dcB += m_dcStep * (bb - m_dcB);
+                finalM = softLimitVoltage(linearInterpolate(finalM, bm - m_dcM, m_waveMix), 5.0);
+                finalA = softLimitVoltage(linearInterpolate(finalA, ba - m_dcA, m_waveMix), 5.0);
+                finalB = softLimitVoltage(linearInterpolate(finalB, bb - m_dcB, m_waveMix), 5.0);
+            }
+
+            outMono[i] = static_cast<float>(finalM);
+            outA[i] = static_cast<float>(finalA);
+            outB[i] = static_cast<float>(finalB);
         }
 
         m_leds[QStringLiteral("learn")] = learnOn ? 1.0 : 0.0;
-        m_leds[QStringLiteral("freeze")] = frozen ? 1.0 : 0.0;
-        m_leds[QStringLiteral("scale")] = static_cast<double>(sIdx) / 9.0;
+        m_leds[QStringLiteral("freeze")] = (freezeParam ^ m_freezeLatched) ? 1.0 : 0.0;
+        m_leds[QStringLiteral("scale")] = static_cast<double>(lastScaleIdx) / 9.0;
     }
 
     void reset() override {
         resetBaseBuffers();
         m_phases.fill(0.0);
-        m_frozenRatios.fill(1.0);
+        m_prevSines.fill(0.0);
+        m_frozenHz.fill(110.0);
+        m_driftVal.fill(0.0);
+        m_driftTarget.fill(0.0);
+        m_driftRem.fill(1);
+        m_osMono.reset();
+        m_osA.reset();
+        m_osB.reset();
+        m_dcM = m_dcA = m_dcB = 0.0;
+        m_freezeLatched = false;
+        m_lastFreezeTrig = false;
+        m_first = true;
     }
 
 private:
     Pcg32 m_rng;
+    double m_smooth8ms;
+    double m_dcStep;
     std::array<double, kMaxOsc> m_phases{};
-    std::array<double, kMaxOsc> m_frozenRatios{};
-    std::array<double, kMaxOsc> m_driftPhase{};
+    std::array<double, kMaxOsc> m_prevSines{};
+    std::array<double, kMaxOsc> m_frozenHz{};
+    std::array<double, kMaxOsc> m_driftVal{};
+    std::array<double, kMaxOsc> m_driftTarget{};
+    std::array<int, kMaxOsc> m_driftRem{};
+    Oversampler2x m_osMono, m_osA, m_osB;
+    double m_dcM = 0.0, m_dcA = 0.0, m_dcB = 0.0;
+    double m_waveMix = 0.0, m_driftAmt = 0.0;
+    bool m_freezeLatched = false;
+    bool m_lastFreezeTrig = false;
+    bool m_first = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -911,37 +1374,59 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// DRONE VOICE - Stereo Dual-Engine Swarm/Metal Resonator Drone Synth
+// DRONE VOICE - 8-Sine Swarm + 4-Line Stereo Space/Metal Comb Network + 2x Sat
 // ---------------------------------------------------------------------------
 class DroneVoiceModule : public CoreModuleBase {
 public:
-    static constexpr int kVoices = 6;
+    static constexpr int kVoices = 8;
+    static constexpr int kLines = 4;
 
     DroneVoiceModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("drone-voice"), ui, false, sr, bs),
-          m_combL(static_cast<size_t>(std::max(2048, sr / 4)), 0.0f),
-          m_combR(static_cast<size_t>(std::max(2048, sr / 4)), 0.0f),
+          m_lineLen(std::max(4096, static_cast<int>(std::ceil(sr * 0.55)) + 16)),
+          m_apLenL(std::max(16, static_cast<int>(std::lround(sr * 0.0079)))),
+          m_apLenR(std::max(16, static_cast<int>(std::lround(sr * 0.0117)))),
+          m_smooth8ms(1.0 - std::exp(-1.0 / (0.008 * sr))),
+          m_dcStep(1.0 - std::exp(-kTwoPi * 7.0 / sr)),
           m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))) {
+        for (int ch = 0; ch < 2; ++ch) {
+            for (int l = 0; l < kLines; ++l)
+                m_lines[ch][static_cast<size_t>(l)].assign(static_cast<size_t>(m_lineLen), 0.0f);
+        }
+        m_apBufL.assign(static_cast<size_t>(m_apLenL), 0.0f);
+        m_apBufR.assign(static_cast<size_t>(m_apLenR), 0.0f);
         reseedVoices(7);
     }
 
     void process() override {
+        static constexpr double kPartials[kVoices] = {0, 0, 0, 1, 1, 2, 3, 5};
+
         const double rootKnob = clampVal(param(QStringLiteral("root")), 0.0, 1.0);
         const double spreadKnob = clampVal(param(QStringLiteral("spread")), 0.0, 1.0);
         const double morphKnob = clampVal(param(QStringLiteral("morph")), 0.0, 1.0);
         const double scanKnob = clampVal(param(QStringLiteral("scan")), 0.0, 1.0);
         const int seed = static_cast<int>(clampVal(std::round(param(QStringLiteral("seed"))), 0.0, 31.0));
-        const double tone = clampVal(param(QStringLiteral("tone")), 0.0, 1.0);
-        const double time = clampVal(param(QStringLiteral("time")), 0.0, 1.0);
+        const double toneKnob = clampVal(param(QStringLiteral("tone")), 0.0, 1.0);
+        const double timeKnob = clampVal(param(QStringLiteral("time")), 0.0, 1.0);
         const double formKnob = clampVal(param(QStringLiteral("form")), 0.0, 1.0);
-        const double feedback = clampVal(param(QStringLiteral("feedback")), -1.0, 1.0);
-        const double sourceLvl = clampVal(param(QStringLiteral("source")), 0.0, 1.0);
-        const double mix = clampVal(param(QStringLiteral("mix")), 0.0, 1.0);
-        const double level = clampVal(param(QStringLiteral("level")), 0.0, 1.0);
-        const bool metalEngine = param(QStringLiteral("engine")) >= 0.5;
+        const double fbKnob = clampVal(param(QStringLiteral("feedback")), -1.0, 1.0);
+        const double sourceKnob = clampVal(param(QStringLiteral("source")), 0.0, 1.0);
+        const double mixKnob = clampVal(param(QStringLiteral("mix")), 0.0, 1.0);
+        const double levelKnob = clampVal(param(QStringLiteral("level")), 0.0, 1.0);
+        const double engineTarget = param(QStringLiteral("engine")) >= 0.5 ? 1.0 : 0.0;
 
         if (seed != m_lastSeed)
             reseedVoices(seed);
+        if (m_first) {
+            m_engineSmooth = engineTarget;
+            m_toneSmooth = toneKnob;
+            m_timeSmooth = timeKnob;
+            m_fbSmooth = fbKnob;
+            m_sourceSmooth = sourceKnob;
+            m_mixSmooth = mixKnob;
+            m_levelSmooth = levelKnob;
+            m_first = false;
+        }
 
         const float *vOct = m_inputs[QStringLiteral("vOct")].data();
         const float *spreadCv = m_inputs[QStringLiteral("spreadCv")].data();
@@ -951,70 +1436,104 @@ public:
         const float *levelCv = m_inputs[QStringLiteral("levelCv")].data();
         const float *inL = m_inputs[QStringLiteral("inL")].data();
         const float *inR = m_inputs[QStringLiteral("inR")].data();
-
         float *outL = m_outputs[QStringLiteral("outL")].data();
         float *outR = m_outputs[QStringLiteral("outR")].data();
 
         const double sr = static_cast<double>(m_sampleRate);
-        const double baseHz = expMap(rootKnob, 27.5, 440.0);
-        const double lpAlpha = 0.03 + tone * 0.85;
-        const int combSize = static_cast<int>(m_combL.size());
-        const double combDelayL = clampVal(expMap(time, 0.004, 0.18) * sr, 8.0, combSize - 4.0);
-        const double combDelayR = clampVal(combDelayL * 1.13, 8.0, combSize - 4.0);
+        const double baseHz = 16.35 * std::pow(2.0, 5.0 * rootKnob);
+        double pkL = 0.0, pkR = 0.0;
 
-        double pkL = 0.0;
-        double pkR = 0.0;
         for (int i = 0; i < m_blockSize; ++i) {
-            const double f0 = baseHz * std::pow(2.0, clampVal(finiteOr(vOct[i]), -6.0, 6.0));
-            const double spread = clampVal(spreadKnob + finiteOr(spreadCv[i]) * 0.1, 0.0, 1.0);
-            const double morph = clampVal(morphKnob + finiteOr(morphCv[i]) * 0.1, 0.0, 1.0);
-            const double scan = clampVal(scanKnob + finiteOr(scanCv[i]) * 0.1, 0.0, 1.0);
-            const double form = clampVal(formKnob + finiteOr(formCv[i]) * 0.1, 0.0, 1.0);
-            const double vcaGain = clampVal(finiteOr(levelCv[i], 5.0), 0.0, 5.0) / 5.0;
+            m_engineSmooth += m_smooth8ms * (engineTarget - m_engineSmooth);
+            m_toneSmooth += m_smooth8ms * (toneKnob - m_toneSmooth);
+            m_timeSmooth += m_smooth8ms * (timeKnob - m_timeSmooth);
+            m_fbSmooth += m_smooth8ms * (fbKnob - m_fbSmooth);
+            m_sourceSmooth += m_smooth8ms * (sourceKnob - m_sourceSmooth);
+            m_mixSmooth += m_smooth8ms * (mixKnob - m_mixSmooth);
+            m_levelSmooth += m_smooth8ms * (levelKnob - m_levelSmooth);
 
-            double voiceL = 0.0;
-            double voiceR = 0.0;
+            const double f0 = clampVal(baseHz * std::pow(2.0, clampVal(finiteOr(vOct[i]), -6.0, 6.0)), 12.0, sr * 0.44);
+            const double spread = clampVal(spreadKnob + finiteOr(spreadCv[i]) / 5.0, 0.0, 1.0);
+            const double morph = clampVal(morphKnob + finiteOr(morphCv[i]) / 5.0, 0.0, 1.0);
+            const double scan = clampVal(scanKnob + finiteOr(scanCv[i]) / 5.0, 0.0, 1.0);
+            const double form = clampVal(formKnob + finiteOr(formCv[i]) / 5.0, 0.0, 1.0);
+            const double vca = clampVal(finiteOr(levelCv[i], 5.0), 0.0, 5.0) / 5.0;
+
+            double sumA = 0.0, sumB = 0.0;
             for (int v = 0; v < kVoices; ++v) {
-                const double ratio = metalEngine
-                                         ? (1.0 + m_metalRatios[static_cast<size_t>(v)] * (0.5 + spread * 1.5))
-                                         : std::pow(2.0, m_detuneOffsets[static_cast<size_t>(v)] * spread * 1.5);
-                const double freq = clampVal(f0 * ratio, 12.0, sr * 0.45);
-                double &ph = m_phases[static_cast<size_t>(v)];
-                ph = wrapPhase(ph + freq / sr);
-
-                double s = 0.0;
-                if (metalEngine) {
-                    s = std::sin(kTwoPi * ph + morph * 2.5 * std::sin(kTwoPi * ph * (1.5 + scan)));
-                } else {
-                    const double tri = 4.0 * std::abs(ph - 0.5) - 1.0;
-                    const double saw = 2.0 * ph - 1.0;
-                    const double sqr = ph < (0.2 + 0.6 * scan) ? 1.0 : -1.0;
-                    s = morph < 0.5
-                            ? linearInterpolate(tri, saw, morph * 2.0)
-                            : linearInterpolate(saw, sqr, (morph - 0.5) * 2.0);
-                }
-
-                const double pan = static_cast<double>(v) / (kVoices - 1);
-                voiceL += s * (1.0 - pan * 0.75);
-                voiceR += s * (0.25 + pan * 0.75);
+                const size_t vi = static_cast<size_t>(v);
+                const double ratio = (v == 0) ? 1.0 : ((1.0 + kPartials[v] * morph) * (1.0 + 0.032 * spread * m_offsets[vi]));
+                const double hz = f0 * ratio;
+                const double nyqFade = clampVal((0.48 - hz / sr) * 20.0, 0.0, 1.0);
+                m_phases[vi] = wrapPhase(m_phases[vi] + std::min(hz, sr * 0.48) / sr);
+                const double w = (v == 0) ? 0.85 : (0.12 + 0.64 * (0.5 + 0.5 * std::cos(kTwoPi * (scan - static_cast<double>(v - 1) / 7.0))));
+                const double s = std::sin(kTwoPi * m_phases[vi]) * w * nyqFade;
+                sumA += ((v == 0 || (v & 1)) ? 1.0 : 0.35) * s;
+                sumB += ((v == 0 || !(v & 1)) ? 1.0 : 0.35) * s;
             }
 
-            const double dryL = (voiceL / 3.0) * sourceLvl * 4.0 + finiteOr(inL[i]);
-            const double dryR = (voiceR / 3.0) * sourceLvl * 4.0 + finiteOr(inR[i]);
+            const double srcL = sumA * m_sourceSmooth * 1.8 + finiteOr(inL[i]);
+            const double srcR = sumB * m_sourceSmooth * 1.8 + finiteOr(inR[i]);
 
-            // Resonant stereo comb/resonator body
-            const double tapL = linearCircularRead(m_combL.data(), combSize, m_combIdx - combDelayL * (0.5 + form));
-            const double tapR = linearCircularRead(m_combR.data(), combSize, m_combIdx - combDelayR * (0.5 + form));
-            m_dampL += lpAlpha * (tapL - m_dampL);
-            m_dampR += lpAlpha * (tapR - m_dampR);
+            const double toneHz = std::min(sr * 0.4, 180.0 * std::pow(100.0, m_toneSmooth));
+            const double toneCoeff = 1.0 - std::exp(-kTwoPi * toneHz / sr);
+            m_toneStateL = quietVal(m_toneStateL + toneCoeff * (srcL - m_toneStateL));
+            m_toneStateR = quietVal(m_toneStateR + toneCoeff * (srcR - m_toneStateR));
 
-            const double fb = clampVal(feedback * 0.88, -0.88, 0.88);
-            m_combL[static_cast<size_t>(m_combIdx)] = static_cast<float>(softLimitVoltage(dryL + m_dampL * fb, 8.0));
-            m_combR[static_cast<size_t>(m_combIdx)] = static_cast<float>(softLimitVoltage(dryR + m_dampR * fb, 8.0));
-            m_combIdx = (m_combIdx + 1) % combSize;
+            // VCA sits UPSTREAM of the space/comb network so closing VCA leaves tails ringing!
+            const double dryL = m_toneStateL * vca;
+            const double dryR = m_toneStateR * vca;
 
-            const double yL = softLimitVoltage(linearInterpolate(dryL, m_dampL, mix) * level * vcaGain, 5.0);
-            const double yR = softLimitVoltage(linearInterpolate(dryR, m_dampR, mix) * level * vcaGain, 5.0);
+            const double echoSamples = sr * (0.028 + 0.34 * m_timeSmooth * m_timeSmooth);
+            const double period = (sr / f0) * (0.7 + 1.6 * (echoSamples / sr));
+            const double fb = clampVal(m_fbSmooth * 0.915, -0.915, 0.915);
+            const double apGain = form * 0.64;
+
+            const double dryCh[2] = {dryL, dryR};
+            double wetCh[2] = {0.0, 0.0};
+            for (int ch = 0; ch < 2; ++ch) {
+                double lineSum = 0.0;
+                for (int l = 0; l < kLines; ++l) {
+                    const size_t li = static_cast<size_t>(l);
+                    const double echoD = echoSamples * (m_echoBase[ch][li] + form * l * 0.048);
+                    const double combD = period / (1.0 + form * m_combSpread[ch][li]);
+                    const double targetD = clampVal(linearInterpolate(echoD, combD, m_engineSmooth),
+                                                    2.0, static_cast<double>(m_lineLen - 4));
+                    m_curDelay[ch][li] += m_smooth8ms * (targetD - m_curDelay[ch][li]);
+                    const double tap = linearCircularRead(m_lines[ch][li].data(), m_lineLen,
+                                                          static_cast<double>(m_lineWrite[ch][li]) - m_curDelay[ch][li]);
+                    m_lineDc[ch][li] = quietVal(m_lineDc[ch][li] + m_dcStep * (tap - m_lineDc[ch][li]));
+                    const double cleanTap = tap - m_lineDc[ch][li];
+                    m_lines[ch][li][static_cast<size_t>(m_lineWrite[ch][li])] =
+                        static_cast<float>(softLimitVoltage(dryCh[ch] * 0.35 + cleanTap * fb, 8.0));
+                    m_lineWrite[ch][li] = (m_lineWrite[ch][li] + 1) % m_lineLen;
+                    lineSum += cleanTap;
+                }
+                lineSum *= 0.5;
+                // Schroeder allpass diffuser
+                auto &apBuf = (ch == 0) ? m_apBufL : m_apBufR;
+                const int apLen = (ch == 0) ? m_apLenL : m_apLenR;
+                int &apIdx = (ch == 0) ? m_apIdxL : m_apIdxR;
+                const double apRead = static_cast<double>(apBuf[static_cast<size_t>(apIdx)]);
+                const double apIn = quietVal(lineSum + apRead * apGain);
+                apBuf[static_cast<size_t>(apIdx)] = static_cast<float>(apIn);
+                apIdx = (apIdx + 1) % apLen;
+                wetCh[ch] = apRead - apIn * apGain;
+            }
+
+            const double preL = linearInterpolate(dryL, wetCh[0], m_mixSmooth) * m_levelSmooth;
+            const double preR = linearInterpolate(dryR, wetCh[1], m_mixSmooth) * m_levelSmooth;
+
+            // 2x oversampled output saturator (4.75 * tanh(x / 4.75)) + 7 Hz DC block
+            const double eL = m_osL.up(preL);
+            const double satL = m_osL.down(4.75 * std::tanh(eL / 4.75), 4.75 * std::tanh(m_osL.odd / 4.75));
+            const double eR = m_osR.up(preR);
+            const double satR = m_osR.down(4.75 * std::tanh(eR / 4.75), 4.75 * std::tanh(m_osR.odd / 4.75));
+            m_outDcL = quietVal(m_outDcL + m_dcStep * (satL - m_outDcL));
+            m_outDcR = quietVal(m_outDcR + m_dcStep * (satR - m_outDcR));
+
+            const double yL = clampVal(satL - m_outDcL, -5.0, 5.0);
+            const double yR = clampVal(satR - m_outDcR, -5.0, 5.0);
             outL[i] = static_cast<float>(yL);
             outR[i] = static_cast<float>(yR);
             pkL = std::max(pkL, std::abs(yL));
@@ -1030,33 +1549,61 @@ public:
     void reset() override {
         resetBaseBuffers();
         m_phases.fill(0.0);
-        std::fill(m_combL.begin(), m_combL.end(), 0.0f);
-        std::fill(m_combR.begin(), m_combR.end(), 0.0f);
-        m_combIdx = 0;
-        m_dampL = 0.0;
-        m_dampR = 0.0;
+        for (int ch = 0; ch < 2; ++ch) {
+            for (int l = 0; l < kLines; ++l) {
+                std::fill(m_lines[ch][static_cast<size_t>(l)].begin(), m_lines[ch][static_cast<size_t>(l)].end(), 0.0f);
+                m_lineWrite[ch][static_cast<size_t>(l)] = 0;
+                m_lineDc[ch][static_cast<size_t>(l)] = 0.0;
+                m_curDelay[ch][static_cast<size_t>(l)] = 200.0;
+            }
+        }
+        std::fill(m_apBufL.begin(), m_apBufL.end(), 0.0f);
+        std::fill(m_apBufR.begin(), m_apBufR.end(), 0.0f);
+        m_apIdxL = m_apIdxR = 0;
+        m_toneStateL = m_toneStateR = 0.0;
+        m_outDcL = m_outDcR = 0.0;
+        m_osL.reset();
+        m_osR.reset();
+        m_first = true;
     }
 
 private:
     void reseedVoices(int seed) {
         m_lastSeed = seed;
         Pcg32 rng(seed + 11);
-        for (int v = 0; v < kVoices; ++v) {
-            m_detuneOffsets[static_cast<size_t>(v)] = (v - 2.5) * 0.14 + rng.nextBipolar() * 0.05;
-            m_metalRatios[static_cast<size_t>(v)] = 0.35 + v * 0.67 + rng.nextUnit() * 0.45;
+        for (int v = 0; v < kVoices; ++v)
+            m_offsets[static_cast<size_t>(v)] = rng.nextBipolar();
+        for (int ch = 0; ch < 2; ++ch) {
+            for (int l = 0; l < kLines; ++l) {
+                const double tap = rng.nextUnit();
+                m_echoBase[ch][static_cast<size_t>(l)] = 0.77 + 0.28 * tap;
+                m_combSpread[ch][static_cast<size_t>(l)] = l * 0.47 + 0.32 * tap;
+            }
         }
     }
 
-    std::vector<float> m_combL;
-    std::vector<float> m_combR;
+    int m_lineLen;
+    int m_apLenL, m_apLenR;
+    double m_smooth8ms;
+    double m_dcStep;
     double m_ledDecay;
     std::array<double, kVoices> m_phases{};
-    std::array<double, kVoices> m_detuneOffsets{};
-    std::array<double, kVoices> m_metalRatios{};
-    int m_combIdx = 0;
+    std::array<double, kVoices> m_offsets{};
+    std::array<std::array<std::vector<float>, kLines>, 2> m_lines{};
+    std::array<std::array<int, kLines>, 2> m_lineWrite{};
+    std::array<std::array<double, kLines>, 2> m_lineDc{};
+    std::array<std::array<double, kLines>, 2> m_curDelay{};
+    std::array<std::array<double, kLines>, 2> m_echoBase{};
+    std::array<std::array<double, kLines>, 2> m_combSpread{};
+    std::vector<float> m_apBufL, m_apBufR;
+    int m_apIdxL = 0, m_apIdxR = 0;
+    Oversampler2x m_osL, m_osR;
+    double m_toneStateL = 0.0, m_toneStateR = 0.0;
+    double m_outDcL = 0.0, m_outDcR = 0.0;
+    double m_engineSmooth = 0.0, m_toneSmooth = 0.5, m_timeSmooth = 0.5;
+    double m_fbSmooth = 0.0, m_sourceSmooth = 0.8, m_mixSmooth = 0.5, m_levelSmooth = 0.8;
     int m_lastSeed = -1;
-    double m_dampL = 0.0;
-    double m_dampR = 0.0;
+    bool m_first = true;
 };
 
 } // namespace

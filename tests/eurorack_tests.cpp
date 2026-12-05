@@ -1076,9 +1076,9 @@ private slots:
             cmp->setParam("size1", 2.0); // [-1, +1]
             std::fill(cmp->inputBuffer("in1"), cmp->inputBuffer("in1") + eurorack::kBlockSize, 0.5f);
             cmp->process();
-            QCOMPARE(cmp->outputBuffer("out1")[0], 5.0f);
+            QCOMPARE(cmp->outputBuffer("out1")[0], 10.0f);
             QCOMPARE(cmp->outputBuffer("not1")[0], 0.0f);
-            QCOMPARE(cmp->outputBuffer("and")[0], 5.0f); // in2 normals to in1 -> inside [-2.5,+2.5]
+            QCOMPARE(cmp->outputBuffer("and")[0], 10.0f); // in2 normals to in1 -> inside [-2.5,+2.5]
         }
     }
 

@@ -10,12 +10,12 @@ class ClkModule : public CoreModuleBase {
 public:
     ClkModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("clk"), ui, false, sr, bs),
-          m_maxPulseWidth(std::max(1, static_cast<int>(std::floor(0.015 * sr)))),
-          m_ledHoldSamples(std::max(1, static_cast<int>(std::floor(0.050 * sr)))) {}
+          m_maxPulseWidth(std::max(1, static_cast<int>(std::floor(0.01 * sr)))),
+          m_ledHoldSamples(std::max(1, static_cast<int>(std::round(0.050 * sr)))) {}
 
     void process() override {
         double baseRate = clampVal(param(QStringLiteral("rate")), 0.0, 1.0);
-        bool pauseButton = param(QStringLiteral("pause")) > 0.5;
+        bool pauseButton = param(QStringLiteral("pause")) >= 0.5;
         const float *rateCV = m_inputs[QStringLiteral("rateCV")].data();
         const float *pauseIn = m_inputs[QStringLiteral("pause")].data();
         float *clockOut = m_outputs[QStringLiteral("clock")].data();
@@ -304,19 +304,31 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// SWING - Clock Swing & Humanizer Processor
+// SWING - Clock Swing & Humanizer Processor (64-Slot Queue + 4 Groove Templates)
 // ---------------------------------------------------------------------------
 class SwingModule : public CoreModuleBase {
 public:
+    static constexpr int kMaxQueue = 64;
+
     SwingModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("swing"), ui, false, sr, bs),
-          m_rng(5150) {}
+          m_minPulse(std::max(1, static_cast<int>(std::lround(0.005 * sr)))),
+          m_safetyGap(std::max(1, static_cast<int>(std::lround(0.001 * sr)))),
+          m_maxHumanSamples(static_cast<double>(sr) * 0.030) {}
 
     void process() override {
+        static const std::vector<double> kTemplates[4] = {
+            {0.0, 1.0},
+            {0.0, 1.33},
+            {0.0, 1.0, 0.15, 0.70, 0.0, 0.90, 0.10, 0.60},
+            {0.20, 0.85, 0.0, 0.65, 0.10, 1.0, 0.0, 0.55},
+        };
+
         const double swingKnob = clampVal(param(QStringLiteral("swing")), 0.0, 1.0);
         const double humanKnob = clampVal(param(QStringLiteral("human")), 0.0, 1.0);
         const double widthKnob = clampVal(param(QStringLiteral("width")), 0.0, 1.0);
         const int tmpl = static_cast<int>(clampVal(std::round(param(QStringLiteral("template"))), 0.0, 3.0));
+        const auto &weights = kTemplates[tmpl];
 
         const float *clk = m_inputs[QStringLiteral("clock")].data();
         const float *rst = m_inputs[QStringLiteral("reset")].data();
@@ -325,60 +337,74 @@ public:
         float *outSwg = m_outputs[QStringLiteral("swung")].data();
         float *outStr = m_outputs[QStringLiteral("straight")].data();
 
-        const double sr = static_cast<double>(m_sampleRate);
-        const int pulseSamples = std::max(4, static_cast<int>(expMap(widthKnob, 0.002, 0.08) * sr));
+        auto nextRand = [this]() -> double {
+            m_lcg = m_lcg * 1664525u + 1013904223u;
+            return static_cast<double>(m_lcg) / 4294967296.0;
+        };
 
         for (int i = 0; i < m_blockSize; ++i) {
             ++m_sinceClock;
-            const bool rHigh = std::isfinite(rst[i]) && rst[i] >= 1.0f;
-            if (rHigh && !m_lastReset)
-                m_step = 0;
+            const bool rHigh = std::isfinite(rst[i]) && rst[i] > 2.5f;
+            const bool rEdge = rHigh && !m_lastReset;
             m_lastReset = rHigh;
 
-            const bool cHigh = std::isfinite(clk[i]) && clk[i] >= 1.0f;
-            if (cHigh && !m_lastClock) {
+            const bool cHigh = std::isfinite(clk[i]) && clk[i] > 2.5f;
+            const bool cEdge = cHigh && !m_lastClock;
+            m_lastClock = cHigh;
+
+            if (rEdge) {
+                m_step = 0;
+                m_qCount = 0;
+                m_swgLeft = 0;
+                m_strLeft = 0;
+                m_lcg = 0x5eed1234u;
+                outStr[i] = 0.0f;
+                outSwg[i] = 0.0f;
+                continue;
+            }
+
+            const int maxPulse = std::max(m_minPulse, static_cast<int>(std::floor(0.5 * m_period)));
+            const int pulseSamples = static_cast<int>(std::lround(linearInterpolate(m_minPulse, maxPulse, widthKnob)));
+
+            if (cEdge) {
                 if (m_seenClock && m_sinceClock > 8)
                     m_period = static_cast<double>(m_sinceClock);
                 m_sinceClock = 0;
                 m_seenClock = true;
                 m_strLeft = pulseSamples;
 
-                const double sw = clampVal(swingKnob + finiteOr(swCv[i]) / 5.0, 0.0, 1.0);
-                const double hm = clampVal(humanKnob + finiteOr(hmCv[i]) / 5.0, 0.0, 1.0);
-                // Template groove offsets on off-beats
-                double swingFrac = 0.0;
-                if (tmpl == 0)
-                    swingFrac = (m_step % 2 == 1) ? (sw * 0.45) : 0.0;
-                else if (tmpl == 1)
-                    swingFrac = (m_step % 4 == 2) ? (sw * 0.4) : ((m_step % 2 == 1) ? sw * 0.2 : 0.0);
-                else if (tmpl == 2)
-                    swingFrac = (m_step % 3 == 2) ? (sw * 0.5) : 0.0;
-                else
-                    swingFrac = (m_step % 2 == 1) ? (sw * 0.33) : 0.0;
+                const double sw = clampVal(swingKnob + clampVal(finiteOr(swCv[i]), 0.0, 5.0) / 5.0, 0.0, 1.0);
+                const double hm = clampVal(humanKnob + clampVal(finiteOr(hmCv[i]), 0.0, 5.0) / 5.0, 0.0, 1.0);
+                const double weight = weights[static_cast<size_t>(m_step % static_cast<int>(weights.size()))];
+                const double tmplDelay = std::min(sw * 0.5 * m_period * weight, 0.5 * m_period);
+                const double humanRange = hm * std::min(m_period * 0.10, m_maxHumanSamples);
+                const double humanDelay = humanRange + (nextRand() * 2.0 - 1.0) * humanRange;
+                const double maxDelay = std::max(0.0, m_period - static_cast<double>(pulseSamples + m_safetyGap));
+                const int delaySamples = static_cast<int>(std::lround(clampVal(tmplDelay + humanDelay, 0.0, maxDelay)));
 
-                const double jitter = m_rng.nextUnit() * hm * 0.12;
-                const int delaySamples = static_cast<int>(std::round(m_period * clampVal(swingFrac + jitter, 0.0, 0.85)));
-                if (delaySamples <= 0)
+                if (delaySamples <= 0) {
                     m_swgLeft = pulseSamples;
-                else
-                    m_pendingDelay = delaySamples;
-
-                m_step = (m_step + 1) % 16;
+                } else if (m_qCount < kMaxQueue) {
+                    m_queue[static_cast<size_t>(m_qCount++)] = {delaySamples, pulseSamples};
+                }
+                ++m_step;
             }
-            m_lastClock = cHigh;
 
-            if (m_pendingDelay > 0) {
-                --m_pendingDelay;
-                if (m_pendingDelay == 0)
-                    m_swgLeft = pulseSamples;
+            int writeIdx = 0;
+            for (int q = 0; q < m_qCount; ++q) {
+                auto &ev = m_queue[static_cast<size_t>(q)];
+                if (--ev.delay <= 0) {
+                    m_swgLeft = std::max(m_swgLeft, ev.width);
+                } else {
+                    m_queue[static_cast<size_t>(writeIdx++)] = ev;
+                }
             }
+            m_qCount = writeIdx;
 
             outStr[i] = m_strLeft > 0 ? 10.0f : 0.0f;
             outSwg[i] = m_swgLeft > 0 ? 10.0f : 0.0f;
-            if (m_strLeft > 0)
-                --m_strLeft;
-            if (m_swgLeft > 0)
-                --m_swgLeft;
+            if (m_strLeft > 0) --m_strLeft;
+            if (m_swgLeft > 0) --m_swgLeft;
         }
 
         m_leds[QStringLiteral("in")] = m_strLeft > 0 ? 1.0 : 0.0;
@@ -388,38 +414,47 @@ public:
     void reset() override {
         resetBaseBuffers();
         m_step = 0;
+        m_qCount = 0;
+        m_lcg = 0x5eed1234u;
         m_lastClock = false;
         m_lastReset = false;
         m_seenClock = false;
         m_sinceClock = 0;
         m_period = m_sampleRate * 0.25;
-        m_pendingDelay = 0;
         m_swgLeft = 0;
         m_strLeft = 0;
     }
 
 private:
-    Pcg32 m_rng;
+    struct PendingPulse {
+        int delay = 0;
+        int width = 0;
+    };
+    int m_minPulse;
+    int m_safetyGap;
+    double m_maxHumanSamples;
+    std::array<PendingPulse, kMaxQueue> m_queue{};
+    int m_qCount = 0;
+    uint32_t m_lcg = 0x5eed1234u;
     int m_step = 0;
     bool m_lastClock = false;
     bool m_lastReset = false;
     bool m_seenClock = false;
     int m_sinceClock = 0;
     double m_period = 12000.0;
-    int m_pendingDelay = 0;
     int m_swgLeft = 0;
     int m_strLeft = 0;
 };
 
 // ---------------------------------------------------------------------------
-// BURST - Programmable Trigger Burst Generator with Accelerando / Probability
+// BURST - Programmable Trigger Burst Generator (Exact Window + Curve + Prob)
 // ---------------------------------------------------------------------------
 class BurstModule : public CoreModuleBase {
 public:
     BurstModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("burst"), ui, false, sr, bs),
           m_rng(8080),
-          m_pulseWidth(std::max(4, static_cast<int>(sr * 0.005))) {}
+          m_pulseWidth(std::max(1, static_cast<int>(std::lround(sr * 0.01)))) {}
 
     void process() override {
         const double tempoBpm = clampVal(param(QStringLiteral("tempo")), 20.0, 300.0);
@@ -445,76 +480,102 @@ public:
 
         const double sr = static_cast<double>(m_sampleRate);
         const double defaultPeriod = (60.0 / tempoBpm) * sr;
+        if (std::abs(tempoBpm - m_lastTempoBpm) > 1e-4) {
+            m_lastTempoBpm = tempoBpm;
+            if (!m_hasPing)
+                m_nextTempoSample = m_sampleCursor + static_cast<int64_t>(std::llround(defaultPeriod));
+        }
 
         for (int i = 0; i < m_blockSize; ++i) {
             ++m_pingElapsed;
-            const bool pHigh = std::isfinite(ping[i]) && ping[i] >= 1.0f;
+            const bool pHigh = std::isfinite(ping[i]) && ping[i] > 2.5f;
             if (pHigh && !m_lastPing) {
                 if (m_hasPing && m_pingElapsed > 20)
                     m_pingPeriod = static_cast<double>(m_pingElapsed);
                 m_pingElapsed = 0;
                 m_hasPing = true;
+                m_tempoLeft = m_pulseWidth;
+                m_nextTempoSample = m_sampleCursor + static_cast<int64_t>(std::llround(m_pingPeriod));
             }
             m_lastPing = pHigh;
 
-            const double basePeriod = m_hasPing ? m_pingPeriod : defaultPeriod;
-            m_tempoPhase += 1.0 / std::max(10.0, basePeriod);
-            if (m_tempoPhase >= 1.0) {
-                m_tempoPhase -= 1.0;
+            const double baseWindow = m_hasPing ? m_pingPeriod : defaultPeriod;
+            if (m_sampleCursor >= m_nextTempoSample) {
                 m_tempoLeft = m_pulseWidth;
+                m_nextTempoSample = m_sampleCursor + std::max<int64_t>(10, static_cast<int64_t>(std::llround(baseWindow)));
             }
 
-            const double tf = clampVal(std::round(timeFactor + finiteOr(timeCv[i]) * 1.5), -8.0, 8.0);
-            const double mult = (tf >= 1.0) ? tf : (tf <= -1.0 ? 1.0 / std::abs(tf) : 1.0);
-            const double burstStepPeriod = std::max(24.0, basePeriod / mult);
-
-            const bool tHigh = std::isfinite(trig[i]) && trig[i] >= 1.0f;
+            const bool tHigh = std::isfinite(trig[i]) && trig[i] > 2.5f;
             const bool tRise = tHigh && !m_lastTrig;
             m_lastTrig = tHigh;
 
-            auto startBurst = [&]() {
-                const int qty = static_cast<int>(
-                    clampVal(std::round(qtyKnob + finiteOr(qtyCv[i]) * 3.0 * qtyCvAmt), 1.0, 32.0));
-                m_total = qty;
-                m_emitted = 0;
+            auto scheduleBurst = [&](int sampleIdx) {
+                const int qty = static_cast<int>(clampVal(
+                    std::round(qtyKnob + clampVal(finiteOr(qtyCv[sampleIdx]), -5.0, 5.0) * qtyCvAmt * (16.0 / 5.0)),
+                    1.0, 32.0));
+                const int tfStep = static_cast<int>(clampVal(
+                    std::round(timeFactor + clampVal(finiteOr(timeCv[sampleIdx]), -5.0, 5.0) * (8.0 / 5.0)),
+                    -8.0, 8.0));
+                const double timeRatio = tfStep < 0 ? (1.0 / std::abs(tfStep)) : std::max(1.0, static_cast<double>(tfStep));
+                const int64_t winSamples = std::max<int64_t>(1, static_cast<int64_t>(std::llround(baseWindow * timeRatio)));
+                const double dist = clampVal(distKnob + clampVal(finiteOr(distCv[sampleIdx]), -5.0, 5.0) / 5.0, -1.0, 1.0);
+                const double prob = clampVal(probKnob + clampVal(finiteOr(probCv[sampleIdx]), -5.0, 5.0) / 5.0, 0.0, 1.0);
+
+                // Probability evaluated ONCE per burst (EOC still fires at window end)
+                const bool fireBurst = (prob >= 1.0) || (prob > 0.0 && m_rng.nextUnit() <= prob);
+                m_burstCount = 0;
+                m_burstIdx = 0;
+                if (fireBurst) {
+                    const double curve = 1.0 + std::abs(dist) * 4.0;
+                    for (int p = 0; p < qty; ++p) {
+                        double t = 0.0;
+                        if (includeFirst)
+                            t = (qty <= 1) ? 0.0 : (static_cast<double>(p) / static_cast<double>(qty - 1));
+                        else
+                            t = static_cast<double>(p + 1) / static_cast<double>(qty);
+                        double warped = t;
+                        if (dist > 0.0)
+                            warped = std::pow(t, curve);
+                        else if (dist < 0.0)
+                            warped = 1.0 - std::pow(1.0 - t, curve);
+                        const int64_t off = static_cast<int64_t>(std::llround(warped * static_cast<double>(winSamples)));
+                        m_burstTimes[static_cast<size_t>(m_burstCount++)] = m_sampleCursor + off;
+                    }
+                }
+                m_windowEndSample = m_sampleCursor + winSamples;
                 m_active = true;
-                m_countdown = includeFirst ? 0.0 : burstStepPeriod;
+                m_hasTriggered = true;
             };
 
             if (tRise && (!m_active || retrig))
-                startBurst();
-            else if (cycle && !m_active)
-                startBurst();
+                scheduleBurst(i);
 
             if (m_active) {
-                if (m_countdown <= 0.0) {
-                    const double prob = clampVal(probKnob + finiteOr(probCv[i]) * 0.15, 0.0, 1.0);
-                    if (m_rng.nextUnit() <= prob)
-                        m_outLeft = m_pulseWidth;
-                    ++m_emitted;
-                    if (m_emitted >= m_total) {
-                        m_active = false;
-                        m_eocLeft = m_pulseWidth;
-                    } else {
-                        const double dist = clampVal(distKnob + finiteOr(distCv[i]) * 0.2, -1.0, 1.0);
-                        const double frac = static_cast<double>(m_emitted) / std::max(1, m_total);
-                        const double warp = std::pow(2.0, dist * (frac - 0.5) * 2.0);
-                        m_countdown = std::max(16.0, burstStepPeriod * warp);
+                while (m_burstIdx < m_burstCount && m_burstTimes[static_cast<size_t>(m_burstIdx)] <= m_sampleCursor) {
+                    int width = m_pulseWidth;
+                    if (m_burstIdx + 1 < m_burstCount) {
+                        const int64_t gap = m_burstTimes[static_cast<size_t>(m_burstIdx + 1)] - m_burstTimes[static_cast<size_t>(m_burstIdx)];
+                        if (gap > 1)
+                            width = std::min(width, static_cast<int>(gap - 1));
                     }
-                } else {
-                    m_countdown -= 1.0;
+                    m_outLeft = std::max(m_outLeft, std::max(1, width));
+                    ++m_burstIdx;
+                }
+                if (m_sampleCursor >= m_windowEndSample) {
+                    m_eocLeft = m_pulseWidth;
+                    m_active = false;
+                    if (cycle && m_hasTriggered)
+                        scheduleBurst(i);
                 }
             }
 
             out[i] = m_outLeft > 0 ? 10.0f : 0.0f;
             tempoOut[i] = m_tempoLeft > 0 ? 10.0f : 0.0f;
             eocOut[i] = m_eocLeft > 0 ? 10.0f : 0.0f;
-            if (m_outLeft > 0)
-                --m_outLeft;
-            if (m_tempoLeft > 0)
-                --m_tempoLeft;
-            if (m_eocLeft > 0)
-                --m_eocLeft;
+            if (m_outLeft > 0) --m_outLeft;
+            if (m_tempoLeft > 0) --m_tempoLeft;
+            if (m_eocLeft > 0) --m_eocLeft;
+            ++m_sampleCursor;
         }
 
         m_leds[QStringLiteral("active")] = m_active ? 1.0 : 0.0;
@@ -526,13 +587,15 @@ public:
     void reset() override {
         resetBaseBuffers();
         m_active = false;
-        m_emitted = 0;
-        m_total = 0;
-        m_countdown = 0.0;
+        m_hasTriggered = false;
+        m_burstCount = 0;
+        m_burstIdx = 0;
+        m_sampleCursor = 0;
+        m_windowEndSample = 0;
+        m_nextTempoSample = 0;
         m_outLeft = 0;
         m_tempoLeft = 0;
         m_eocLeft = 0;
-        m_tempoPhase = 0.0;
         m_lastTrig = false;
         m_lastPing = false;
         m_hasPing = false;
@@ -542,14 +605,18 @@ public:
 private:
     Pcg32 m_rng;
     int m_pulseWidth;
+    std::array<int64_t, 32> m_burstTimes{};
+    int m_burstCount = 0;
+    int m_burstIdx = 0;
+    int64_t m_sampleCursor = 0;
+    int64_t m_windowEndSample = 0;
+    int64_t m_nextTempoSample = 0;
+    double m_lastTempoBpm = -1.0;
     bool m_active = false;
-    int m_emitted = 0;
-    int m_total = 0;
-    double m_countdown = 0.0;
+    bool m_hasTriggered = false;
     int m_outLeft = 0;
     int m_tempoLeft = 0;
     int m_eocLeft = 0;
-    double m_tempoPhase = 0.0;
     bool m_lastTrig = false;
     bool m_lastPing = false;
     bool m_hasPing = false;
@@ -558,22 +625,29 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// GATE DELAY - Dual Trigger Delay & Gate Length Stretcher
+// GATE DELAY - Dual Trigger Delay & Gate Length Stretcher (0 or 2ms..10s exp)
 // ---------------------------------------------------------------------------
 class GateDelayModule : public CoreModuleBase {
 public:
     GateDelayModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("gate-delay"), ui, false, sr, bs) {}
 
+    static int timeToSamples(double norm, double sr) {
+        const double n = clampVal(norm, 0.0, 1.0);
+        if (n <= 0.0)
+            return 0;
+        return std::max(1, static_cast<int>(std::lround(0.002 * std::pow(5000.0, n) * sr)));
+    }
+
     void process() override {
         const double sr = static_cast<double>(m_sampleRate);
         const int dlySamples[2] = {
-            static_cast<int>(clampVal(param(QStringLiteral("delay1")), 0.0, 1.0) * 2.0 * sr),
-            static_cast<int>(clampVal(param(QStringLiteral("delay2")), 0.0, 1.0) * 2.0 * sr),
+            timeToSamples(param(QStringLiteral("delay1")), sr),
+            timeToSamples(param(QStringLiteral("delay2")), sr),
         };
         const int lenSamples[2] = {
-            std::max(4, static_cast<int>(expMap(param(QStringLiteral("length1")), 0.003, 2.0) * sr)),
-            std::max(4, static_cast<int>(expMap(param(QStringLiteral("length2")), 0.003, 2.0) * sr)),
+            timeToSamples(param(QStringLiteral("length1")), sr),
+            timeToSamples(param(QStringLiteral("length2")), sr),
         };
 
         const float *ins[2] = {
@@ -588,17 +662,16 @@ public:
         for (int i = 0; i < m_blockSize; ++i) {
             for (int ch = 0; ch < 2; ++ch) {
                 const bool high = std::isfinite(ins[ch][i]) && ins[ch][i] >= 1.0f;
-                if (high && !m_lastTrig[ch]) {
+                const bool rising = high && !m_lastTrig[ch];
+                m_lastTrig[ch] = high;
+
+                if (rising) {
                     if (dlySamples[ch] <= 0)
                         m_gateLeft[ch] = lenSamples[ch];
                     else
                         m_delayLeft[ch] = dlySamples[ch];
-                }
-                m_lastTrig[ch] = high;
-
-                if (m_delayLeft[ch] > 0) {
-                    --m_delayLeft[ch];
-                    if (m_delayLeft[ch] == 0)
+                } else if (m_delayLeft[ch] > 0) {
+                    if (--m_delayLeft[ch] == 0)
                         m_gateLeft[ch] = lenSamples[ch];
                 }
                 outs[ch][i] = m_gateLeft[ch] > 0 ? 10.0f : 0.0f;
@@ -625,7 +698,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// CASCADE - 4-Lane Cascading Euclidean / Distributed Trigger Sequencer
+// CASCADE - 4-Lane Nested Cascading Trigger Density Sequencer
 // ---------------------------------------------------------------------------
 class CascadeModule : public CoreModuleBase {
 public:
@@ -635,11 +708,17 @@ public:
 
     void process() override {
         const double fillKnob = clampVal(param(QStringLiteral("fill")), 0.0, 16.0);
-        const int rotate = static_cast<int>(clampVal(std::round(param(QStringLiteral("rotate"))), 0.0, 15.0));
+        const int reqRotate = static_cast<int>(clampVal(std::round(param(QStringLiteral("rotate"))), 0.0, 15.0));
         const bool resetBtn = param(QStringLiteral("resetAction")) >= 0.5;
-        if (resetBtn && !m_lastResetBtn)
+        if (resetBtn && !m_lastResetBtn) {
             m_pendingReset = true;
+            m_laneLeft.fill(0);
+        }
         m_lastResetBtn = resetBtn;
+        if (!m_hydrated) {
+            m_activeRotate = reqRotate;
+            m_hydrated = true;
+        }
 
         const float *clk = m_inputs[QStringLiteral("clock")].data();
         const float *rst = m_inputs[QStringLiteral("reset")].data();
@@ -651,34 +730,35 @@ public:
             m_outputs[QStringLiteral("lane4")].data(),
         };
 
-        // 16-step bit-reversed priority order distributes hits evenly across 4 lanes
-        static constexpr int kOrder[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+        // Rank of each step 0..15 in bit-reversed priority order
+        static constexpr int kRank[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
 
         for (int i = 0; i < m_blockSize; ++i) {
             const bool rHigh = std::isfinite(rst[i]) && rst[i] >= 1.0f;
-            if (rHigh && !m_lastReset)
+            if (rHigh && !m_lastReset) {
                 m_pendingReset = true;
+                m_laneLeft.fill(0);
+            }
             m_lastReset = rHigh;
 
-            const bool cHigh = std::isfinite(clk[i]) && clk[i] >= 1.0f;
+            const bool cHigh = std::isfinite(clk[i]) && clk[i] > 2.5f;
             if (cHigh && !m_lastClock) {
                 if (m_pendingReset) {
                     m_step = 0;
                     m_pendingReset = false;
                 }
-                const int fill = static_cast<int>(
-                    clampVal(std::round(fillKnob + finiteOr(fillCv[i]) * 1.6), 0.0, 16.0));
-                const int rotStep = (m_step + rotate) & 15;
-                int rank = 16;
-                for (int r = 0; r < 16; ++r) {
-                    if (kOrder[r] == rotStep) {
-                        rank = r;
-                        break;
-                    }
-                }
-                if (rank < fill) {
-                    const int lane = rank & 3;
-                    m_laneLeft[static_cast<size_t>(lane)] = m_pulseWidth;
+                if (m_step == 0)
+                    m_activeRotate = reqRotate;
+                const int fill = static_cast<int>(clampVal(
+                    std::round(fillKnob + clampVal(finiteOr(fillCv[i]), -5.0, 5.0) * (8.0 / 5.0)),
+                    0.0, 16.0));
+                const int rankedStep = (m_step - m_activeRotate + 16) & 15;
+                const int rank = kRank[rankedStep];
+                // Nested cascading densities: Lane 1 ⊆ Lane 2 ⊆ Lane 3 ⊆ Lane 4
+                for (int l = 0; l < 4; ++l) {
+                    const int count = ((l + 1) * fill) / 4;
+                    if (rank < count)
+                        m_laneLeft[static_cast<size_t>(l)] = m_pulseWidth;
                 }
                 m_step = (m_step + 1) & 15;
             }
@@ -695,12 +775,14 @@ public:
         m_leds[QStringLiteral("lane2")] = m_laneLeft[1] > 0 ? 1.0 : 0.0;
         m_leds[QStringLiteral("lane3")] = m_laneLeft[2] > 0 ? 1.0 : 0.0;
         m_leds[QStringLiteral("lane4")] = m_laneLeft[3] > 0 ? 1.0 : 0.0;
-        m_leds[QStringLiteral("pending")] = m_pendingReset ? 1.0 : 0.0;
+        m_leds[QStringLiteral("pending")] = (m_pendingReset || reqRotate != m_activeRotate) ? 1.0 : 0.0;
     }
 
     void reset() override {
         resetBaseBuffers();
         m_step = 0;
+        m_activeRotate = 0;
+        m_hydrated = false;
         m_pendingReset = false;
         m_lastClock = false;
         m_lastReset = false;
@@ -711,6 +793,8 @@ public:
 private:
     int m_pulseWidth;
     int m_step = 0;
+    int m_activeRotate = 0;
+    bool m_hydrated = false;
     bool m_pendingReset = false;
     bool m_lastClock = false;
     bool m_lastReset = false;

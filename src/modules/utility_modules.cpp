@@ -761,13 +761,15 @@ public:
         : CoreModuleBase(QStringLiteral("cmp2"), ui, false, sr, bs) {}
 
     void onInputConnected(const QString &port) override {
-        if (port == QStringLiteral("in2"))
-            m_in2Connected = true;
+        if (port == QStringLiteral("in2")) m_in2Connected = true;
+        else if (port == QStringLiteral("shiftCV2")) m_shCv2Connected = true;
+        else if (port == QStringLiteral("sizeCV2")) m_szCv2Connected = true;
     }
 
     void onInputDisconnected(const QString &port) override {
-        if (port == QStringLiteral("in2"))
-            m_in2Connected = false;
+        if (port == QStringLiteral("in2")) m_in2Connected = false;
+        else if (port == QStringLiteral("shiftCV2")) m_shCv2Connected = false;
+        else if (port == QStringLiteral("sizeCV2")) m_szCv2Connected = false;
     }
 
     void process() override {
@@ -780,8 +782,8 @@ public:
         const float *shCv1 = m_inputs[QStringLiteral("shiftCV1")].data();
         const float *szCv1 = m_inputs[QStringLiteral("sizeCV1")].data();
         const float *in2 = m_in2Connected ? m_inputs[QStringLiteral("in2")].data() : in1;
-        const float *shCv2 = m_inputs[QStringLiteral("shiftCV2")].data();
-        const float *szCv2 = m_inputs[QStringLiteral("sizeCV2")].data();
+        const float *shCv2 = m_shCv2Connected ? m_inputs[QStringLiteral("shiftCV2")].data() : shCv1;
+        const float *szCv2 = m_szCv2Connected ? m_inputs[QStringLiteral("sizeCV2")].data() : szCv1;
 
         float *out1 = m_outputs[QStringLiteral("out1")].data();
         float *not1 = m_outputs[QStringLiteral("not1")].data();
@@ -795,25 +797,25 @@ public:
         bool lastS1 = false, lastS2 = false, lastAnd = false, lastOr = false, lastXor = false;
         for (int i = 0; i < m_blockSize; ++i) {
             const double c1 = sh1 + finiteOr(shCv1[i]);
-            const double half1 = std::max(0.0, sz1 + finiteOr(szCv1[i])) * 0.5;
+            const double effSz1 = sz1 + finiteOr(szCv1[i]);
             const double c2 = sh2 + finiteOr(shCv2[i]);
-            const double half2 = std::max(0.0, sz2 + finiteOr(szCv2[i])) * 0.5;
+            const double effSz2 = sz2 + finiteOr(szCv2[i]);
 
-            const bool s1 = std::abs(finiteOr(in1[i]) - c1) <= half1;
-            const bool s2 = std::abs(finiteOr(in2[i]) - c2) <= half2;
+            const bool s1 = (effSz1 > 0.0) && (std::abs(finiteOr(in1[i]) - c1) <= effSz1 * 0.5);
+            const bool s2 = (effSz2 > 0.0) && (std::abs(finiteOr(in2[i]) - c2) <= effSz2 * 0.5);
             const bool rXor = s1 != s2;
             if (rXor && !m_lastXor)
                 m_ffState = !m_ffState;
             m_lastXor = rXor;
 
-            out1[i] = s1 ? 5.0f : 0.0f;
-            not1[i] = s1 ? 0.0f : 5.0f;
-            out2[i] = s2 ? 5.0f : 0.0f;
-            not2[i] = s2 ? 0.0f : 5.0f;
-            andOut[i] = (s1 && s2) ? 5.0f : 0.0f;
-            orOut[i] = (s1 || s2) ? 5.0f : 0.0f;
-            xorOut[i] = rXor ? 5.0f : 0.0f;
-            ffOut[i] = m_ffState ? 5.0f : 0.0f;
+            out1[i] = s1 ? 10.0f : 0.0f;
+            not1[i] = s1 ? 0.0f : 10.0f;
+            out2[i] = s2 ? 10.0f : 0.0f;
+            not2[i] = s2 ? 0.0f : 10.0f;
+            andOut[i] = (s1 && s2) ? 10.0f : 0.0f;
+            orOut[i] = (s1 || s2) ? 10.0f : 0.0f;
+            xorOut[i] = rXor ? 10.0f : 0.0f;
+            ffOut[i] = m_ffState ? 10.0f : 0.0f;
 
             lastS1 = s1;
             lastS2 = s2;
@@ -838,18 +840,21 @@ public:
 
 private:
     bool m_in2Connected = false;
+    bool m_shCv2Connected = false;
+    bool m_szCv2Connected = false;
     bool m_ffState = false;
     bool m_lastXor = false;
 };
 
 // ---------------------------------------------------------------------------
-// MATRIX - 4x4 DC-Coupled Matrix Mixer with Per-Row Bipolar Mode
+// MATRIX - 4x4 DC-Coupled Matrix Mixer with 5ms Per-Route Gain Smoothing
 // ---------------------------------------------------------------------------
 class MatrixModule : public CoreModuleBase {
 public:
     MatrixModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("matrix"), ui, false, sr, bs),
-          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))) {}
+          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))),
+          m_gainSmooth(1.0 - std::exp(-1.0 / (0.005 * sr))) {}
 
     void process() override {
         static const char kRows[4] = {'a', 'b', 'c', 'd'};
@@ -869,31 +874,43 @@ public:
 
         for (int r = 0; r < 4; ++r) {
             const bool bipolar = param(kMode[r]) >= 0.5;
-            double gains[4];
+            double targets[4];
             for (int c = 0; c < 4; ++c) {
                 const QString key = QStringLiteral("%1%2").arg(QLatin1Char(kRows[r])).arg(c + 1);
                 const double raw = clampVal(param(key), 0.0, 1.0);
-                gains[c] = bipolar ? (raw * 2.0 - 1.0) : raw;
+                targets[c] = bipolar ? (raw * 2.0 - 1.0) : raw;
+                if (m_first)
+                    m_curGains[static_cast<size_t>(r * 4 + c)] = targets[c];
             }
             float *outBuf = m_outputs[kOut[r]].data();
             double peak = 0.0;
             for (int i = 0; i < m_blockSize; ++i) {
-                const double sum = finiteOr(ins[0][i]) * gains[0]
-                                   + finiteOr(ins[1][i]) * gains[1]
-                                   + finiteOr(ins[2][i]) * gains[2]
-                                   + finiteOr(ins[3][i]) * gains[3];
+                double sum = 0.0;
+                for (int c = 0; c < 4; ++c) {
+                    double &g = m_curGains[static_cast<size_t>(r * 4 + c)];
+                    g += m_gainSmooth * (targets[c] - g);
+                    sum += finiteOr(ins[c][i]) * g;
+                }
                 const double lim = softLimitVoltage(sum, 10.0);
                 outBuf[i] = static_cast<float>(lim);
                 peak = std::max(peak, std::abs(lim));
             }
             m_leds[kOut[r]] = clampVal(std::max(peak / 5.0, m_leds[kOut[r]] * m_ledDecay), 0.0, 1.0);
         }
+        m_first = false;
     }
 
-    void reset() override { resetBaseBuffers(); }
+    void reset() override {
+        resetBaseBuffers();
+        m_curGains.fill(0.0);
+        m_first = true;
+    }
 
 private:
     double m_ledDecay;
+    double m_gainSmooth;
+    std::array<double, 16> m_curGains{};
+    bool m_first = true;
 };
 
 } // namespace
