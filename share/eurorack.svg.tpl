@@ -20,7 +20,7 @@
     <!-- Top waveform display strip. -->
     <rect x="114" y="120" width="284" height="68" rx="14" fill="url(#scope)"/>
     <path d="M 136 154 C 154 128, 174 128, 192 154 C 210 180, 230 180, 248 154 C 266 128, 286 128, 304 154 C 322 180, 342 180, 376 154"
-          fill="none" stroke="{{ icon_shadow }}" stroke-width="10" stroke-linecap="round" opacity=".45"/>
+          fill="none" stroke="{{ icon_contrast }}" stroke-width="10" stroke-linecap="round" opacity=".5"/>
 
     <!-- Two rotary knobs with hard shadows and theme-colored pointers. -->
     <circle cx="182" cy="248" r="40" fill="{{ icon_shadow }}" transform="translate(0 5)"/>
@@ -36,13 +36,13 @@
     <!-- Four 3.5 mm patch jacks. -->
     <g>
       <circle cx="144" cy="348" r="22" fill="{{ icon_edge }}"/>
-      <circle cx="144" cy="348" r="11" fill="{{ icon_shadow }}"/>
+      <circle cx="144" cy="348" r="11" fill="{{ icon_contrast }}"/>
       <circle cx="218" cy="348" r="22" fill="{{ icon_edge }}"/>
-      <circle cx="218" cy="348" r="11" fill="{{ icon_shadow }}"/>
+      <circle cx="218" cy="348" r="11" fill="{{ icon_contrast }}"/>
       <circle cx="294" cy="348" r="22" fill="{{ icon_edge }}"/>
-      <circle cx="294" cy="348" r="11" fill="{{ icon_shadow }}"/>
+      <circle cx="294" cy="348" r="11" fill="{{ icon_contrast }}"/>
       <circle cx="368" cy="348" r="22" fill="{{ icon_edge }}"/>
-      <circle cx="368" cy="348" r="11" fill="{{ icon_shadow }}"/>
+      <circle cx="368" cy="348" r="11" fill="{{ icon_contrast }}"/>
     </g>
 
     <!-- Hanging patch cable in the accent mark color, with hard shadow. -->
@@ -50,7 +50,7 @@
     <path d="M 144 348 C 144 432, 368 432, 368 348" fill="none" stroke="{{ icon_mark }}" stroke-width="16" stroke-linecap="round"/>
     <circle cx="144" cy="348" r="13" fill="{{ icon_mark }}"/>
     <circle cx="368" cy="348" r="13" fill="{{ icon_mark }}"/>
-    <circle cx="144" cy="348" r="5" fill="{{ icon_shadow }}" opacity=".55"/>
-    <circle cx="368" cy="348" r="5" fill="{{ icon_shadow }}" opacity=".55"/>
+    <circle cx="144" cy="348" r="5" fill="{{ icon_contrast }}" opacity=".6"/>
+    <circle cx="368" cy="348" r="5" fill="{{ icon_contrast }}" opacity=".6"/>
   </g>
 </svg>

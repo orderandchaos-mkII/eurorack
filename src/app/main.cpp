@@ -1,5 +1,6 @@
 // eurorack — modular synthesizer and Eurorack emulator for Omarchy.
 
+#include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
@@ -45,7 +46,15 @@ int main(int argc, char *argv[]) {
     // and the launcher pick up the installed icon. The compiled-in copy covers
     // a run from build/, and needs qt6-svg's icon engine.
     app.setDesktopFileName("eurorack");
-    app.setWindowIcon(QIcon::fromTheme("eurorack", QIcon(":/eurorack.svg")));
+    const auto applyWindowIcon = [&app]() {
+        const QString themedIcon = QDir::homePath() + "/.local/state/omarchy/current/icons/eurorack.svg";
+        if (QFileInfo::exists(themedIcon)) {
+            app.setWindowIcon(QIcon(themedIcon));
+            return;
+        }
+        app.setWindowIcon(QIcon::fromTheme("eurorack", QIcon(":/eurorack.svg")));
+    };
+    applyWindowIcon();
 
     QQuickStyle::setStyle("Material");
 
@@ -55,6 +64,7 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
+    QObject::connect(&theme, &Theme::changed, &app, applyWindowIcon);
     PortalFilePicker filePicker;
     Backend backend(&filePicker);
 
