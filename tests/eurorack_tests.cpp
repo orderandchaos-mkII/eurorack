@@ -1713,6 +1713,128 @@ private slots:
         QCOMPARE(backend.moduleCount(), 15);
         QCOMPARE(backend.cableCount(), 22);
     }
+
+    void studioDspFidelityPass() {
+        using namespace eurorack;
+        PluginRegistry reg;
+        QString err;
+        QVERIFY2(registerCorePlugin(reg, &err), qPrintable(err));
+
+        // 1. LPG mode enum order: 0=VCA, 1=Combo, 2=LP (and zero bleed when closed).
+        {
+            auto lpg = reg.moduleDefinition("lpg")->createDsp(48000, kBlockSize);
+            lpg->setParam("mode", 0.0); // VCA
+            lpg->setParam("offset", 0.0);
+            std::fill(lpg->inputBuffer("audio"), lpg->inputBuffer("audio") + kBlockSize, 3.0f);
+            std::fill(lpg->inputBuffer("cv"), lpg->inputBuffer("cv") + kBlockSize, 0.0f);
+            for (int b = 0; b < 4; ++b) lpg->process();
+            double bleed = 0.0;
+            for (int i = 0; i < kBlockSize; ++i)
+                bleed = std::max(bleed, std::abs(static_cast<double>(lpg->outputBuffer("out")[i])));
+            QVERIFY2(bleed < 1e-4, "LPG VCA closed must not bleed");
+
+            lpg->setParam("mode", 2.0); // LP passes signal even at low CV
+            for (int b = 0; b < 6; ++b) lpg->process();
+            double lpOut = 0.0;
+            for (int i = 0; i < kBlockSize; ++i)
+                lpOut = std::max(lpOut, std::abs(static_cast<double>(lpg->outputBuffer("out")[i])));
+            QVERIFY2(lpOut > 0.5, "LPG LP mode should pass low-frequency DC signal");
+        }
+
+        // 2. CRUSH bit depth direction: bits=1.0 is 16-bit clean, bits=0.0 is 2-bit crushed.
+        {
+            auto crush = reg.moduleDefinition("crush")->createDsp(48000, kBlockSize);
+            crush->setParam("rate", 0.0);
+            crush->setParam("tone", 1.0);
+            crush->setParam("mix", 1.0);
+            crush->setParam("bits", 1.0);
+            std::vector<float> sine(kBlockSize);
+            for (int i = 0; i < kBlockSize; ++i)
+                sine[static_cast<size_t>(i)] = static_cast<float>(2.0 * std::sin(kTwoPi * 440.0 * i / 48000.0));
+            std::copy(sine.begin(), sine.end(), crush->inputBuffer("inL"));
+            crush->process();
+            double errClean = 0.0;
+            for (int i = 0; i < kBlockSize; ++i)
+                errClean += std::abs(crush->outputBuffer("outL")[i] - sine[static_cast<size_t>(i)]);
+
+            crush->reset();
+            crush->setParam("bits", 0.0);
+            std::copy(sine.begin(), sine.end(), crush->inputBuffer("inL"));
+            crush->process();
+            double errCrushed = 0.0;
+            for (int i = 0; i < kBlockSize; ++i)
+                errCrushed += std::abs(crush->outputBuffer("outL")[i] - sine[static_cast<size_t>(i)]);
+            QVERIFY2(errCrushed > errClean * 10.0, "CRUSH bits=0 must quantize far more than bits=1");
+        }
+
+        // 3. BD9 zero-velocity silence + audible hit with 4x ADAA1.
+        {
+            auto bd9 = reg.moduleDefinition("bd9")->createDsp(48000, kBlockSize);
+            std::fill(bd9->inputBuffer("vel"), bd9->inputBuffer("vel") + kBlockSize, 0.0f);
+            bd9->inputBuffer("trig")[0] = 10.0f;
+            bd9->process();
+            double silentPk = 0.0;
+            for (int i = 0; i < kBlockSize; ++i)
+                silentPk = std::max(silentPk, std::abs(static_cast<double>(bd9->outputBuffer("out")[i])));
+            QVERIFY2(silentPk < 1e-4, "BD9 at 0V velocity must stay silent");
+
+            bd9->reset();
+            std::fill(bd9->inputBuffer("vel"), bd9->inputBuffer("vel") + kBlockSize, 10.0f);
+            bd9->inputBuffer("trig")[0] = 10.0f;
+            bd9->process();
+            double hitPk = 0.0;
+            for (int i = 0; i < kBlockSize; ++i)
+                hitPk = std::max(hitPk, std::abs(static_cast<double>(bd9->outputBuffer("out")[i])));
+            QVERIFY2(hitPk > 1.0 && hitPk <= 5.001, "BD9 at 10V velocity must punch within +-5V");
+        }
+
+        // 4. VOCODER dry path is modulator (NOT carrier) when mix=0.
+        {
+            auto voc = reg.moduleDefinition("vocoder")->createDsp(48000, kBlockSize);
+            voc->setParam("mix", 0.0);
+            std::fill(voc->inputBuffer("modulator"), voc->inputBuffer("modulator") + kBlockSize, 2.5f);
+            std::fill(voc->inputBuffer("carrier"), voc->inputBuffer("carrier") + kBlockSize, -4.0f);
+            voc->process();
+            QVERIFY2(voc->outputBuffer("out")[kBlockSize - 1] > 2.0f,
+                     "VOCODER dry signal (mix=0) must output modulator, not carrier");
+        }
+
+        // 5. SHIMMER 8-line FDN + GRANULITA 32-grain Freeverb produce clean finite stereo tails.
+        {
+            auto shim = reg.moduleDefinition("shimmer")->createDsp(48000, kBlockSize);
+            shim->setParam("mix", 1.0);
+            shim->setParam("shimmer", 0.6);
+            shim->setParam("preDelay", 0.0);
+            for (int b = 0; b < 24; ++b) {
+                std::fill(shim->inputBuffer("inL"), shim->inputBuffer("inL") + kBlockSize, b < 2 ? 4.0f : 0.0f);
+                shim->process();
+            }
+            double tail = 0.0;
+            for (int i = 0; i < kBlockSize; ++i) {
+                QVERIFY(std::isfinite(shim->outputBuffer("outL")[i]));
+                QVERIFY(std::isfinite(shim->outputBuffer("outR")[i]));
+                tail = std::max(tail, std::abs(static_cast<double>(shim->outputBuffer("outL")[i])));
+            }
+            QVERIFY2(tail > 0.01, "SHIMMER 8-line FDN must sustain stereo tail");
+
+            auto gran = reg.moduleDefinition("granulita")->createDsp(48000, kBlockSize);
+            gran->setParam("blend", 1.0);
+            gran->setParam("verb", 0.65);
+            gran->setParam("count", 0.5);
+            gran->setParam("length", 0.15);
+            for (int b = 0; b < 24; ++b) {
+                for (int i = 0; i < kBlockSize; ++i)
+                    gran->inputBuffer("inL")[i] = static_cast<float>(3.0 * std::sin(kTwoPi * 330.0 * (b * kBlockSize + i) / 48000.0));
+                gran->process();
+            }
+            double gPk = 0.0;
+            for (int i = 0; i < kBlockSize; ++i) {
+                QVERIFY(std::isfinite(gran->outputBuffer("outL")[i]));
+                gPk = std::max(gPk, std::abs(static_cast<double>(gran->outputBuffer("outL")[i])));
+            }
+            QVERIFY2(gPk > 0.05, "GRANULITA 32-grain + Freeverb must produce granular cloud");
+        }
+    }
 };
 
 QTEST_MAIN(EurorackTests)
