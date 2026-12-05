@@ -10,6 +10,8 @@ Item {
     property var ghostJackItems: ({})
     property bool moduleDragActive: false
     property int layoutRevision: 0
+    property int internalRevision: 0
+    readonly property int effectiveRevision: layoutRevision + internalRevision
     property bool dimmed: false
     property string pendingKey: ""
     property string detachedCableId: ""
@@ -26,13 +28,15 @@ Item {
     property color c4: theme.colors.yellow || "#fdcb6e"
     property color c5: theme.colors.blue || "#6c5ce7"
 
-    // No-op compatibility method for callers expecting Canvas.requestPaint()
+    // Never mutate the bound layoutRevision property; bump internalRevision instead.
     function requestPaint() {
-        layoutRevision += 1
+        internalRevision += 1
     }
 
-    onWidthChanged: layoutRevision += 1
-    onHeightChanged: layoutRevision += 1
+    onCablesChanged: internalRevision += 1
+    onWidthChanged: internalRevision += 1
+    onHeightChanged: internalRevision += 1
+    onModuleDragActiveChanged: internalRevision += 1
 
     function cableColor(idx) {
         const palette = [c0, c1, c2, c3, c4, c5]
@@ -52,19 +56,22 @@ Item {
     }
 
     Repeater {
+        id: cableRepeater
+        objectName: "cableRepeater"
         model: overlay.cables
 
         delegate: Shape {
             id: cableShape
             required property var modelData
+            objectName: "cable-" + modelData.fromModule + "-" + modelData.fromPort + "-" + modelData.toModule + "-" + modelData.toPort
             anchors.fill: parent
             preferredRendererType: Shape.CurveRenderer
             antialiasing: true
             opacity: overlay.dimmed ? 0.32 : 1.0
 
             readonly property bool isDetached: overlay.detachedCableId !== "" && modelData.id === overlay.detachedCableId
-            readonly property var p1: overlay.jackCenter("out:" + modelData.fromModule + "." + modelData.fromPort, overlay.layoutRevision)
-            readonly property var p2: overlay.jackCenter("in:" + modelData.toModule + "." + modelData.toPort, overlay.layoutRevision)
+            readonly property var p1: overlay.jackCenter("out:" + modelData.fromModule + "." + modelData.fromPort, overlay.effectiveRevision)
+            readonly property var p2: overlay.jackCenter("in:" + modelData.toModule + "." + modelData.toPort, overlay.effectiveRevision)
             readonly property bool valid: !isDetached && p1 !== null && p2 !== null
             readonly property real x1: valid ? p1.x : 0
             readonly property real y1: valid ? p1.y : 0
@@ -166,7 +173,7 @@ Item {
         anchors.fill: parent
         preferredRendererType: Shape.CurveRenderer
         antialiasing: true
-        readonly property var startPt: overlay.pendingKey !== "" ? overlay.jackCenter(overlay.pendingKey, overlay.layoutRevision) : null
+        readonly property var startPt: overlay.pendingKey !== "" ? overlay.jackCenter(overlay.pendingKey, overlay.effectiveRevision) : null
         readonly property bool active: overlay.pendingKey !== "" && overlay.pointerActive && startPt !== null
         readonly property real x1: active ? startPt.x : 0
         readonly property real y1: active ? startPt.y : 0

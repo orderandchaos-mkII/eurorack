@@ -512,7 +512,9 @@ ApplicationWindow {
         target: backend
         function onRackChanged() {
             win.jackLayoutRevision += 1
+            Qt.callLater(function() { win.jackLayoutRevision += 1 })
             repositionTimer.restart()
+            jackSyncTimer.restart()
         }
         function onPatchCodeChanged() {
             if (!win.codeDrawerOpen)
@@ -1108,7 +1110,11 @@ ApplicationWindow {
                                                         midiMappedParams: win.midiMappedParamSet()
 
                                                         onSelectRequested: function(id, sh, ct) { backend.selectModule(id, sh, ct) }
-                                                        onRemoveRequested: function(id) { backend.removeModule(id) }
+                                                        onRemoveRequested: function(id) {
+                                                            if (win.pendingModuleId === id)
+                                                                win.cancelPendingCable()
+                                                            backend.removeModule(id)
+                                                        }
                                                         onModuleDragStarted: function(md, item, gx, gy, cx, cy) { win.beginModuleDrag(md, item, gx, gy, cx, cy) }
                                                         onModuleDragMoved: function(item, cx, cy) { win.updateModuleDrag(item, cx, cy) }
                                                         onModuleDragEnded: function() { win.finishModuleDrag() }

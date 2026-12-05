@@ -1988,6 +1988,83 @@ private slots:
         }
         QVERIFY(sawIntroduction);
     }
+
+    void deletingModuleRemovesItsCablesAndReadjustsRemainingCables() {
+        QTemporaryDir empty;
+        Theme theme(empty.path(), nullptr, QStringLiteral("/nonexistent/hyprctl"));
+        Backend backend(nullptr, false);
+
+        Translator translator(empty.path(), QStringLiteral("en"));
+        QCoreApplication::installTranslator(&translator);
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QStringList warnings;
+        connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError> &errs) {
+            for (const QQmlError &e : errs)
+                warnings << e.toString();
+        });
+        engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+        window->resize(1440, 900);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTest::qWait(160);
+
+        // Default Sequenced Voice patch has 7 modules and 9 cables.
+        QCOMPARE(backend.moduleCount(), 7);
+        QCOMPARE(backend.cableCount(), 9);
+
+        QQuickItem *vcaOutCable = item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"));
+        QVERIFY(vcaOutCable);
+        const double x1Before = vcaOutCable->property("x1").toDouble();
+        const double x2Before = vcaOutCable->property("x2").toDouble();
+        QVERIFY(x1Before > 100.0);
+        QVERIFY(x2Before > x1Before);
+
+        // Delete clk_1 (2HP = 40px, has 1 attached cable clk_1.clock -> seq_1.clock).
+        QVERIFY(backend.removeModule(QStringLiteral("clk_1")));
+        QCOMPARE(backend.moduleCount(), 6);
+        QCOMPARE(backend.cableCount(), 8);
+        QTest::qWait(160);
+
+        // Attached cable to clk_1 must be gone from CableOverlay.
+        QVERIFY(item(window->contentItem(), QStringLiteral("cable-clk_1-clock-seq_1-clock")) == nullptr);
+
+        // Surviving cable vca_1.ch1Out -> out_1.L must have shifted left by clk_1's width (40px)!
+        vcaOutCable = item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"));
+        QVERIFY(vcaOutCable);
+        const double x1AfterClk = vcaOutCable->property("x1").toDouble();
+        const double x2AfterClk = vcaOutCable->property("x2").toDouble();
+        QVERIFY2(std::abs((x1Before - x1AfterClk) - 40.0) < 2.0,
+                 qPrintable(QStringLiteral("Expected x1 shift -40px, got %1 -> %2").arg(x1Before).arg(x1AfterClk)));
+        QVERIFY2(std::abs((x2Before - x2AfterClk) - 40.0) < 2.0,
+                 qPrintable(QStringLiteral("Expected x2 shift -40px, got %1 -> %2").arg(x2Before).arg(x2AfterClk)));
+
+        // Delete vco_1 (3HP = 60px, has 2 attached cables).
+        QVERIFY(backend.removeModule(QStringLiteral("vco_1")));
+        QCOMPARE(backend.moduleCount(), 5);
+        QCOMPARE(backend.cableCount(), 6);
+        QTest::qWait(160);
+
+        QVERIFY(item(window->contentItem(), QStringLiteral("cable-seq_1-cv-vco_1-vOct")) == nullptr);
+        QVERIFY(item(window->contentItem(), QStringLiteral("cable-vco_1-ramp-vcf_1-audio")) == nullptr);
+
+        vcaOutCable = item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"));
+        QVERIFY(vcaOutCable);
+        const double x1AfterVco = vcaOutCable->property("x1").toDouble();
+        const double x2AfterVco = vcaOutCable->property("x2").toDouble();
+        QVERIFY2(std::abs((x1AfterClk - x1AfterVco) - 60.0) < 2.0,
+                 qPrintable(QStringLiteral("Expected x1 shift -60px, got %1 -> %2").arg(x1AfterClk).arg(x1AfterVco)));
+        QVERIFY2(std::abs((x2AfterClk - x2AfterVco) - 60.0) < 2.0,
+                 qPrintable(QStringLiteral("Expected x2 shift -60px, got %1 -> %2").arg(x2AfterClk).arg(x2AfterVco)));
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 };
 
 QTEST_MAIN(EurorackTests)

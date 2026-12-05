@@ -1196,6 +1196,15 @@ bool Backend::removeModule(const QString &moduleId) {
     next.cables.removeIf([&](const eurorack::CableConnection &c) {
         return c.fromModule == moduleId || c.toModule == moduleId;
     });
+    bool midiChangedFlag = false;
+    for (auto it = next.midiMappings.begin(); it != next.midiMappings.end();) {
+        if (it.value().moduleId == moduleId) {
+            it = next.midiMappings.erase(it);
+            midiChangedFlag = true;
+        } else {
+            ++it;
+        }
+    }
     normalizeRowIndices(next);
 
     QString err;
@@ -1217,6 +1226,8 @@ bool Backend::removeModule(const QString &moduleId) {
     pushHistorySnapshot();
     emit rackChanged();
     emit paramsChanged();
+    if (midiChangedFlag)
+        emit midiChanged();
     updateDirtyState();
     return true;
 }
