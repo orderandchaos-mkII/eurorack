@@ -294,6 +294,59 @@ QSGGeometryNode *uploadVertices(QSGNode *oldNode, const VertList &verts) {
     return node;
 }
 
+// Qt Scene Graph's batcher uses 16-bit indices (65,535 max vertices per QSGGeometryNode).
+// Splitting large meshes (e.g., 40-600 patch cables) into chunks of <= 45,000 vertices
+// (exact multiple of 3 for DrawTriangles) ensures every single cable renders on all GPUs.
+QSGNode *uploadChunkedVertices(QSGNode *oldRoot, const VertList &verts) {
+    constexpr int kMaxVertsPerChunk = 45000; // multiple of 3, safely < 65535
+    QSGNode *root = oldRoot;
+    if (!root)
+        root = new QSGNode();
+
+    const int total = static_cast<int>(verts.size());
+    const int neededChunks = total > 0 ? (total + kMaxVertsPerChunk - 1) / kMaxVertsPerChunk : 0;
+
+    // Update or create chunks
+    QSGNode *child = root->firstChild();
+    for (int ci = 0; ci < neededChunks; ++ci) {
+        const int begin = ci * kMaxVertsPerChunk;
+        const int count = std::min(kMaxVertsPerChunk, total - begin);
+
+        auto *geoNode = static_cast<QSGGeometryNode *>(child);
+        if (!geoNode) {
+            geoNode = new QSGGeometryNode();
+            auto *geom = new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), count);
+            geom->setDrawingMode(QSGGeometry::DrawTriangles);
+            geoNode->setGeometry(geom);
+            geoNode->setFlag(QSGNode::OwnsGeometry);
+
+            auto *mat = new QSGVertexColorMaterial();
+            mat->setFlag(QSGMaterial::Blending, true);
+            geoNode->setMaterial(mat);
+            geoNode->setFlag(QSGNode::OwnsMaterial);
+            root->appendChildNode(geoNode);
+        }
+
+        QSGGeometry *geom = geoNode->geometry();
+        if (geom->vertexCount() != count)
+            geom->allocate(count);
+        std::copy(verts.begin() + begin, verts.begin() + begin + count,
+                  geom->vertexDataAsColoredPoint2D());
+        geoNode->markDirty(QSGNode::DirtyGeometry);
+        child = geoNode->nextSibling();
+    }
+
+    // Remove surplus chunks from previous larger racks
+    while (child) {
+        QSGNode *next = child->nextSibling();
+        root->removeChildNode(child);
+        delete child;
+        child = next;
+    }
+
+    return root;
+}
+
 } // namespace
 
 void registerRackQmlTypes() {
@@ -489,7 +542,7 @@ QSGNode *RackDialItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) 
         appendRing(verts, dotCx, dotCy, 2.5f, 0.8f, m_backgroundColor, 12, 0.5f);
     }
 
-    return uploadVertices(oldNode, verts);
+    return uploadChunkedVertices(oldNode, verts);
 }
 
 // ============================================================================
@@ -565,7 +618,7 @@ QSGNode *RackJackItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) 
     const float rBore = std::max(2.0f, rSleeve * 0.48f);
     appendFilledCircle(verts, cx, cy, rBore, m_foregroundColor, 16, 0.55f);
 
-    return uploadVertices(oldNode, verts);
+    return uploadChunkedVertices(oldNode, verts);
 }
 
 // ============================================================================
@@ -864,10 +917,10 @@ QSGNode *CableOverlayItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData
     VertList verts;
     const int cableCount = static_cast<int>(m_resolved.size());
     if (cableCount == 0 && !m_previewValid)
-        return uploadVertices(oldNode, verts);
+        return uploadChunkedVertices(oldNode, verts);
 
-    constexpr int kSegs = 22;
-    verts.reserve(static_cast<size_t>(cableCount) * 1600 + (m_previewValid ? 1200 : 0));
+    constexpr int kSegs = 18;
+    verts.reserve(static_cast<size_t>(cableCount) * 1400 + (m_previewValid ? 1200 : 0));
 
     Vec2 curvePts[kSegs + 1];
     const float alpha = static_cast<float>(m_cableOpacity);
@@ -889,23 +942,23 @@ QSGNode *CableOverlayItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData
         QColor bodyCol = c.color;
         bodyCol.setAlphaF(bodyCol.alphaF() * alpha);
 
-        // 1. Soft drop shadow
+        // 1. Soft drop shadow (plug collars cap the endpoints cleanly)
         sampleCubicBezier(x1, y1 + 2.2f, x1, y1 + sag + 3.2f, x2, y2 + sag + 3.2f, x2, y2 + 2.2f, kSegs, curvePts);
-        appendPolylineRibbon(verts, curvePts, kSegs + 1, 5.4f, shadowCol, true, 0.9f);
+        appendPolylineRibbon(verts, curvePts, kSegs + 1, 5.4f, shadowCol, false, 0.9f);
 
         // 2. Silicone patch cable body
         sampleCubicBezier(x1, y1, x1, y1 + sag, x2, y2 + sag, x2, y2, kSegs, curvePts);
-        appendPolylineRibbon(verts, curvePts, kSegs + 1, 3.8f, bodyCol, true, 0.7f);
+        appendPolylineRibbon(verts, curvePts, kSegs + 1, 3.8f, bodyCol, false, 0.7f);
 
         // 3. Subtle specular jacket highlight
         sampleCubicBezier(x1, y1 - 0.8f, x1, y1 + sag - 0.9f, x2, y2 + sag - 0.9f, x2, y2 - 0.8f, kSegs, curvePts);
         appendPolylineRibbon(verts, curvePts, kSegs + 1, 1.0f, specCol, false, 0.55f);
 
         // 4. Output & input plug collars
-        appendFilledCircle(verts, x1, y1, 4.0f, bodyCol, 14, 0.6f);
-        appendRing(verts, x1, y1, 4.0f, 0.9f, collarBorder, 14, 0.55f);
-        appendFilledCircle(verts, x2, y2, 4.0f, bodyCol, 14, 0.6f);
-        appendRing(verts, x2, y2, 4.0f, 0.9f, collarBorder, 14, 0.55f);
+        appendFilledCircle(verts, x1, y1, 4.0f, bodyCol, 12, 0.6f);
+        appendRing(verts, x1, y1, 4.0f, 0.9f, collarBorder, 12, 0.55f);
+        appendFilledCircle(verts, x2, y2, 4.0f, bodyCol, 12, 0.6f);
+        appendRing(verts, x2, y2, 4.0f, 0.9f, collarBorder, 12, 0.55f);
     }
 
     // Active drag / click-to-patch dashed preview cable (always full opacity)
@@ -954,7 +1007,7 @@ QSGNode *CableOverlayItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData
         appendRing(verts, x1, y1, 4.0f, 0.9f, prevBorder, 14, 0.55f);
     }
 
-    return uploadVertices(oldNode, verts);
+    return uploadChunkedVertices(oldNode, verts);
 }
 
 } // namespace eurorack

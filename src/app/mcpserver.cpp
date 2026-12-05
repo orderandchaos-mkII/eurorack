@@ -8,9 +8,11 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QLocalSocket>
 #include <QPointer>
+#include <QThread>
 #include <QUuid>
 
 #include <algorithm>
@@ -231,6 +233,95 @@ QJsonArray McpServer::toolSchemas() const {
         QStringLiteral("Add, resize (hp 1-84 or 0/'fill'), restyle (contour/grid/flat), or remove a spacer panel."),
         schemaObj(spProps, {QStringLiteral("expectedRevision"), QStringLiteral("action")})));
 
+    QJsonObject newRackProps;
+    newRackProps.insert(QStringLiteral("rows"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    newRackProps.insert(QStringLiteral("patchName"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    tools.append(makeTool(
+        QStringLiteral("new_rack"),
+        QStringLiteral("Clear the rack to a fresh workspace with 1-16 rows (default 2) and optional patchName."),
+        schemaObj(newRackProps)));
+
+    QJsonObject playProps;
+    playProps.insert(QStringLiteral("playing"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}});
+    playProps.insert(QStringLiteral("reset"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}});
+    tools.append(makeTool(
+        QStringLiteral("set_playback"),
+        QStringLiteral("Start or stop live audio playback, optionally resetting all module phases/sequencers."),
+        schemaObj(playProps, {QStringLiteral("playing")})));
+
+    QJsonObject addModProps;
+    addModProps.insert(QStringLiteral("expectedRevision"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    addModProps.insert(QStringLiteral("typeId"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    addModProps.insert(QStringLiteral("row"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    addModProps.insert(QStringLiteral("params"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}});
+    addModProps.insert(QStringLiteral("stateParams"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}});
+    tools.append(makeTool(
+        QStringLiteral("add_module"),
+        QStringLiteral("Add a module live to the rack (auto-placed or to a specific row 1-16) and optionally initialize numeric params and stateParams."),
+        schemaObj(addModProps, {QStringLiteral("typeId")})));
+
+    QJsonObject remModProps;
+    remModProps.insert(QStringLiteral("expectedRevision"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    remModProps.insert(QStringLiteral("moduleId"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    tools.append(makeTool(
+        QStringLiteral("remove_module"),
+        QStringLiteral("Remove a module (and its attached cables) live from the rack."),
+        schemaObj(remModProps, {QStringLiteral("moduleId")})));
+
+    QJsonObject connProps;
+    connProps.insert(QStringLiteral("expectedRevision"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    connProps.insert(QStringLiteral("fromModule"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    connProps.insert(QStringLiteral("fromPort"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    connProps.insert(QStringLiteral("toModule"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    connProps.insert(QStringLiteral("toPort"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    tools.append(makeTool(
+        QStringLiteral("connect_cable"),
+        QStringLiteral("Patch a live cable from an output jack (fromModule.fromPort) to an input jack (toModule.toPort)."),
+        schemaObj(connProps, {QStringLiteral("fromModule"), QStringLiteral("fromPort"),
+                              QStringLiteral("toModule"), QStringLiteral("toPort")})));
+
+    QJsonObject discProps;
+    discProps.insert(QStringLiteral("expectedRevision"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    discProps.insert(QStringLiteral("toModule"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    discProps.insert(QStringLiteral("toPort"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    tools.append(makeTool(
+        QStringLiteral("disconnect_cable"),
+        QStringLiteral("Unplug the cable connected to an input jack (toModule.toPort)."),
+        schemaObj(discProps, {QStringLiteral("toModule"), QStringLiteral("toPort")})));
+
+    QJsonObject probeProps;
+    probeProps.insert(QStringLiteral("moduleId"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    probeProps.insert(QStringLiteral("portId"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    probeProps.insert(QStringLiteral("isOutput"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}});
+    probeProps.insert(QStringLiteral("samples"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    tools.append(makeTool(
+        QStringLiteral("probe_socket"),
+        QStringLiteral("Measure real-time voltage statistics (currentV, minV, maxV, rmsV, dcOffsetV, nonFiniteCount) on any live input or output jack."),
+        schemaObj(probeProps, {QStringLiteral("moduleId"), QStringLiteral("portId"), QStringLiteral("isOutput")})));
+
+    QJsonObject saveProps;
+    saveProps.insert(QStringLiteral("filePath"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    saveProps.insert(QStringLiteral("patchName"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    tools.append(makeTool(
+        QStringLiteral("save_patch"),
+        QStringLiteral("Save the current live rack as a canonical v3 JSON patch file (creating parent directories if needed)."),
+        schemaObj(saveProps, {QStringLiteral("filePath")})));
+
+    QJsonObject loadProps;
+    loadProps.insert(QStringLiteral("filePath"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    tools.append(makeTool(
+        QStringLiteral("load_patch"),
+        QStringLiteral("Load an existing canonical v3 JSON patch file onto the live rack."),
+        schemaObj(loadProps, {QStringLiteral("filePath")})));
+
+    QJsonObject inspProps;
+    inspProps.insert(QStringLiteral("durationSeconds"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}});
+    inspProps.insert(QStringLiteral("windows"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    tools.append(makeTool(
+        QStringLiteral("inspect_modules"),
+        QStringLiteral("Run a thorough multi-window playthrough (1-30s across 1-6 consecutive windows) inspecting EVERY connected module output port (minV, maxV, rmsV, peakToPeakV, dcV, nonFiniteCount, activeWindows) plus per-window stereo mastering metrics and dead/stuck port lists."),
+        schemaObj(inspProps)));
+
     return tools;
 }
 
@@ -342,6 +433,26 @@ QJsonObject McpServer::callTool(const QString &name, const QJsonObject &args, bo
         return toolEditGateVelocity(args, isError);
     if (name == QStringLiteral("edit_spacer"))
         return toolEditSpacer(args, isError);
+    if (name == QStringLiteral("new_rack"))
+        return toolNewRack(args, isError);
+    if (name == QStringLiteral("set_playback"))
+        return toolSetPlayback(args, isError);
+    if (name == QStringLiteral("add_module"))
+        return toolAddModule(args, isError);
+    if (name == QStringLiteral("remove_module"))
+        return toolRemoveModule(args, isError);
+    if (name == QStringLiteral("connect_cable"))
+        return toolConnectCable(args, isError);
+    if (name == QStringLiteral("disconnect_cable"))
+        return toolDisconnectCable(args, isError);
+    if (name == QStringLiteral("probe_socket"))
+        return toolProbeSocket(args, isError);
+    if (name == QStringLiteral("save_patch"))
+        return toolSavePatch(args, isError);
+    if (name == QStringLiteral("load_patch"))
+        return toolLoadPatch(args, isError);
+    if (name == QStringLiteral("inspect_modules"))
+        return toolInspectModules(args, isError);
 
     *isError = true;
     return errorPayload(QStringLiteral("unknown-tool"), QStringLiteral("Unknown tool: %1").arg(name));
@@ -796,6 +907,368 @@ QJsonObject McpServer::toolEditSpacer(const QJsonObject &args, bool *isError) {
         return errorPayload(QStringLiteral("spacer_error"), res.value(QStringLiteral("error")).toString());
     }
     return QJsonObject::fromVariantMap(res);
+}
+
+QJsonObject McpServer::toolNewRack(const QJsonObject &args, bool *isError) {
+    Q_UNUSED(isError);
+    const int desiredRows = std::clamp(args.value(QStringLiteral("rows")).toInt(2), 1, eurorack::kMaxRackRows);
+    const QString patchName = args.value(QStringLiteral("patchName")).toString().trimmed();
+
+    m_activeSweeps.clear();
+    m_perfTimer.stop();
+    m_backend->newRack();
+    while (m_backend->rowCount() < desiredRows)
+        m_backend->addRackRow();
+    while (m_backend->rowCount() > desiredRows)
+        m_backend->removeRackRow();
+    if (!patchName.isEmpty())
+        m_backend->setPatchName(patchName);
+
+    QJsonArray rows;
+    for (int r = 1; r <= m_backend->rowCount(); ++r) {
+        const int used = m_backend->rowUsedHp(r);
+        rows.append(QJsonObject{
+            {QStringLiteral("row"), r},
+            {QStringLiteral("usedHP"), used},
+            {QStringLiteral("freeHP"), std::max(0, eurorack::kMaxHpPerRow - used)}
+        });
+    }
+    return QJsonObject{
+        {QStringLiteral("revision"), m_backend->rackRevision()},
+        {QStringLiteral("rowCount"), m_backend->rowCount()},
+        {QStringLiteral("patchName"), m_backend->patchName()},
+        {QStringLiteral("rows"), rows}
+    };
+}
+
+QJsonObject McpServer::toolSetPlayback(const QJsonObject &args, bool *isError) {
+    const bool wantPlaying = args.value(QStringLiteral("playing")).toBool(false);
+    const bool doReset = args.value(QStringLiteral("reset")).toBool(false);
+    if (doReset)
+        m_backend->resetRack();
+
+    if (wantPlaying) {
+        if (!m_backend->playing()) {
+            if (!m_backend->startAudio()) {
+                *isError = true;
+                return errorPayload(QStringLiteral("audio-start-failed"),
+                                    m_backend->errorMessage().isEmpty()
+                                        ? QStringLiteral("Failed to start audio playback.")
+                                        : m_backend->errorMessage());
+            }
+        }
+    } else if (m_backend->playing()) {
+        m_backend->stopAudio();
+    }
+
+    return QJsonObject{
+        {QStringLiteral("playing"), m_backend->playing()},
+        {QStringLiteral("sampleRate"), m_backend->sampleRate()},
+        {QStringLiteral("audioBackend"), m_backend->audioBackendName()},
+        {QStringLiteral("renderLoadPercent"), m_backend->renderLoadPercent()},
+        {QStringLiteral("xrunCount"), m_backend->xrunCount()},
+        {QStringLiteral("revision"), m_backend->rackRevision()}
+    };
+}
+
+QJsonObject McpServer::toolAddModule(const QJsonObject &args, bool *isError) {
+    const int expectedRev = args.value(QStringLiteral("expectedRevision")).toInt(-1);
+    if (expectedRev >= 0 && expectedRev != m_backend->rackRevision()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("rack-changed"),
+                            QStringLiteral("Expected revision %1, current revision is %2.")
+                                .arg(expectedRev).arg(m_backend->rackRevision()));
+    }
+    const QString typeId = args.value(QStringLiteral("typeId")).toString().trimmed();
+    const int row = args.value(QStringLiteral("row")).toInt(0);
+    if (typeId.isEmpty()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("invalid-input"), QStringLiteral("typeId is required."));
+    }
+
+    const QString modId = m_backend->addModule(typeId, row);
+    if (modId.isEmpty()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("add-failed"),
+                            m_backend->errorMessage().isEmpty()
+                                ? QStringLiteral("Could not add module type: %1").arg(typeId)
+                                : m_backend->errorMessage());
+    }
+
+    bool mutatedParams = false;
+    const QJsonObject paramsObj = args.value(QStringLiteral("params")).toObject();
+    for (auto it = paramsObj.begin(); it != paramsObj.end(); ++it) {
+        if (!it.value().isDouble())
+            continue;
+        if (!m_backend->setModuleParam(modId, it.key(), it.value().toDouble(), false)) {
+            *isError = true;
+            return errorPayload(QStringLiteral("invalid-param"),
+                                QStringLiteral("Failed setting %1.%2: %3")
+                                    .arg(modId, it.key(), m_backend->errorMessage()));
+        }
+        mutatedParams = true;
+    }
+    const QJsonObject stateObj = args.value(QStringLiteral("stateParams")).toObject();
+    for (auto it = stateObj.begin(); it != stateObj.end(); ++it) {
+        if (!m_backend->setModuleStateParam(modId, it.key(), it.value().toVariant(), false)) {
+            *isError = true;
+            return errorPayload(QStringLiteral("invalid-state"),
+                                QStringLiteral("Failed setting state %1.%2: %3")
+                                    .arg(modId, it.key(), m_backend->errorMessage()));
+        }
+        mutatedParams = true;
+    }
+    if (mutatedParams)
+        m_backend->commitHistory();
+
+    int placedRow = 1;
+    for (const eurorack::ModulePlacement &m : m_backend->topology().modules) {
+        if (m.id == modId) {
+            placedRow = m.row;
+            break;
+        }
+    }
+    const int usedHp = m_backend->rowUsedHp(placedRow);
+    return QJsonObject{
+        {QStringLiteral("moduleId"), modId},
+        {QStringLiteral("typeId"), typeId},
+        {QStringLiteral("row"), placedRow},
+        {QStringLiteral("rowUsedHP"), usedHp},
+        {QStringLiteral("rowFreeHP"), std::max(0, eurorack::kMaxHpPerRow - usedHp)},
+        {QStringLiteral("revision"), m_backend->rackRevision()}
+    };
+}
+
+QJsonObject McpServer::toolRemoveModule(const QJsonObject &args, bool *isError) {
+    const int expectedRev = args.value(QStringLiteral("expectedRevision")).toInt(-1);
+    if (expectedRev >= 0 && expectedRev != m_backend->rackRevision()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("rack-changed"),
+                            QStringLiteral("Expected revision %1, current revision is %2.")
+                                .arg(expectedRev).arg(m_backend->rackRevision()));
+    }
+    const QString modId = args.value(QStringLiteral("moduleId")).toString().trimmed();
+    if (modId.isEmpty() || !m_backend->removeModule(modId)) {
+        *isError = true;
+        return errorPayload(QStringLiteral("remove-failed"),
+                            m_backend->errorMessage().isEmpty()
+                                ? QStringLiteral("Module \"%1\" not found.").arg(modId)
+                                : m_backend->errorMessage());
+    }
+    return QJsonObject{
+        {QStringLiteral("removed"), true},
+        {QStringLiteral("moduleId"), modId},
+        {QStringLiteral("moduleCount"), m_backend->moduleCount()},
+        {QStringLiteral("revision"), m_backend->rackRevision()}
+    };
+}
+
+QJsonObject McpServer::toolConnectCable(const QJsonObject &args, bool *isError) {
+    const int expectedRev = args.value(QStringLiteral("expectedRevision")).toInt(-1);
+    if (expectedRev >= 0 && expectedRev != m_backend->rackRevision()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("rack-changed"),
+                            QStringLiteral("Expected revision %1, current revision is %2.")
+                                .arg(expectedRev).arg(m_backend->rackRevision()));
+    }
+    const QString fromMod = args.value(QStringLiteral("fromModule")).toString().trimmed();
+    const QString fromPort = args.value(QStringLiteral("fromPort")).toString().trimmed();
+    const QString toMod = args.value(QStringLiteral("toModule")).toString().trimmed();
+    const QString toPort = args.value(QStringLiteral("toPort")).toString().trimmed();
+    if (fromMod.isEmpty() || fromPort.isEmpty() || toMod.isEmpty() || toPort.isEmpty()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("invalid-input"),
+                            QStringLiteral("fromModule, fromPort, toModule, and toPort are required."));
+    }
+    if (!m_backend->connectCable(fromMod, fromPort, toMod, toPort)) {
+        *isError = true;
+        return errorPayload(QStringLiteral("connect-failed"),
+                            m_backend->errorMessage().isEmpty()
+                                ? QStringLiteral("Could not connect %1.%2 -> %3.%4.")
+                                      .arg(fromMod, fromPort, toMod, toPort)
+                                : m_backend->errorMessage());
+    }
+    return QJsonObject{
+        {QStringLiteral("connected"), true},
+        {QStringLiteral("fromModule"), fromMod},
+        {QStringLiteral("fromPort"), fromPort},
+        {QStringLiteral("toModule"), toMod},
+        {QStringLiteral("toPort"), toPort},
+        {QStringLiteral("cableCount"), m_backend->cableCount()},
+        {QStringLiteral("revision"), m_backend->rackRevision()}
+    };
+}
+
+QJsonObject McpServer::toolDisconnectCable(const QJsonObject &args, bool *isError) {
+    const int expectedRev = args.value(QStringLiteral("expectedRevision")).toInt(-1);
+    if (expectedRev >= 0 && expectedRev != m_backend->rackRevision()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("rack-changed"),
+                            QStringLiteral("Expected revision %1, current revision is %2.")
+                                .arg(expectedRev).arg(m_backend->rackRevision()));
+    }
+    const QString toMod = args.value(QStringLiteral("toModule")).toString().trimmed();
+    const QString toPort = args.value(QStringLiteral("toPort")).toString().trimmed();
+    if (toMod.isEmpty() || toPort.isEmpty() || !m_backend->disconnectCable(toMod, toPort)) {
+        *isError = true;
+        return errorPayload(QStringLiteral("disconnect-failed"),
+                            QStringLiteral("No cable connected to %1.%2.").arg(toMod, toPort));
+    }
+    return QJsonObject{
+        {QStringLiteral("disconnected"), true},
+        {QStringLiteral("toModule"), toMod},
+        {QStringLiteral("toPort"), toPort},
+        {QStringLiteral("cableCount"), m_backend->cableCount()},
+        {QStringLiteral("revision"), m_backend->rackRevision()}
+    };
+}
+
+QJsonObject McpServer::toolProbeSocket(const QJsonObject &args, bool *isError) {
+    const QString modId = args.value(QStringLiteral("moduleId")).toString().trimmed();
+    const QString portId = args.value(QStringLiteral("portId")).toString().trimmed();
+    const bool isOutput = args.value(QStringLiteral("isOutput")).toBool(true);
+    const int sampleCount = std::clamp(args.value(QStringLiteral("samples")).toInt(1024), 128, 8192);
+
+    bool found = false;
+    for (const eurorack::ModulePlacement &m : m_backend->topology().modules) {
+        if (m.id == modId) {
+            found = true;
+            break;
+        }
+    }
+    if (!found || portId.isEmpty()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("unknown-socket"),
+                            QStringLiteral("Module \"%1\" or port \"%2\" not found.").arg(modId, portId));
+    }
+
+    // Highlight in UI footer + arm RT hover probe directly.
+    m_backend->setHoveredJack(modId, portId, isOutput);
+    m_backend->engine().setHoverProbe(modId, portId, isOutput);
+
+    eurorack::SocketProbeReading reading;
+    if (m_backend->playing()) {
+        QElapsedTimer waitTimer;
+        waitTimer.start();
+        while (waitTimer.elapsed() < 150) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            reading = m_backend->engine().hoverProbeReading();
+            if (reading.valid && reading.samples > 0)
+                break;
+            QThread::msleep(4);
+        }
+    } else {
+        std::vector<float> tmp(static_cast<size_t>(sampleCount) * 2, 0.0f);
+        m_backend->renderOfflineFrames(tmp.data(), sampleCount);
+        reading = m_backend->engine().hoverProbeReading();
+    }
+
+    return QJsonObject{
+        {QStringLiteral("moduleId"), modId},
+        {QStringLiteral("portId"), portId},
+        {QStringLiteral("isOutput"), isOutput},
+        {QStringLiteral("valid"), reading.valid},
+        {QStringLiteral("samples"), reading.samples},
+        {QStringLiteral("currentV"), reading.currentV},
+        {QStringLiteral("minV"), reading.minV},
+        {QStringLiteral("maxV"), reading.maxV},
+        {QStringLiteral("rmsV"), reading.rmsV},
+        {QStringLiteral("dcOffsetV"), reading.dcOffsetV},
+        {QStringLiteral("nonFiniteCount"), reading.nonFiniteCount},
+        {QStringLiteral("specText"), m_backend->socketProbeText()},
+        {QStringLiteral("revision"), m_backend->rackRevision()}
+    };
+}
+
+QJsonObject McpServer::toolSavePatch(const QJsonObject &args, bool *isError) {
+    QString path = args.value(QStringLiteral("filePath")).toString().trimmed();
+    const QString patchName = args.value(QStringLiteral("patchName")).toString().trimmed();
+    if (path.isEmpty()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("invalid-input"), QStringLiteral("filePath is required."));
+    }
+    if (path.startsWith(QStringLiteral("~/")))
+        path = QDir::homePath() + path.mid(1);
+    const QFileInfo fi(path);
+    const QString parentDir = fi.absolutePath();
+    if (!parentDir.isEmpty() && !QDir().mkpath(parentDir)) {
+        *isError = true;
+        return errorPayload(QStringLiteral("mkdir-failed"),
+                            QStringLiteral("Could not create directory: %1").arg(parentDir));
+    }
+    if (!m_backend->savePatchToFile(fi.absoluteFilePath())) {
+        *isError = true;
+        return errorPayload(QStringLiteral("save-failed"),
+                            m_backend->errorMessage().isEmpty()
+                                ? QStringLiteral("Failed saving patch to %1").arg(fi.absoluteFilePath())
+                                : m_backend->errorMessage());
+    }
+    if (!patchName.isEmpty())
+        m_backend->setPatchName(patchName);
+    m_backend->refreshPatchLibraries();
+    return QJsonObject{
+        {QStringLiteral("saved"), true},
+        {QStringLiteral("filePath"), m_backend->currentFilePath()},
+        {QStringLiteral("patchName"), m_backend->patchName()},
+        {QStringLiteral("revision"), m_backend->rackRevision()}
+    };
+}
+
+QJsonObject McpServer::toolLoadPatch(const QJsonObject &args, bool *isError) {
+    QString path = args.value(QStringLiteral("filePath")).toString().trimmed();
+    if (path.isEmpty()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("invalid-input"), QStringLiteral("filePath is required."));
+    }
+    if (path.startsWith(QStringLiteral("~/")))
+        path = QDir::homePath() + path.mid(1);
+    const QFileInfo fi(path);
+    if (!fi.exists() || !fi.isFile()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("not-found"), QStringLiteral("Patch file not found: %1").arg(path));
+    }
+    m_activeSweeps.clear();
+    m_perfTimer.stop();
+    if (!m_backend->loadPatchFromFile(fi.absoluteFilePath())) {
+        *isError = true;
+        return errorPayload(QStringLiteral("load-failed"),
+                            m_backend->errorMessage().isEmpty()
+                                ? QStringLiteral("Failed loading patch: %1").arg(fi.absoluteFilePath())
+                                : m_backend->errorMessage());
+    }
+    return QJsonObject{
+        {QStringLiteral("loaded"), true},
+        {QStringLiteral("filePath"), m_backend->currentFilePath()},
+        {QStringLiteral("patchName"), m_backend->patchName()},
+        {QStringLiteral("moduleCount"), m_backend->moduleCount()},
+        {QStringLiteral("cableCount"), m_backend->cableCount()},
+        {QStringLiteral("rowCount"), m_backend->rowCount()},
+        {QStringLiteral("revision"), m_backend->rackRevision()}
+    };
+}
+
+QJsonObject McpServer::toolInspectModules(const QJsonObject &args, bool *isError) {
+    const double dur = std::clamp(args.value(QStringLiteral("durationSeconds")).toDouble(12.0), 1.0, 30.0);
+    const int windows = std::clamp(args.value(QStringLiteral("windows")).toInt(3), 1, 6);
+    QJsonObject res = eurorack::RackEngine::inspectAllModules(
+        &m_backend->pluginRegistry(),
+        &m_backend->midiService(),
+        m_backend->topology(),
+        m_backend->sampleRate(),
+        dur,
+        windows);
+    if (res.contains(QStringLiteral("error"))) {
+        *isError = true;
+        return res;
+    }
+    res.insert(QStringLiteral("revision"), m_backend->rackRevision());
+    res.insert(QStringLiteral("playbackHealth"), QJsonObject{
+        {QStringLiteral("sampleRate"), m_backend->sampleRate()},
+        {QStringLiteral("audioBackend"), m_backend->audioBackendName()},
+        {QStringLiteral("renderLoadPercent"), m_backend->renderLoadPercent()},
+        {QStringLiteral("xrunCount"), m_backend->xrunCount()}
+    });
+    return res;
 }
 
 int McpServer::runStdioBridge(const QString &socketPath) {

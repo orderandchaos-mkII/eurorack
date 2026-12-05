@@ -710,6 +710,132 @@ private slots:
         });
         QVERIFY(!meas.value("report").toObject().value("silent").toBool());
         QVERIFY(backend.agentActivity().size() >= 7);
+
+        // 5. Real-user live-patching tools: new_rack, add_module, connect_cable, probe_socket,
+        //    disconnect_cable, remove_module, edit_spacer, save_patch
+        const QJsonObject nr = callTool(10, QStringLiteral("new_rack"), QJsonObject{
+            {QStringLiteral("rows"), 3},
+            {QStringLiteral("patchName"), QStringLiteral("Live Test")}
+        });
+        QCOMPARE(nr.value("rowCount").toInt(), 3);
+        QCOMPARE(backend.moduleCount(), 0);
+
+        const QJsonObject mVco = callTool(11, QStringLiteral("add_module"), QJsonObject{
+            {QStringLiteral("typeId"), QStringLiteral("vco")},
+            {QStringLiteral("row"), 1},
+            {QStringLiteral("params"), QJsonObject{{QStringLiteral("coarse"), 0.5}}}
+        });
+        const QString vcoId = mVco.value("moduleId").toString();
+        QVERIFY(!vcoId.isEmpty());
+
+        const QJsonObject mOut = callTool(12, QStringLiteral("add_module"), QJsonObject{
+            {QStringLiteral("typeId"), QStringLiteral("out")},
+            {QStringLiteral("row"), 3},
+            {QStringLiteral("params"), QJsonObject{{QStringLiteral("volume"), 0.7}}}
+        });
+        const QString outId = mOut.value("moduleId").toString();
+        QVERIFY(!outId.isEmpty());
+
+        const QJsonObject c1 = callTool(13, QStringLiteral("connect_cable"), QJsonObject{
+            {QStringLiteral("fromModule"), vcoId},
+            {QStringLiteral("fromPort"), QStringLiteral("triangle")},
+            {QStringLiteral("toModule"), outId},
+            {QStringLiteral("toPort"), QStringLiteral("L")}
+        });
+        QVERIFY(c1.value("connected").toBool());
+        QCOMPARE(backend.cableCount(), 1);
+
+        const QJsonObject probe = callTool(14, QStringLiteral("probe_socket"), QJsonObject{
+            {QStringLiteral("moduleId"), vcoId},
+            {QStringLiteral("portId"), QStringLiteral("triangle")},
+            {QStringLiteral("isOutput"), true},
+            {QStringLiteral("samples"), 512}
+        });
+        QVERIFY(probe.value("valid").toBool());
+        QVERIFY(probe.value("rmsV").toDouble() > 0.5);
+        QCOMPARE(probe.value("nonFiniteCount").toInt(), 0);
+
+        const QString savedPath = dir.filePath("saved/live-test.json");
+        const QJsonObject saved = callTool(15, QStringLiteral("save_patch"), QJsonObject{
+            {QStringLiteral("filePath"), savedPath}
+        });
+        QVERIFY(saved.value("saved").toBool());
+        QVERIFY(QFileInfo::exists(savedPath));
+
+        const QJsonObject disc = callTool(16, QStringLiteral("disconnect_cable"), QJsonObject{
+            {QStringLiteral("toModule"), outId},
+            {QStringLiteral("toPort"), QStringLiteral("L")}
+        });
+        QVERIFY(disc.value("disconnected").toBool());
+        QCOMPARE(backend.cableCount(), 0);
+
+        const QJsonObject rem = callTool(17, QStringLiteral("remove_module"), QJsonObject{
+            {QStringLiteral("moduleId"), vcoId}
+        });
+        QVERIFY(rem.value("removed").toBool());
+        QCOMPARE(backend.moduleCount(), 1);
+
+        const QJsonObject loaded = callTool(18, QStringLiteral("load_patch"), QJsonObject{
+            {QStringLiteral("filePath"), savedPath}
+        });
+        QVERIFY(loaded.value("loaded").toBool());
+        QCOMPARE(loaded.value("moduleCount").toInt(), 2);
+        QCOMPARE(loaded.value("cableCount").toInt(), 1);
+
+        const QJsonObject insp = callTool(19, QStringLiteral("inspect_modules"), QJsonObject{
+            {QStringLiteral("durationSeconds"), 1.5},
+            {QStringLiteral("windows"), 3}
+        });
+        QCOMPARE(insp.value("windowCount").toInt(), 3);
+        QVERIFY(insp.value("portCount").toInt() >= 2);
+        QCOMPARE(insp.value("nonFinitePorts").toArray().size(), 0);
+
+        // Regression test: edit_gate_velocity must activate cells[step] > 0 AND persist across save/load!
+        callTool(20, QStringLiteral("new_rack"), QJsonObject{{QStringLiteral("rows"), 2}});
+        const QString clkId = callTool(21, QStringLiteral("add_module"), QJsonObject{
+            {QStringLiteral("typeId"), QStringLiteral("clk")},
+            {QStringLiteral("params"), QJsonObject{{QStringLiteral("rate"), 0.38}}}
+        }).value("moduleId").toString();
+        const QString gsId = callTool(22, QStringLiteral("add_module"), QJsonObject{
+            {QStringLiteral("typeId"), QStringLiteral("gate-seq")}
+        }).value("moduleId").toString();
+        const QString bdId = callTool(23, QStringLiteral("add_module"), QJsonObject{
+            {QStringLiteral("typeId"), QStringLiteral("bd9")}
+        }).value("moduleId").toString();
+        const QString out2Id = callTool(24, QStringLiteral("add_module"), QJsonObject{
+            {QStringLiteral("typeId"), QStringLiteral("out")}
+        }).value("moduleId").toString();
+        callTool(25, QStringLiteral("connect_cable"), QJsonObject{
+            {QStringLiteral("fromModule"), clkId}, {QStringLiteral("fromPort"), QStringLiteral("clock")},
+            {QStringLiteral("toModule"), gsId}, {QStringLiteral("toPort"), QStringLiteral("clock")}
+        });
+        callTool(26, QStringLiteral("connect_cable"), QJsonObject{
+            {QStringLiteral("fromModule"), gsId}, {QStringLiteral("fromPort"), QStringLiteral("a")},
+            {QStringLiteral("toModule"), bdId}, {QStringLiteral("toPort"), QStringLiteral("trig")}
+        });
+        callTool(27, QStringLiteral("connect_cable"), QJsonObject{
+            {QStringLiteral("fromModule"), bdId}, {QStringLiteral("fromPort"), QStringLiteral("out")},
+            {QStringLiteral("toModule"), out2Id}, {QStringLiteral("toPort"), QStringLiteral("L")}
+        });
+        callTool(270, QStringLiteral("connect_cable"), QJsonObject{
+            {QStringLiteral("fromModule"), bdId}, {QStringLiteral("fromPort"), QStringLiteral("out")},
+            {QStringLiteral("toModule"), out2Id}, {QStringLiteral("toPort"), QStringLiteral("R")}
+        });
+        callTool(28, QStringLiteral("edit_gate_velocity"), QJsonObject{
+            {QStringLiteral("expectedRevision"), backend.rackRevision()},
+            {QStringLiteral("moduleId"), gsId},
+            {QStringLiteral("track"), QStringLiteral("A")},
+            {QStringLiteral("step"), 1},
+            {QStringLiteral("velocity"), 9.5}
+        });
+        const QString gsPath = dir.filePath("saved/gate-seq-persist.json");
+        callTool(29, QStringLiteral("save_patch"), QJsonObject{{QStringLiteral("filePath"), gsPath}});
+        callTool(30, QStringLiteral("load_patch"), QJsonObject{{QStringLiteral("filePath"), gsPath}});
+        const QJsonObject gsInsp = callTool(31, QStringLiteral("inspect_modules"), QJsonObject{
+            {QStringLiteral("durationSeconds"), 2.0},
+            {QStringLiteral("windows"), 2}
+        });
+        QCOMPARE(gsInsp.value("deadPorts").toArray().size(), 0);
     }
 
     void themeFallsBack() {

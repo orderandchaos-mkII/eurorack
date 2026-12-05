@@ -2680,10 +2680,17 @@ bool Backend::editGateVelocity(const QString &moduleId, int track, int step, dou
             }
             if (track >= 0 && track < pat.size() && step >= 0 && step < 64) {
                 QJsonObject trk = pat.at(track).toObject();
+                const double clampedVel = std::clamp(velocity, 0.0, 10.0);
+                QJsonArray cells = trk.value(QStringLiteral("cells")).toArray();
+                while (cells.size() <= step)
+                    cells.append(-1);
+                const int prevMag = std::max(1, std::abs(cells.at(step).toInt(-1)));
+                cells[step] = clampedVel > 0.0 ? prevMag : -prevMag;
+                trk.insert(QStringLiteral("cells"), cells);
                 QJsonArray vels = trk.value(QStringLiteral("velocities")).toArray();
                 while (vels.size() <= step)
                     vels.append(10.0);
-                vels[step] = std::clamp(velocity, 0.0, 10.0);
+                vels[step] = clampedVel;
                 trk.insert(QStringLiteral("velocities"), vels);
                 pat[track] = trk;
                 m.stateParams.insert(QStringLiteral("pattern"), pat);
@@ -2904,7 +2911,15 @@ QVariantMap Backend::analyzeOfflineAudio(double durationSeconds) {
     const double clampedSec = eurorack::clampVal(durationSeconds, 0.25, 10.0);
     const int frames = static_cast<int>(std::round(clampedSec * m_engine.sampleRate()));
     std::vector<float> interleaved(static_cast<size_t>(frames) * 2, 0.0f);
-    m_engine.renderInterleaved(interleaved.data(), frames);
+    if (m_playing) {
+        // Never race with the active RT audio callback: render on an isolated engine copy.
+        eurorack::RackEngine offline(&m_registry, &m_midi, m_engine.sampleRate(), m_engine.blockSize());
+        QString err;
+        if (offline.applyTopology(m_topology, &err, true))
+            offline.renderInterleaved(interleaved.data(), frames);
+    } else {
+        m_engine.renderInterleaved(interleaved.data(), frames);
+    }
     std::vector<float> left(static_cast<size_t>(frames));
     std::vector<float> right(static_cast<size_t>(frames));
     for (int i = 0; i < frames; ++i) {

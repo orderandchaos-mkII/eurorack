@@ -1,6 +1,9 @@
 #include "dsp.h"
+#include "audio_analysis.h"
 #include "midiservice.h"
 
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QSet>
 
 #include <algorithm>
@@ -923,6 +926,217 @@ bool RackEngine::takeCapture(std::vector<float> &outL, std::vector<float> &outR)
     outR = m_captureR;
     m_captureState.store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
     return true;
+}
+
+QJsonObject RackEngine::inspectAllModules(PluginRegistry *registry, MidiService *midi,
+                                          const RackTopology &topology, int sampleRate,
+                                          double durationSeconds, int windowCount) {
+    const double clampedDur = clampVal(durationSeconds, 1.0, 30.0);
+    const int nWin = std::clamp(windowCount, 1, 6);
+    const int sr = sampleRate > 0 ? sampleRate : static_cast<int>(kDefaultSampleRate);
+
+    RackEngine engine(registry, midi, sr, kBlockSize);
+    QString err;
+    if (!engine.applyTopology(topology, &err, true)) {
+        return QJsonObject{
+            {QStringLiteral("error"), QStringLiteral("topology-failed")},
+            {QStringLiteral("message"), err}
+        };
+    }
+
+    Graph *graph = engine.m_graph.get();
+    if (!graph) {
+        return QJsonObject{
+            {QStringLiteral("error"), QStringLiteral("no-graph")},
+            {QStringLiteral("message"), QStringLiteral("Empty rack graph.")}
+        };
+    }
+
+    struct PortAcc {
+        QString moduleId;
+        QString typeId;
+        QString portId;
+        bool isOutput = true;
+        const float *buf = nullptr;
+        double minV = 1e30;
+        double maxV = -1e30;
+        double sumV = 0.0;
+        double sumSq = 0.0;
+        int64_t finiteN = 0;
+        int64_t nonFiniteN = 0;
+        std::vector<double> winMin;
+        std::vector<double> winMax;
+        std::vector<double> winSumSq;
+        std::vector<int64_t> winN;
+    };
+
+    // Watch every connected output port + every audio-output module's L/R inputs.
+    QSet<QString> seenPorts;
+    std::vector<PortAcc> ports;
+    auto addPort = [&](const QString &modId, const QString &portId, bool isOutput) {
+        const QString key = (isOutput ? QStringLiteral("out:") : QStringLiteral("in:"))
+                            + modId + QLatin1Char('.') + portId;
+        if (seenPorts.contains(key))
+            return;
+        auto it = graph->instances.find(modId);
+        if (it == graph->instances.end() || !it->second)
+            return;
+        const float *ptr = isOutput ? it->second->outputBuffer(portId)
+                                    : it->second->inputBuffer(portId);
+        if (!ptr)
+            return;
+        seenPorts.insert(key);
+        PortAcc acc;
+        acc.moduleId = modId;
+        acc.typeId = it->second->typeId();
+        acc.portId = portId;
+        acc.isOutput = isOutput;
+        acc.buf = ptr;
+        acc.winMin.assign(static_cast<size_t>(nWin), 1e30);
+        acc.winMax.assign(static_cast<size_t>(nWin), -1e30);
+        acc.winSumSq.assign(static_cast<size_t>(nWin), 0.0);
+        acc.winN.assign(static_cast<size_t>(nWin), 0);
+        ports.push_back(std::move(acc));
+    };
+
+    for (const CableConnection &c : topology.cables)
+        addPort(c.fromModule, c.fromPort, true);
+    for (const ModulePlacement &m : topology.modules) {
+        if (m.type == QLatin1String("out")) {
+            addPort(m.id, QStringLiteral("L"), false);
+            addPort(m.id, QStringLiteral("R"), false);
+        }
+    }
+
+    const int bs = engine.m_blockSize;
+    const int totalFrames = static_cast<int>(std::llround(clampedDur * sr));
+    const int blocksPerWindow = std::max(1, (totalFrames / nWin + bs - 1) / bs);
+    const int winFrames = blocksPerWindow * bs;
+
+    std::vector<float> winL(static_cast<size_t>(winFrames), 0.0f);
+    std::vector<float> winR(static_cast<size_t>(winFrames), 0.0f);
+    std::vector<float> allL;
+    std::vector<float> allR;
+    allL.reserve(static_cast<size_t>(winFrames * nWin));
+    allR.reserve(static_cast<size_t>(winFrames * nWin));
+
+    QJsonArray windowsArr;
+    for (int w = 0; w < nWin; ++w) {
+        const size_t wu = static_cast<size_t>(w);
+        int pos = 0;
+        for (int b = 0; b < blocksPerWindow; ++b) {
+            engine.processBlock(graph);
+            for (int i = 0; i < bs; ++i) {
+                const float l = static_cast<float>(engine.m_mixL[static_cast<size_t>(i)]);
+                const float r = static_cast<float>(engine.m_mixR[static_cast<size_t>(i)]);
+                winL[static_cast<size_t>(pos + i)] = l;
+                winR[static_cast<size_t>(pos + i)] = r;
+            }
+            pos += bs;
+
+            for (PortAcc &p : ports) {
+                const float *buf = p.buf;
+                double wMin = p.winMin[wu];
+                double wMax = p.winMax[wu];
+                double wSq = p.winSumSq[wu];
+                int64_t wN = p.winN[wu];
+                for (int i = 0; i < bs; ++i) {
+                    const float v = buf[i];
+                    if (std::isfinite(v)) {
+                        const double d = static_cast<double>(v);
+                        if (d < wMin) wMin = d;
+                        if (d > wMax) wMax = d;
+                        if (d < p.minV) p.minV = d;
+                        if (d > p.maxV) p.maxV = d;
+                        p.sumV += d;
+                        const double sq = d * d;
+                        p.sumSq += sq;
+                        wSq += sq;
+                        ++p.finiteN;
+                        ++wN;
+                    } else {
+                        ++p.nonFiniteN;
+                    }
+                }
+                p.winMin[wu] = wMin;
+                p.winMax[wu] = wMax;
+                p.winSumSq[wu] = wSq;
+                p.winN[wu] = wN;
+            }
+        }
+        allL.insert(allL.end(), winL.begin(), winL.end());
+        allR.insert(allR.end(), winR.begin(), winR.end());
+
+        const AudioAnalysisReport wRep = analyzeStereoAudio(winL.data(), winR.data(), winFrames, sr);
+        QJsonObject wObj = wRep.toJson();
+        wObj.insert(QStringLiteral("windowIndex"), w);
+        wObj.insert(QStringLiteral("startSec"), static_cast<double>(w * winFrames) / sr);
+        wObj.insert(QStringLiteral("endSec"), static_cast<double>((w + 1) * winFrames) / sr);
+        windowsArr.append(wObj);
+    }
+
+    const AudioAnalysisReport fullRep =
+        analyzeStereoAudio(allL.data(), allR.data(), static_cast<int>(allL.size()), sr);
+
+    QJsonArray portsArr;
+    QJsonArray deadPorts;
+    QJsonArray stuckPorts;
+    QJsonArray nonFinitePorts;
+
+    for (const PortAcc &p : ports) {
+        const double rms = p.finiteN > 0 ? std::sqrt(p.sumSq / static_cast<double>(p.finiteN)) : 0.0;
+        const double dc = p.finiteN > 0 ? (p.sumV / static_cast<double>(p.finiteN)) : 0.0;
+        const double mn = p.finiteN > 0 ? p.minV : 0.0;
+        const double mx = p.finiteN > 0 ? p.maxV : 0.0;
+        const double p2p = mx - mn;
+        const double peakAbs = std::max(std::abs(mn), std::abs(mx));
+
+        QJsonArray wRmsArr;
+        int activeWins = 0;
+        for (int w = 0; w < nWin; ++w) {
+            const size_t wu = static_cast<size_t>(w);
+            const double wRms = p.winN[wu] > 0 ? std::sqrt(p.winSumSq[wu] / static_cast<double>(p.winN[wu])) : 0.0;
+            const double wP2p = p.winN[wu] > 0 ? (p.winMax[wu] - p.winMin[wu]) : 0.0;
+            if (wRms > 0.002 || wP2p > 0.005)
+                ++activeWins;
+            wRmsArr.append(std::round(wRms * 10000.0) / 10000.0);
+        }
+
+        const QString label = p.moduleId + QLatin1Char('.') + p.portId;
+        if (p.nonFiniteN > 0)
+            nonFinitePorts.append(label);
+        if (peakAbs < 0.002)
+            deadPorts.append(label);
+        else if (p2p < 0.005)
+            stuckPorts.append(label);
+
+        portsArr.append(QJsonObject{
+            {QStringLiteral("moduleId"), p.moduleId},
+            {QStringLiteral("type"), p.typeId},
+            {QStringLiteral("port"), p.portId},
+            {QStringLiteral("isOutput"), p.isOutput},
+            {QStringLiteral("minV"), std::round(mn * 10000.0) / 10000.0},
+            {QStringLiteral("maxV"), std::round(mx * 10000.0) / 10000.0},
+            {QStringLiteral("rmsV"), std::round(rms * 10000.0) / 10000.0},
+            {QStringLiteral("peakToPeakV"), std::round(p2p * 10000.0) / 10000.0},
+            {QStringLiteral("dcV"), std::round(dc * 10000.0) / 10000.0},
+            {QStringLiteral("nonFiniteCount"), static_cast<qint64>(p.nonFiniteN)},
+            {QStringLiteral("activeWindows"), activeWins},
+            {QStringLiteral("windowRms"), wRmsArr}
+        });
+    }
+
+    return QJsonObject{
+        {QStringLiteral("durationSeconds"), static_cast<double>(allL.size()) / sr},
+        {QStringLiteral("windowCount"), nWin},
+        {QStringLiteral("portCount"), static_cast<int>(ports.size())},
+        {QStringLiteral("fullReport"), fullRep.toJson()},
+        {QStringLiteral("windows"), windowsArr},
+        {QStringLiteral("ports"), portsArr},
+        {QStringLiteral("deadPorts"), deadPorts},
+        {QStringLiteral("stuckPorts"), stuckPorts},
+        {QStringLiteral("nonFinitePorts"), nonFinitePorts}
+    };
 }
 
 } // namespace eurorack

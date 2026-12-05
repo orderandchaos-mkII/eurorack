@@ -110,6 +110,11 @@ public:
     double captureProgress() const;
     bool takeCapture(std::vector<float> &outL, std::vector<float> &outR);
 
+    // Offline multi-window deep module signal & stereo playthrough inspector (never touches live RT engine).
+    static QJsonObject inspectAllModules(PluginRegistry *registry, MidiService *midi,
+                                         const RackTopology &topology, int sampleRate,
+                                         double durationSeconds = 12.0, int windowCount = 3);
+
 private:
     struct Route {
         QString fromModule;

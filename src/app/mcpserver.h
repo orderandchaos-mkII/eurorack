@@ -77,6 +77,16 @@ private:
     QJsonObject toolPresentStep(const QJsonObject &args, bool *isError);
     QJsonObject toolEditGateVelocity(const QJsonObject &args, bool *isError);
     QJsonObject toolEditSpacer(const QJsonObject &args, bool *isError);
+    QJsonObject toolNewRack(const QJsonObject &args, bool *isError);
+    QJsonObject toolSetPlayback(const QJsonObject &args, bool *isError);
+    QJsonObject toolAddModule(const QJsonObject &args, bool *isError);
+    QJsonObject toolRemoveModule(const QJsonObject &args, bool *isError);
+    QJsonObject toolConnectCable(const QJsonObject &args, bool *isError);
+    QJsonObject toolDisconnectCable(const QJsonObject &args, bool *isError);
+    QJsonObject toolProbeSocket(const QJsonObject &args, bool *isError);
+    QJsonObject toolSavePatch(const QJsonObject &args, bool *isError);
+    QJsonObject toolLoadPatch(const QJsonObject &args, bool *isError);
+    QJsonObject toolInspectModules(const QJsonObject &args, bool *isError);
 
     static double applyEasing(double t, const QString &easing);
     static QJsonObject errorPayload(const QString &code, const QString &message);
