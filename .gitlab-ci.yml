@@ -1,0 +1,29 @@
+# Build and test Eurorack in Arch Linux, mirroring .github/workflows/test.yml.
+stages:
+  - test
+
+build-and-test:
+  stage: test
+  image: archlinux:latest
+  script:
+    - pacman -Syu --noconfirm --needed base-devel cmake dbus git pkgconf
+    - |
+      if curl -fsSL "https://raw.githubusercontent.com/omacom/omarchy-pkgs/master/pkgbuilds/eurorack/PKGBUILD" -o /tmp/PKGBUILD; then
+        source /tmp/PKGBUILD
+        deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
+        pacman -S --noconfirm --needed "${deps[@]%%[<>=]*}"
+      else
+        # Fallback before the omarchy-pkgs recipe has landed.
+        pacman -S --noconfirm --needed \
+          alsa-lib hicolor-icon-theme libsndfile pipewire \
+          qt6-base qt6-declarative qt6-multimedia qt6-svg qt6-wayland \
+          xdg-desktop-portal ttf-dejavu
+      fi
+    - useradd -m tester
+    - groupadd other
+    - usermod -aG other tester
+    - chown -R tester .
+    - sed -i 's/^#en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
+    - locale-gen
+    - su tester -c './bin/build'
+    - su tester -c 'LANG=en_US.UTF-8 dbus-run-session -- ./bin/test -V'
