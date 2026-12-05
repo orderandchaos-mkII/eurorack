@@ -104,6 +104,9 @@ Rectangle {
                 selectionColor: theme.accent
                 selectedTextColor: theme.accentForeground
                 clip: true
+                Keys.onEscapePressed: focus = false
+                Keys.onReturnPressed: focus = false
+                Keys.onEnterPressed: focus = false
 
                 Label {
                     anchors.fill: parent
@@ -132,7 +135,10 @@ Rectangle {
                     anchors.fill: parent
                     anchors.margins: -4
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: searchInput.text = ""
+                    onClicked: {
+                        searchInput.text = ""
+                        searchInput.focus = false
+                    }
                 }
             }
 
@@ -239,6 +245,7 @@ Rectangle {
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
+                            searchInput.focus = false
                             if (modelData.kind === "module")
                                 root.moduleAddRequested(modelData.data.id)
                         }

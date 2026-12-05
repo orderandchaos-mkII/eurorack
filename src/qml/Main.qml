@@ -111,6 +111,10 @@ ApplicationWindow {
         }
     }
 
+    function clearTextFocus() {
+        workspaceRoot.forceActiveFocus()
+    }
+
     function cancelPendingCable() {
         pendingModuleId = ""
         pendingPortId = ""
@@ -579,8 +583,10 @@ ApplicationWindow {
     Shortcut { sequence: "Backspace"; enabled: !win.typing && backend.selectedModuleIds.length > 0; onActivated: backend.removeSelectedModules() }
     Shortcut { sequences: [StandardKey.Copy]; enabled: !win.typing && backend.selectedModuleIds.length > 0; onActivated: backend.copySelectedModules() }
     Shortcut { sequences: [StandardKey.Paste]; enabled: !win.typing; onActivated: backend.pasteModules() }
-    Shortcut { sequence: "Escape"; enabled: !win.modalOpen && (win.moduleDragActive || win.pendingModuleId !== "" || win.codeDrawerOpen || win.debugDrawerOpen || win.analysisDrawerOpen || backend.selectedModuleIds.length > 0); onActivated: {
-        if (win.moduleDragActive)
+    Shortcut { sequence: "Escape"; enabled: !win.modalOpen && (sidebar.searchFocused || patchNameInput.activeFocus || win.moduleDragActive || win.pendingModuleId !== "" || win.codeDrawerOpen || win.debugDrawerOpen || win.analysisDrawerOpen || backend.selectedModuleIds.length > 0); onActivated: {
+        if (sidebar.searchFocused || patchNameInput.activeFocus)
+            win.clearTextFocus()
+        else if (win.moduleDragActive)
             win.cancelModuleDrag()
         else if (win.pendingModuleId !== "")
             win.cancelPendingCable()
@@ -601,7 +607,9 @@ ApplicationWindow {
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: win.requestQuit() }
 
     Item {
+        id: workspaceRoot
         anchors.fill: parent
+        focus: true
         LayoutMirroring.enabled: win.rightToLeft
         LayoutMirroring.childrenInherit: true
 
@@ -665,8 +673,9 @@ ApplicationWindow {
                             color: activeFocus ? theme.accentForeground : theme.foreground
                             onEditingFinished: {
                                 backend.patchName = text
-                                focus = false
+                                win.clearTextFocus()
                             }
+                            Keys.onEscapePressed: win.clearTextFocus()
                         }
                     }
 
@@ -913,7 +922,10 @@ ApplicationWindow {
                     Layout.preferredWidth: 172
                     Layout.fillHeight: true
                     catalog: backend.catalog
-                    onModuleAddRequested: function(typeId) { backend.addModule(typeId, 0) }
+                    onModuleAddRequested: function(typeId) {
+                        win.clearTextFocus()
+                        backend.addModule(typeId, 0)
+                    }
                 }
 
                 // Right rack container (stacked 84HP Eurorack skiff rows scaled to fit viewport width)
@@ -952,6 +964,7 @@ ApplicationWindow {
                                     anchors.fill: parent
                                     z: -5
                                     onClicked: {
+                                        win.clearTextFocus()
                                         backend.clearSelection()
                                         if (win.pendingModuleId !== "")
                                             win.cancelPendingCable()
@@ -991,6 +1004,7 @@ ApplicationWindow {
                                                 anchors.fill: parent
                                                 z: -2
                                                 onClicked: {
+                                                    win.clearTextFocus()
                                                     backend.clearSelection(rackRowFrame.rowNumber)
                                                     if (win.pendingModuleId !== "")
                                                         win.cancelPendingCable()
@@ -1109,21 +1123,40 @@ ApplicationWindow {
                                                         midiLearnTarget: backend.midiLearnTarget
                                                         midiMappedParams: win.midiMappedParamSet()
 
-                                                        onSelectRequested: function(id, sh, ct) { backend.selectModule(id, sh, ct) }
+                                                        onSelectRequested: function(id, sh, ct) {
+                                                            win.clearTextFocus()
+                                                            backend.selectModule(id, sh, ct)
+                                                        }
                                                         onRemoveRequested: function(id) {
+                                                            win.clearTextFocus()
                                                             if (win.pendingModuleId === id)
                                                                 win.cancelPendingCable()
                                                             backend.removeModule(id)
                                                         }
-                                                        onModuleDragStarted: function(md, item, gx, gy, cx, cy) { win.beginModuleDrag(md, item, gx, gy, cx, cy) }
+                                                        onModuleDragStarted: function(md, item, gx, gy, cx, cy) {
+                                                            win.clearTextFocus()
+                                                            win.beginModuleDrag(md, item, gx, gy, cx, cy)
+                                                        }
                                                         onModuleDragMoved: function(item, cx, cy) { win.updateModuleDrag(item, cx, cy) }
                                                         onModuleDragEnded: function() { win.finishModuleDrag() }
                                                         onModuleDragCanceled: win.cancelModuleDrag()
-                                                        onParamEdited: function(id, param, value, commit) { backend.setModuleParam(id, param, value, commit) }
+                                                        onParamEdited: function(id, param, value, commit) {
+                                                            win.clearTextFocus()
+                                                            backend.setModuleParam(id, param, value, commit)
+                                                        }
                                                         onParamDragFinished: backend.commitHistory()
-                                                        onMidiLearnSelected: function(id, param) { backend.midiLearnTarget = id + "." + param }
-                                                        onClickedJack: function(id, port, isOut) { win.handleJackClick(id, port, isOut) }
-                                                        onJackDragStarted: function(id, port, isOut, sh, ct, item, lx, ly) { win.beginJackDrag(id, port, isOut, sh, ct, item, lx, ly) }
+                                                        onMidiLearnSelected: function(id, param) {
+                                                            win.clearTextFocus()
+                                                            backend.midiLearnTarget = id + "." + param
+                                                        }
+                                                        onClickedJack: function(id, port, isOut) {
+                                                            win.clearTextFocus()
+                                                            win.handleJackClick(id, port, isOut)
+                                                        }
+                                                        onJackDragStarted: function(id, port, isOut, sh, ct, item, lx, ly) {
+                                                            win.clearTextFocus()
+                                                            win.beginJackDrag(id, port, isOut, sh, ct, item, lx, ly)
+                                                        }
                                                         onJackDragMoved: function(item, lx, ly) { win.updateJackDrag(item, lx, ly) }
                                                         onJackDragEnded: function(item, lx, ly) { win.finishJackDrag(item, lx, ly) }
                                                         onDisconnectRequested: function(id, port, isOut) { backend.disconnectPort(id, port, isOut) }

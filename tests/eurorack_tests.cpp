@@ -1600,6 +1600,32 @@ private slots:
         QCOMPARE(backend.moduleCount(), beforeMods);
         QCOMPARE(backend.cableCount(), beforeCables);
 
+        // Clicking into the sidebar module filter disables single-char shortcuts while typing,
+        // and clicking the rack (or pressing Escape) immediately releases focus so shortcuts work again.
+        auto *searchBox = item(window->contentItem(), "sidebarSearchInput");
+        QVERIFY(searchBox);
+        const QPoint searchPt = searchBox->mapToScene(QPointF(searchBox->width() * 0.5, searchBox->height() * 0.5)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, searchPt);
+        QTRY_VERIFY(searchBox->hasActiveFocus());
+        const bool dimmedBefore = backend.cablesDimmed();
+        QTest::keyClick(window, 'c'); // types into filter, must NOT toggle cable dim
+        QCOMPARE(backend.cablesDimmed(), dimmedBefore);
+        QCOMPARE(searchBox->property("text").toString(), QStringLiteral("c"));
+
+        // Clicking a module panel blurs the filter input so 'c' immediately toggles cable dim!
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, panelHeaderPt("clk_1"));
+        QTRY_VERIFY(!searchBox->hasActiveFocus());
+        QTest::keyClick(window, 'c');
+        QTRY_COMPARE(backend.cablesDimmed(), !dimmedBefore);
+        QTest::keyClick(window, 'c');
+        QTRY_COMPARE(backend.cablesDimmed(), dimmedBefore);
+
+        // Escape also blurs the sidebar filter input.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, searchPt);
+        QTRY_VERIFY(searchBox->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!searchBox->hasActiveFocus());
+
         // M opens the MIDI Setup dialog; Escape closes it.
         auto *midiDialog = window->findChild<QObject *>("midiDialog");
         QVERIFY(midiDialog);

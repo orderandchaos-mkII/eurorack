@@ -45,6 +45,9 @@ Rectangle {
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: ibtn.clicked()
+        onClicked: {
+            ibtn.forceActiveFocus()
+            ibtn.clicked()
+        }
     }
 }
