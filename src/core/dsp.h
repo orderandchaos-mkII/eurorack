@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <vector>
@@ -63,6 +64,15 @@ struct SocketProbeReading {
     double rmsV = 0.0;
     double dcOffsetV = 0.0;
     int nonFiniteCount = 0;
+    int clippedSamples = 0;
+    int overrunSamples = 0;
+    double limitMinV = -5.0;
+    double limitMaxV = 5.0;
+    double headroomDb = 144.0;
+    bool isAudio = false;
+    bool clipped = false;
+    QString signalType;
+    QString clipReason;
 };
 
 // Studio-grade real-time rack signal processor backed by a PluginRegistry.
@@ -229,10 +239,32 @@ private:
     std::array<std::array<float, 128>, 2> m_waveBuffers{};
     std::atomic<int> m_pubWaveIdx{0};
 
-    // Lock-free hovered-socket probe (audio thread reads m_probeBuffer, writes double-buffered reading).
+    // Trivially-copyable POD written on the RT audio thread (zero QString/heap activity).
+    struct ProbeBlockStats {
+        bool valid = false;
+        int samples = 0;
+        double currentV = 0.0;
+        double minV = 0.0;
+        double maxV = 0.0;
+        double rmsV = 0.0;
+        double dcOffsetV = 0.0;
+        int nonFiniteCount = 0;
+    };
+
+    // Lock-free hovered-socket probe (audio thread reads m_probeBuffer, writes double-buffered POD
+    // plus atomic peak/clip accumulators so short transients between GUI polls are never missed).
     std::atomic<const float *> m_probeBuffer{nullptr};
-    std::array<SocketProbeReading, 2> m_probeReadings{};
+    std::array<ProbeBlockStats, 2> m_probeReadings{};
     std::atomic<int> m_pubProbeIdx{0};
+    double m_probeLimitMinV = -5.0;
+    double m_probeLimitMaxV = 5.0;
+    bool m_probeIsAudio = false;
+    bool m_probeIsMasterOut = false;
+    QString m_probeSignalType;
+    mutable std::atomic<int> m_probeClipAccum{0};
+    mutable std::atomic<int> m_probeOverrunAccum{0};
+    mutable std::atomic<int64_t> m_probeStickyMinUv{std::numeric_limits<int64_t>::max()};
+    mutable std::atomic<int64_t> m_probeStickyMaxUv{std::numeric_limits<int64_t>::min()};
 
     // Lock-free master stereo capture (pre-allocated on GUI thread, filled on RT audio thread).
     enum class CaptureState : int { Idle = 0, Capturing = 1, Ready = 2 };

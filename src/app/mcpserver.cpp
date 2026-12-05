@@ -1167,6 +1167,9 @@ QJsonObject McpServer::toolProbeSocket(const QJsonObject &args, bool *isError) {
         {QStringLiteral("moduleId"), modId},
         {QStringLiteral("portId"), portId},
         {QStringLiteral("isOutput"), isOutput},
+        {QStringLiteral("signal"), reading.signalType},
+        {QStringLiteral("limitMinV"), reading.limitMinV},
+        {QStringLiteral("limitMaxV"), reading.limitMaxV},
         {QStringLiteral("valid"), reading.valid},
         {QStringLiteral("samples"), reading.samples},
         {QStringLiteral("currentV"), reading.currentV},
@@ -1174,6 +1177,11 @@ QJsonObject McpServer::toolProbeSocket(const QJsonObject &args, bool *isError) {
         {QStringLiteral("maxV"), reading.maxV},
         {QStringLiteral("rmsV"), reading.rmsV},
         {QStringLiteral("dcOffsetV"), reading.dcOffsetV},
+        {QStringLiteral("headroomDb"), std::round(reading.headroomDb * 100.0) / 100.0},
+        {QStringLiteral("clippedSamples"), reading.clippedSamples},
+        {QStringLiteral("overrunSamples"), reading.overrunSamples},
+        {QStringLiteral("clipped"), reading.clipped},
+        {QStringLiteral("clipReason"), reading.clipReason},
         {QStringLiteral("nonFiniteCount"), reading.nonFiniteCount},
         {QStringLiteral("specText"), m_backend->socketProbeText()},
         {QStringLiteral("revision"), m_backend->rackRevision()}
@@ -1252,7 +1260,7 @@ QJsonObject McpServer::toolInspectModules(const QJsonObject &args, bool *isError
     const int windows = std::clamp(args.value(QStringLiteral("windows")).toInt(3), 1, 6);
     QJsonObject res = eurorack::RackEngine::inspectAllModules(
         &m_backend->pluginRegistry(),
-        &m_backend->midiService(),
+        nullptr,
         m_backend->topology(),
         m_backend->sampleRate(),
         dur,
@@ -1261,6 +1269,7 @@ QJsonObject McpServer::toolInspectModules(const QJsonObject &args, bool *isError
         *isError = true;
         return res;
     }
+    m_backend->applySocketInspectionReport(res);
     res.insert(QStringLiteral("revision"), m_backend->rackRevision());
     res.insert(QStringLiteral("playbackHealth"), QJsonObject{
         {QStringLiteral("sampleRate"), m_backend->sampleRate()},

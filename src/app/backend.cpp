@@ -12,10 +12,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
+#include <QThread>
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +27,91 @@
 namespace {
 
 constexpr int kMaxHistory = 64;
+constexpr qint64 kProbeClipHoldMs = 1500;
+
+QString formatSignedVolts(double v) {
+    const double c = std::abs(v) < 0.005 ? 0.0 : v;
+    return QStringLiteral("%1%2V")
+        .arg(c < 0.0 ? QStringLiteral("-") : QStringLiteral("+"))
+        .arg(std::abs(c), 0, 'f', 2);
+}
+
+QVariantMap makeDiagRow(const QString &tag, const QString &severity, const QString &direction,
+                        const QString &moduleId, const QString &socketLabel,
+                        const QString &rangeText, const QString &detailText) {
+    return QVariantMap{
+        {QStringLiteral("tag"), tag},
+        {QStringLiteral("severity"), severity},
+        {QStringLiteral("direction"), direction},
+        {QStringLiteral("moduleId"), moduleId},
+        {QStringLiteral("socket"), socketLabel},
+        {QStringLiteral("range"), rangeText},
+        {QStringLiteral("detail"), detailText}
+    };
+}
+
+QString moduleIdFromPortLabel(const QString &label) {
+    const qsizetype dot = label.indexOf(QLatin1Char('.'));
+    return dot > 0 ? label.left(dot) : label;
+}
+
+QVariantList buildSocketDiagnosticRows(const QJsonObject &report, int *outClippedCount) {
+    QVariantList rows;
+    const QJsonArray clipped = report.value(QStringLiteral("clippedPorts")).toArray();
+    if (outClippedCount)
+        *outClippedCount = static_cast<int>(clipped.size());
+
+    for (const QJsonValue &val : clipped) {
+        const QJsonObject c = val.toObject();
+        const QString dir = c.value(QStringLiteral("direction")).toString();
+        const QString port = c.value(QStringLiteral("port")).toString();
+        const QString modId = c.value(QStringLiteral("moduleId")).toString();
+        const double mn = c.value(QStringLiteral("minV")).toDouble();
+        const double mx = c.value(QStringLiteral("maxV")).toDouble();
+        const double limMin = c.value(QStringLiteral("limitMinV")).toDouble(-5.0);
+        const double limMax = c.value(QStringLiteral("limitMaxV")).toDouble(5.0);
+        const qint64 smp = c.value(QStringLiteral("clippedSamples")).toInteger();
+        const QString reason = c.value(QStringLiteral("reason")).toString();
+        const QString limStr = (std::abs(limMin + limMax) < 0.01)
+                                   ? QStringLiteral("±%1V").arg(limMax, 0, 'f', 0)
+                                   : QStringLiteral("%1..%2V").arg(limMin, 0, 'f', 0).arg(limMax, 0, 'f', 0);
+        const QString range = QStringLiteral("%1..%2").arg(formatSignedVolts(mn), formatSignedVolts(mx));
+        const QString detail = QStringLiteral("limit %1 · %2 smp · %3").arg(limStr).arg(smp).arg(reason);
+        rows.append(makeDiagRow(QStringLiteral("CLIP"), QStringLiteral("error"), dir, modId, port, range, detail));
+    }
+
+    for (const QJsonValue &val : report.value(QStringLiteral("nonFinitePorts")).toArray()) {
+        const QString port = val.toString();
+        rows.append(makeDiagRow(QStringLiteral("NAN"), QStringLiteral("error"), QStringLiteral("sig"),
+                                moduleIdFromPortLabel(port), port, QStringLiteral("NaN/Inf"),
+                                QStringLiteral("non-finite voltage detected")));
+    }
+
+    for (const QJsonValue &val : report.value(QStringLiteral("wildPitchPorts")).toArray()) {
+        const QString port = val.toString();
+        rows.append(makeDiagRow(QStringLiteral("PITCH"), QStringLiteral("warn"), QStringLiteral("out"),
+                                moduleIdFromPortLabel(port), port, QStringLiteral("> ±3.2V"),
+                                QStringLiteral("wild vOct/root swing (> 3.2 oct)")));
+    }
+
+    for (const QJsonValue &val : report.value(QStringLiteral("unroutedOutputs")).toArray()) {
+        const QJsonObject u = val.toObject();
+        const QString port = u.value(QStringLiteral("port")).toString();
+        const QString modId = u.value(QStringLiteral("moduleId")).toString();
+        const double rms = u.value(QStringLiteral("rmsV")).toDouble();
+        rows.append(makeDiagRow(QStringLiteral("ROUTE"), QStringLiteral("warn"), QStringLiteral("out"),
+                                modId, port, QStringLiteral("RMS %1V").arg(rms, 0, 'f', 2),
+                                QStringLiteral("active audio has no path to OUT")));
+    }
+
+    for (const QJsonValue &val : report.value(QStringLiteral("deadPorts")).toArray()) {
+        const QString port = val.toString();
+        rows.append(makeDiagRow(QStringLiteral("DEAD"), QStringLiteral("info"), QStringLiteral("out"),
+                                moduleIdFromPortLabel(port), port, QStringLiteral("0.00V"),
+                                QStringLiteral("silent across scan window")));
+    }
+    return rows;
+}
 
 QVariantMap controlToVariant(const eurorack::ControlDef &ctrl) {
     QVariantMap map;
@@ -125,10 +213,20 @@ Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent,
         emit rackRevisionChanged();
         if (m_analysisRunning)
             cancelAudioAnalysis();
+        if (m_socketScanCompleted || !m_socketDiagnostics.isEmpty()) {
+            m_socketScanStale = true;
+            m_socketScanStatus = tr("Patch changed — click Scan Sockets to refresh.");
+            emit socketDiagnosticsChanged();
+        }
     });
     connect(this, &Backend::paramsChanged, this, [this] {
         ++m_rackRevision;
         emit rackRevisionChanged();
+        if (m_socketScanCompleted && !m_socketScanStale) {
+            m_socketScanStale = true;
+            m_socketScanStatus = tr("Parameters changed — click Scan Sockets to refresh.");
+            emit socketDiagnosticsChanged();
+        }
     });
     connect(&m_midi, &eurorack::MidiService::controlChangeReceived, this, &Backend::handleMidiControlChange);
     connect(&m_midi, &eurorack::MidiService::noteActivity, this, &Backend::handleMidiNoteActivity);
@@ -171,6 +269,13 @@ Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent,
 }
 
 Backend::~Backend() {
+    ++m_socketScanGeneration;
+    if (m_socketScanThread) {
+        m_socketScanThread->disconnect(this);
+        m_socketScanThread->wait();
+        delete m_socketScanThread;
+        m_socketScanThread = nullptr;
+    }
     stopAudio();
 }
 
@@ -2791,6 +2896,7 @@ void Backend::setSocketTooltipsEnabled(bool enabled) {
     if (!enabled) {
         m_engine.clearHoverProbe();
         m_socketProbeText.clear();
+        m_socketProbeClipping = false;
     } else if (!m_hoveredModId.isEmpty()) {
         setHoveredJack(m_hoveredModId, m_hoveredPortId, m_hoveredIsOutput);
     }
@@ -2802,6 +2908,9 @@ void Backend::setHoveredJack(const QString &moduleId, const QString &portId, boo
     m_hoveredPortId = portId;
     m_hoveredIsOutput = isOutput;
     m_probeHasHold = false;
+    m_probeClipAt = 0;
+    m_probeClipReason.clear();
+    m_socketProbeClipping = false;
 
     QString specLine = QStringLiteral("%1.%2").arg(moduleId, portId);
     m_hoveredSignalType = QStringLiteral("any");
@@ -2844,11 +2953,93 @@ void Backend::clearHoveredJack() {
     m_hoveredPortId.clear();
     m_hoveredSpecLine.clear();
     m_probeHasHold = false;
+    m_probeClipAt = 0;
+    m_probeClipReason.clear();
     m_engine.clearHoverProbe();
-    if (!m_socketProbeText.isEmpty()) {
+    if (!m_socketProbeText.isEmpty() || m_socketProbeClipping) {
         m_socketProbeText.clear();
+        m_socketProbeClipping = false;
         emit socketProbeChanged();
     }
+}
+
+void Backend::applySocketInspectionReport(const QJsonObject &report) {
+    int clippedCount = 0;
+    m_socketDiagnostics = buildSocketDiagnosticRows(report, &clippedCount);
+    m_socketClippedCount = clippedCount;
+    m_socketScanCompleted = true;
+    m_socketScanStale = false;
+    const int portCount = report.value(QStringLiteral("portCount")).toInt();
+    const int inCount = report.value(QStringLiteral("inputPortCount")).toInt();
+    const int outCount = report.value(QStringLiteral("outputPortCount")).toInt();
+    const double dur = report.value(QStringLiteral("durationSeconds")).toDouble();
+    if (m_socketDiagnostics.isEmpty()) {
+        m_socketScanStatus = tr("0 clipped · %1 sockets (%2 in / %3 out) scanned over %4 s — all signals within rails.")
+                                 .arg(portCount).arg(inCount).arg(outCount).arg(dur, 0, 'f', 1);
+    } else {
+        m_socketScanStatus = tr("%1 issue(s) (%2 clipped) across %3 sockets (%4 in / %5 out · %6 s).")
+                                 .arg(m_socketDiagnostics.size()).arg(clippedCount)
+                                 .arg(portCount).arg(inCount).arg(outCount).arg(dur, 0, 'f', 1);
+    }
+    emit socketDiagnosticsChanged();
+}
+
+void Backend::runSocketDiagnostics(double durationSeconds) {
+    if (m_topology.modules.isEmpty()) {
+        m_socketDiagnostics.clear();
+        m_socketClippedCount = 0;
+        m_socketScanCompleted = false;
+        m_socketScanStale = false;
+        m_socketScanStatus = tr("Add modules before scanning sockets.");
+        emit socketDiagnosticsChanged();
+        return;
+    }
+    if (m_socketScanThread) {
+        if (m_socketScanThread->isRunning())
+            return;
+        m_socketScanThread->wait();
+        delete m_socketScanThread;
+        m_socketScanThread = nullptr;
+    }
+
+    const double clampedDur = eurorack::clampVal(durationSeconds, 1.0, 16.0);
+    const quint64 gen = ++m_socketScanGeneration;
+    const eurorack::RackTopology snapshot = m_topology;
+    const int sr = m_engine.sampleRate();
+    eurorack::PluginRegistry *reg = &m_registry;
+    QPointer<Backend> self(this);
+
+    m_socketScanRunning = true;
+    m_socketScanStale = false;
+    m_socketScanStatus = tr("Scanning all IN/OUT sockets (%1 s offline pass)...").arg(clampedDur, 0, 'f', 1);
+    emit socketDiagnosticsChanged();
+
+    QThread *thread = QThread::create([self, reg, snapshot, sr, clampedDur, gen]() {
+        // Never share live MidiService across threads during offline scan.
+        const QJsonObject rep = eurorack::RackEngine::inspectAllModules(
+            reg, nullptr, snapshot, sr, clampedDur, 2);
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, rep, gen]() {
+                if (!self || gen != self->m_socketScanGeneration)
+                    return;
+                self->m_socketScanRunning = false;
+                if (rep.contains(QStringLiteral("error"))) {
+                    self->m_socketScanStatus = rep.value(QStringLiteral("message")).toString();
+                    emit self->socketDiagnosticsChanged();
+                    return;
+                }
+                self->applySocketInspectionReport(rep);
+            },
+            Qt::QueuedConnection);
+    });
+    m_socketScanThread = thread;
+    connect(thread, &QThread::finished, this, [this, thread]() {
+        if (m_socketScanThread == thread)
+            m_socketScanThread = nullptr;
+        thread->deleteLater();
+    });
+    thread->start();
 }
 
 eurorack::DiagnosticReport Backend::diagnosticReport() const {
@@ -2912,8 +3103,8 @@ QVariantMap Backend::analyzeOfflineAudio(double durationSeconds) {
     const int frames = static_cast<int>(std::round(clampedSec * m_engine.sampleRate()));
     std::vector<float> interleaved(static_cast<size_t>(frames) * 2, 0.0f);
     if (m_playing) {
-        // Never race with the active RT audio callback: render on an isolated engine copy.
-        eurorack::RackEngine offline(&m_registry, &m_midi, m_engine.sampleRate(), m_engine.blockSize());
+        // Never race with the active RT audio callback or live MidiService.
+        eurorack::RackEngine offline(&m_registry, nullptr, m_engine.sampleRate(), m_engine.blockSize());
         QString err;
         if (offline.applyTopology(m_topology, &err, true))
             offline.renderInterleaved(interleaved.data(), frames);
@@ -3024,17 +3215,36 @@ void Backend::refreshTelemetryNow() {
                     m_probeHoldMaxAt = nowMs;
                 }
             }
-            auto fmtSigned = [](double v) {
-                const double c = std::abs(v) < 0.005 ? 0.0 : v;
-                return QStringLiteral("%1%2V").arg(c < 0.0 ? QStringLiteral("-") : QStringLiteral("+")).arg(std::abs(c), 0, 'f', 2);
-            };
+            if (rd.clipped) {
+                m_probeClipAt = nowMs;
+                m_probeClipReason = rd.clipReason;
+            }
+            const bool clipActive = (m_probeClipAt > 0 && (nowMs - m_probeClipAt) < kProbeClipHoldMs);
+            if (!clipActive)
+                m_probeClipReason.clear();
+
             QString live = QStringLiteral("now %1 · min %2 · max %3")
-                               .arg(fmtSigned(rd.currentV), fmtSigned(m_probeHoldMin), fmtSigned(m_probeHoldMax));
-            if (m_hoveredSignalType == QStringLiteral("audio") || m_hoveredSignalType == QStringLiteral("any"))
+                               .arg(formatSignedVolts(rd.currentV),
+                                    formatSignedVolts(m_probeHoldMin),
+                                    formatSignedVolts(m_probeHoldMax));
+            if (m_hoveredSignalType == QStringLiteral("audio") || m_hoveredSignalType == QStringLiteral("any")) {
                 live += QStringLiteral(" · RMS %1V").arg(rd.rmsV, 0, 'f', 2);
+                const double holdPeak = std::max(std::abs(m_probeHoldMin), std::abs(m_probeHoldMax));
+                const double rail = std::max(std::abs(rd.limitMinV), std::abs(rd.limitMaxV));
+                if (rail > 1e-6 && holdPeak > 1e-4) {
+                    const double hdrDb = eurorack::clampVal(20.0 * std::log10(rail / holdPeak), -60.0, 99.0);
+                    live += QStringLiteral(" · HDR %1%2 dB")
+                                .arg(hdrDb >= 0.0 ? QStringLiteral("+") : QString())
+                                .arg(hdrDb, 0, 'f', 1);
+                }
+            }
+            if (clipActive)
+                live += QStringLiteral(" · CLIP (%1)").arg(m_probeClipReason);
+
             const QString nextText = m_hoveredSpecLine + QStringLiteral("   |   ") + live;
-            if (nextText != m_socketProbeText) {
+            if (nextText != m_socketProbeText || clipActive != m_socketProbeClipping) {
                 m_socketProbeText = nextText;
+                m_socketProbeClipping = clipActive;
                 emit socketProbeChanged();
             }
         }

@@ -836,6 +836,33 @@ private slots:
             {QStringLiteral("windows"), 2}
         });
         QCOMPARE(gsInsp.value("deadPorts").toArray().size(), 0);
+
+        // Verify AudioAnalysisReport distinguishes tonal harmony from white noise!
+        {
+            constexpr int kN = 48000;
+            std::vector<float> toneL(kN), toneR(kN), noiseL(kN), noiseR(kN);
+            uint32_t rng = 0x12345678u;
+            for (int i = 0; i < kN; ++i) {
+                const double t = static_cast<double>(i) / 48000.0;
+                const double env = 0.5 + 0.5 * std::sin(2.0 * 3.14159265358979323846 * 2.0 * t);
+                const float s = static_cast<float>(0.4 * env * (std::sin(2.0 * 3.14159265358979323846 * 220.0 * t)
+                                                                + 0.6 * std::sin(2.0 * 3.14159265358979323846 * 330.0 * t)));
+                toneL[static_cast<size_t>(i)] = s;
+                toneR[static_cast<size_t>(i)] = s;
+                rng = rng * 1664525u + 1013904223u;
+                const float n = static_cast<float>((static_cast<double>(rng) / 2147483648.0) - 1.0) * 0.4f;
+                noiseL[static_cast<size_t>(i)] = n;
+                noiseR[static_cast<size_t>(i)] = n;
+            }
+            const auto repTone = eurorack::analyzeStereoAudio(toneL.data(), toneR.data(), kN, 48000);
+            const auto repNoise = eurorack::analyzeStereoAudio(noiseL.data(), noiseR.data(), kN, 48000);
+            QVERIFY(repTone.spectralFlatness < 0.08);
+            QVERIFY(repTone.tonalityScore > 0.70);
+            QVERIFY(repTone.rhythmicPulse > 0.30);
+            QVERIFY(repNoise.spectralFlatness > 0.45);
+            QVERIFY(repNoise.tonalityScore < 0.40);
+            QVERIFY(repNoise.airRatio > 0.35);
+        }
     }
 
     void themeFallsBack() {
@@ -3083,6 +3110,219 @@ private slots:
                                     .arg(def->id)
                                     .arg(elapsedUs)));
         }
+    }
+
+    void audioAnalysisCoversWasmParityAndMasteringForensics() {
+        constexpr int sr = 48000;
+
+        // 1. 4x oversampled true-peak catches intersample peak on 45-deg shifted fs/4 sine.
+        {
+            constexpr int n = 4096;
+            std::vector<float> sig(n);
+            const double amp = 1.0 / std::sqrt(2.0);
+            for (int i = 0; i < n; ++i)
+                sig[static_cast<size_t>(i)] = static_cast<float>(
+                    std::sin(eurorack::kPi * 0.5 * i + eurorack::kPi * 0.25));
+            const auto rep = eurorack::analyzeStereoAudio(sig.data(), sig.data(), n, sr);
+            QCOMPARE(rep.schemaVersion, 2);
+            QVERIFY2(std::abs(rep.peakL - amp) < 0.01, qPrintable(QString::number(rep.peakL)));
+            QVERIFY2(rep.truePeakL > 0.97 && rep.truePeakL < 1.03,
+                     qPrintable(QStringLiteral("Expected intersample truePeak ~1.0, got %1").arg(rep.truePeakL)));
+            QVERIFY(rep.truePeakDbtp > rep.peakDbfs + 2.5);
+        }
+
+        // 2. Calibrated 1 kHz stereo sine -> EBU R128 gated M/S/I LUFS + LRA.
+        {
+            constexpr int n = sr * 4; // 4 s so 3 s short-term window activates
+            std::vector<float> sig(n);
+            const double peak = std::pow(10.0, -15.0 / 20.0); // RMS ~ -18 dBFS
+            for (int i = 0; i < n; ++i)
+                sig[static_cast<size_t>(i)] = static_cast<float>(peak * std::sin(eurorack::kTwoPi * 1000.0 * i / sr));
+            const auto rep = eurorack::analyzeStereoAudio(sig.data(), sig.data(), n, sr);
+            QVERIFY2(rep.integratedLufs > -16.5 && rep.integratedLufs < -13.5,
+                     qPrintable(QString::number(rep.integratedLufs)));
+            QVERIFY(std::abs(rep.momentaryLufsMax - rep.integratedLufs) < 0.8);
+            QVERIFY(std::abs(rep.shortTermLufsMax - rep.integratedLufs) < 0.8);
+            QVERIFY(rep.loudnessRangeLu < 0.5);
+            QCOMPARE(rep.clickCount, 0);
+            QVERIFY(rep.silenceRatio < 0.01);
+        }
+
+        // 3. Asymmetric L (220 Hz sine) vs R (white noise) -> independent per-channel spectra & M/S.
+        {
+            constexpr int n = sr * 2;
+            std::vector<float> l(n), r(n);
+            uint32_t rng = 0x12345678u;
+            for (int i = 0; i < n; ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                const double noise = (static_cast<double>(rng) / 2147483648.0 - 1.0) * 0.35;
+                l[static_cast<size_t>(i)] = static_cast<float>(0.35 * std::sin(eurorack::kTwoPi * 220.0 * i / sr));
+                r[static_cast<size_t>(i)] = static_cast<float>(noise);
+            }
+            const auto rep = eurorack::analyzeStereoAudio(l.data(), r.data(), n, sr);
+            QVERIFY(rep.spectralCentroidRHz > rep.spectralCentroidLHz * 5.0);
+            QVERIFY(rep.spectralFlatnessL < 0.05);
+            QVERIFY(rep.spectralFlatnessR > 0.45);
+            QVERIFY(rep.midRms > 0.05 && rep.sideRms > 0.05);
+            QVERIFY(rep.sideToMidRatio > 0.5 && rep.sideToMidRatio < 1.8);
+        }
+
+        // 4. Opposite-polarity 100 Hz sine -> sub correlation ~ -1 and severe mono-sum loss.
+        {
+            constexpr int n = sr;
+            std::vector<float> l(n), r(n);
+            for (int i = 0; i < n; ++i) {
+                const float s = static_cast<float>(0.4 * std::sin(eurorack::kTwoPi * 100.0 * i / sr));
+                l[static_cast<size_t>(i)] = s;
+                r[static_cast<size_t>(i)] = -s;
+            }
+            const auto rep = eurorack::analyzeStereoAudio(l.data(), r.data(), n, sr);
+            QVERIFY(rep.correlation < -0.99);
+            QVERIFY(rep.lowEndCorrelation < -0.98);
+            QVERIFY(rep.monoSumLossDb > 30.0);
+        }
+
+        // 5. Abrupt step discontinuity triggers clickCount >= 1.
+        {
+            constexpr int n = sr / 2;
+            std::vector<float> sig(n, 0.0f);
+            for (int i = 0; i < n; ++i)
+                sig[static_cast<size_t>(i)] = static_cast<float>(0.15 * std::sin(eurorack::kTwoPi * 120.0 * i / sr));
+            sig[n / 2] += 0.85f;
+            const auto rep = eurorack::analyzeStereoAudio(sig.data(), sig.data(), n, sr);
+            QVERIFY2(rep.clickCount >= 1, qPrintable(QString::number(rep.clickCount)));
+        }
+
+        // 6. D minor triad -> high tonality, D minor key estimate, 12-bin chroma.
+        {
+            constexpr int n = sr * 2;
+            std::vector<float> sig(n);
+            for (int i = 0; i < n; ++i) {
+                const double t = static_cast<double>(i) / sr;
+                const double v = 0.22 * std::sin(eurorack::kTwoPi * 293.665 * t)  // D4
+                                 + 0.18 * std::sin(eurorack::kTwoPi * 349.228 * t) // F4
+                                 + 0.20 * std::sin(eurorack::kTwoPi * 440.0 * t)   // A4
+                                 + 0.12 * std::sin(eurorack::kTwoPi * 146.832 * t); // D3
+                sig[static_cast<size_t>(i)] = static_cast<float>(v);
+            }
+            const auto rep = eurorack::analyzeStereoAudio(sig.data(), sig.data(), n, sr);
+            QCOMPARE(static_cast<int>(rep.chromaEnergy.size()), 12);
+            QVERIFY(rep.tonalityScore > 0.70);
+            QVERIFY(rep.spectralFlatness < 0.05);
+            QCOMPARE(rep.estimatedKey, QStringLiteral("D minor"));
+            QVERIFY(rep.keyConfidence > 0.45);
+            QVERIFY(rep.spectralContrastDb > 12.0);
+            QVERIFY2(std::abs(rep.tuningOffsetCents) < 4.0, qPrintable(QString::number(rep.tuningOffsetCents)));
+            QVERIFY2(rep.intonationErrorCents < 4.0, qPrintable(QString::number(rep.intonationErrorCents)));
+            QVERIFY(rep.inTuneRatio > 0.95);
+            QVERIFY(rep.scaleFitRatio > 0.95);
+        }
+
+        // 7. Out-of-tune dual-oscillator test (+35 cents global & clashing detuned pair).
+        {
+            constexpr int n = sr * 2;
+            std::vector<float> sharp(n), clash(n);
+            const double fA_sharp = 440.0 * std::pow(2.0, 35.0 / 1200.0);
+            const double fE_sharp = 659.255 * std::pow(2.0, 35.0 / 1200.0);
+            const double fClash = 440.0 * std::pow(2.0, 40.0 / 1200.0);
+            for (int i = 0; i < n; ++i) {
+                const double t = static_cast<double>(i) / sr;
+                sharp[static_cast<size_t>(i)] = static_cast<float>(
+                    0.3 * std::sin(eurorack::kTwoPi * fA_sharp * t)
+                    + 0.25 * std::sin(eurorack::kTwoPi * fE_sharp * t));
+                clash[static_cast<size_t>(i)] = static_cast<float>(
+                    0.3 * std::sin(eurorack::kTwoPi * 261.626 * t)
+                    + 0.3 * std::sin(eurorack::kTwoPi * fClash * t));
+            }
+            const auto repS = eurorack::analyzeStereoAudio(sharp.data(), sharp.data(), n, sr);
+            QVERIFY2(repS.tuningOffsetCents > 28.0 && repS.tuningOffsetCents < 42.0,
+                     qPrintable(QString::number(repS.tuningOffsetCents)));
+            QVERIFY(repS.inTuneRatio < 0.15);
+
+            const auto repC = eurorack::analyzeStereoAudio(clash.data(), clash.data(), n, sr);
+            QVERIFY2(repC.intonationErrorCents > 14.0, qPrintable(QString::number(repC.intonationErrorCents)));
+        }
+    }
+
+    void socketInspectionCatchesInOutClippingAndUnroutedAudio() {
+        Backend backend(nullptr, true);
+
+        // Clean patch: single raw vco -> vca (0.6 gain) -> out (zero false-positive clips on nominal VCO!).
+        backend.newRack();
+        const QString vco1 = backend.addModule(QStringLiteral("vco"), 1);
+        const QString vca1 = backend.addModule(QStringLiteral("vca"), 1);
+        const QString out1 = backend.addModule(QStringLiteral("out"), 1);
+        QVERIFY(backend.setModuleParam(vca1, QStringLiteral("ch1Gain"), 0.6));
+        QVERIFY(backend.connectCable(vco1, QStringLiteral("ramp"), vca1, QStringLiteral("ch1In")));
+        QVERIFY(backend.connectCable(vca1, QStringLiteral("ch1Out"), out1, QStringLiteral("L")));
+        QVERIFY(backend.connectCable(vca1, QStringLiteral("ch1Out"), out1, QStringLiteral("R")));
+
+        const QJsonObject cleanRep = eurorack::RackEngine::inspectAllModules(
+            &backend.pluginRegistry(), nullptr, backend.topology(), 48000, 1.0, 2);
+        QVERIFY(cleanRep.value(QStringLiteral("inputPortCount")).toInt() >= 3);
+        QVERIFY(cleanRep.value(QStringLiteral("outputPortCount")).toInt() >= 2);
+        QCOMPARE(cleanRep.value(QStringLiteral("clippedPortCount")).toInt(), 0);
+        QCOMPARE(cleanRep.value(QStringLiteral("unroutedOutputs")).toArray().size(), 0);
+
+        // Overdriven patch: 3 hot oscillators summed at lvl=1.0 in mix -> vcf.audio & out.L + 1 uncabled vco.
+        backend.newRack();
+        const QString o1 = backend.addModule(QStringLiteral("vco"), 1);
+        const QString o2 = backend.addModule(QStringLiteral("vco"), 1);
+        const QString o3 = backend.addModule(QStringLiteral("vco"), 1);
+        const QString orphan = backend.addModule(QStringLiteral("vco"), 1);
+        const QString mix = backend.addModule(QStringLiteral("mix"), 1);
+        const QString vcf = backend.addModule(QStringLiteral("vcf"), 1);
+        const QString out = backend.addModule(QStringLiteral("out"), 1);
+        QVERIFY(backend.setModuleParam(mix, QStringLiteral("lvl1"), 1.0));
+        QVERIFY(backend.setModuleParam(mix, QStringLiteral("lvl2"), 1.0));
+        QVERIFY(backend.setModuleParam(mix, QStringLiteral("lvl3"), 1.0));
+        QVERIFY(backend.connectCable(o1, QStringLiteral("ramp"), mix, QStringLiteral("in1")));
+        QVERIFY(backend.connectCable(o2, QStringLiteral("ramp"), mix, QStringLiteral("in2")));
+        QVERIFY(backend.connectCable(o3, QStringLiteral("ramp"), mix, QStringLiteral("in3")));
+        QVERIFY(backend.connectCable(mix, QStringLiteral("out"), vcf, QStringLiteral("audio")));
+        QVERIFY(backend.connectCable(mix, QStringLiteral("out"), out, QStringLiteral("L")));
+        QVERIFY(backend.connectCable(vcf, QStringLiteral("lpf"), out, QStringLiteral("R")));
+
+        const QJsonObject hotRep = eurorack::RackEngine::inspectAllModules(
+            &backend.pluginRegistry(), nullptr, backend.topology(), 48000, 1.0, 2);
+        const QJsonArray clipped = hotRep.value(QStringLiteral("clippedPorts")).toArray();
+        QVERIFY2(clipped.size() >= 2, qPrintable(QString::number(clipped.size())));
+        bool sawVcfInOverrun = false;
+        bool sawOutLOverrun = false;
+        for (const QJsonValue &v : clipped) {
+            const QJsonObject c = v.toObject();
+            if (c.value(QStringLiteral("port")).toString() == vcf + QStringLiteral(".audio")
+                && c.value(QStringLiteral("direction")).toString() == QStringLiteral("in")
+                && c.value(QStringLiteral("reason")).toString() == QStringLiteral("rail-overrun")) {
+                sawVcfInOverrun = true;
+            }
+            if (c.value(QStringLiteral("port")).toString() == out + QStringLiteral(".L")
+                && c.value(QStringLiteral("direction")).toString() == QStringLiteral("in")) {
+                sawOutLOverrun = true;
+            }
+        }
+        QVERIFY(sawVcfInOverrun);
+        QVERIFY(sawOutLOverrun);
+
+        const QJsonArray unrouted = hotRep.value(QStringLiteral("unroutedOutputs")).toArray();
+        QVERIFY(!unrouted.isEmpty());
+        QCOMPARE(unrouted.first().toObject().value(QStringLiteral("moduleId")).toString(), orphan);
+
+        // Backend diagnostics model converts report into structured Code-panel rows.
+        backend.applySocketInspectionReport(hotRep);
+        QVERIFY(backend.socketClippedCount() >= 2);
+        QVERIFY(backend.socketDiagnosticCount() >= 3);
+
+        // Wait-free RT hover probe captures rail overrun across multi-block render.
+        backend.engine().setHoverProbe(vcf, QStringLiteral("audio"), false);
+        std::vector<float> tmp(4096 * 2, 0.0f);
+        backend.renderOfflineFrames(tmp.data(), 4096);
+        const eurorack::SocketProbeReading pr = backend.engine().hoverProbeReading();
+        QVERIFY(pr.valid);
+        QVERIFY(pr.clipped);
+        QVERIFY(pr.overrunSamples > 0);
+        QCOMPARE(pr.clipReason, QStringLiteral("rail-overrun"));
+        QVERIFY(pr.headroomDb < 0.0);
     }
 };
 

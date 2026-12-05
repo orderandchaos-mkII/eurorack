@@ -1305,6 +1305,13 @@ ApplicationWindow {
                                 }
                             }
 
+                            IndustrialButton {
+                                objectName: "scanSocketsButton"
+                                text: backend.socketScanRunning ? qsTr("Scanning...") : qsTr("Scan Sockets")
+                                enabled: !backend.socketScanRunning
+                                onClicked: backend.runSocketDiagnostics(4.0)
+                            }
+
                             Item { Layout.fillWidth: true }
 
                             Label {
@@ -1400,7 +1407,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     wrapMode: Text.Wrap
                                     font.family: "monospace"
-                                    font.pixelSize: 11
+                                    font.pixelSize: 10
                                     color: backend.scriptHasError
                                         ? (theme.colors.red || theme.accent)
                                         : (theme.colors.muted || theme.foreground)
@@ -1409,7 +1416,137 @@ ApplicationWindow {
                                         : qsTr("Compatible with eurorackjs.orderandchaos.xyz Patch Script. Press Ctrl+Enter to apply.")
                                 }
 
-                                Item { Layout.fillHeight: true }
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 1
+                                    color: Qt.alpha(theme.foreground, 0.35)
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        font.family: "monospace"
+                                        font.pixelSize: 10
+                                        font.weight: Font.Black
+                                        color: backend.socketClippedCount > 0
+                                            ? (theme.colors.red || theme.accent)
+                                            : theme.foreground
+                                        text: backend.socketDiagnosticCount > 0
+                                            ? qsTr("Socket Signals (%1)").arg(backend.socketDiagnosticCount).toUpperCase()
+                                            : qsTr("Socket Signals").toUpperCase()
+                                    }
+
+                                    Label {
+                                        visible: backend.socketClippedCount > 0
+                                        font.family: "monospace"
+                                        font.pixelSize: 9
+                                        font.weight: Font.Black
+                                        color: theme.colors.red || theme.accent
+                                        text: qsTr("%1 CLIP").arg(backend.socketClippedCount)
+                                    }
+                                }
+
+                                Label {
+                                    objectName: "socketDiagnosticsStatus"
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    font.family: "monospace"
+                                    font.pixelSize: 9
+                                    color: backend.socketClippedCount > 0
+                                        ? (theme.colors.red || theme.accent)
+                                        : (backend.socketScanStale
+                                           ? (theme.colors.yellow || theme.accent)
+                                           : (theme.colors.muted || theme.foreground))
+                                    text: backend.socketScanStatus !== ""
+                                        ? backend.socketScanStatus
+                                        : qsTr("Click Scan Sockets to inspect every IN/OUT socket for rail clipping, wild pitch, or unrouted audio.")
+                                }
+
+                                ListView {
+                                    objectName: "socketDiagnosticsList"
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    clip: true
+                                    spacing: 4
+                                    model: backend.socketDiagnostics
+                                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        width: ListView.view.width
+                                        implicitHeight: diagRow.implicitHeight + 8
+                                        color: diagMouse.containsMouse ? theme.accent : theme.background
+                                        border.width: 1
+                                        border.color: modelData.severity === "error"
+                                            ? (theme.colors.red || theme.foreground)
+                                            : Qt.alpha(theme.foreground, 0.55)
+
+                                        RowLayout {
+                                            id: diagRow
+                                            anchors.fill: parent
+                                            anchors.margins: 4
+                                            spacing: 6
+
+                                            Label {
+                                                Layout.preferredWidth: 36
+                                                font.family: "monospace"
+                                                font.pixelSize: 9
+                                                font.weight: Font.Black
+                                                color: diagMouse.containsMouse
+                                                    ? theme.accentForeground
+                                                    : (modelData.severity === "error"
+                                                       ? (theme.colors.red || theme.accent)
+                                                       : (modelData.severity === "warn"
+                                                          ? (theme.colors.yellow || theme.accent)
+                                                          : theme.foreground))
+                                                text: String(modelData.tag)
+                                            }
+
+                                            Label {
+                                                Layout.preferredWidth: 22
+                                                font.family: "monospace"
+                                                font.pixelSize: 9
+                                                color: diagMouse.containsMouse
+                                                    ? theme.accentForeground
+                                                    : (theme.colors.muted || theme.foreground)
+                                                text: String(modelData.direction)
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                elide: Text.ElideRight
+                                                font.family: "monospace"
+                                                font.pixelSize: 9
+                                                font.bold: true
+                                                color: diagMouse.containsMouse ? theme.accentForeground : theme.foreground
+                                                text: String(modelData.socket) + "  " + String(modelData.range)
+                                            }
+
+                                            Label {
+                                                elide: Text.ElideRight
+                                                Layout.maximumWidth: 185
+                                                font.family: "monospace"
+                                                font.pixelSize: 9
+                                                color: diagMouse.containsMouse
+                                                    ? theme.accentForeground
+                                                    : (theme.colors.muted || theme.foreground)
+                                                text: String(modelData.detail)
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: diagMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            enabled: String(modelData.moduleId) !== ""
+                                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                            onClicked: backend.selectModule(String(modelData.moduleId), false, false)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1442,8 +1579,14 @@ ApplicationWindow {
                         elide: Text.ElideRight
                         font.family: "monospace"
                         font.pixelSize: 10
-                        font.bold: win.pendingModuleId !== ""
-                        color: win.pendingModuleId !== "" ? theme.accent : (theme.colors.muted || theme.foreground)
+                        font.bold: win.pendingModuleId !== "" || backend.socketProbeClipping
+                        color: {
+                            if (win.pendingModuleId !== "")
+                                return theme.accent
+                            if (backend.socketProbeClipping && backend.socketProbeText !== "")
+                                return theme.colors.red || theme.accent
+                            return theme.colors.muted || theme.foreground
+                        }
                         text: {
                             if (backend.midiLearnActive) {
                                 return backend.midiLearnTarget !== ""

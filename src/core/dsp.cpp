@@ -9,8 +9,228 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <queue>
 
 namespace eurorack {
+
+namespace {
+
+constexpr double kRailOverrunEpsV = 0.005;
+constexpr double kAudioRailSatMarginV = 0.010;
+constexpr double kMasterOutCeilingV = 4.95;
+constexpr int kAudioRailSatMinSamples = 8;
+constexpr double kWildPitchLimitV = 3.2;
+constexpr double kUvScale = 1e6;
+
+double round2(double v) { return std::round(v * 100.0) / 100.0; }
+double round4(double v) { return std::round(v * 10000.0) / 10000.0; }
+
+int64_t voltsToUv(double v) {
+    const double clamped = clampVal(v, -1000.0, 1000.0);
+    return static_cast<int64_t>(std::llround(clamped * kUvScale));
+}
+
+void atomicMinRelaxed(std::atomic<int64_t> &target, int64_t value) {
+    int64_t cur = target.load(std::memory_order_relaxed);
+    while (value < cur && !target.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {
+    }
+}
+
+void atomicMaxRelaxed(std::atomic<int64_t> &target, int64_t value) {
+    int64_t cur = target.load(std::memory_order_relaxed);
+    while (value > cur && !target.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {
+    }
+}
+
+PortDef resolvePortDef(const PluginRegistry *registry, const QString &typeId,
+                       const QString &portId, bool isOutput) {
+    PortDef fallback;
+    fallback.port = portId;
+    fallback.signal = SignalType::Any;
+    fallback = PluginRegistry::normalizePort(fallback, !isOutput);
+    if (!registry)
+        return fallback;
+    const ModuleDefinition *def = registry->moduleDefinition(typeId);
+    if (!def)
+        return fallback;
+    const QList<PortDef> &list = isOutput ? def->ui.outputs : def->ui.inputs;
+    for (const PortDef &raw : list) {
+        if (raw.port == portId)
+            return PluginRegistry::normalizePort(raw, !isOutput);
+    }
+    return fallback;
+}
+
+bool isMasterOutInput(const QString &typeId, const QString &portId, bool isOutput) {
+    return !isOutput && typeId == QLatin1String("out")
+           && (portId == QLatin1String("L") || portId == QLatin1String("R"));
+}
+
+// Raw unattenuated full-scale binary/noise sources that have no output level knob and
+// mathematically produce nominal ±5.0 V waveforms inside their declared [-5, +5] V contract.
+// Hard rail overruns (> ±5.005 V) are still enforced strictly on these sockets, and downstream
+// processor inputs are still checked for saturation.
+bool isFullScaleNominalOutput(const QString &typeId, const QString &portId, bool isOutput) {
+    if (!isOutput)
+        return false;
+    if (typeId == QLatin1String("nse") && portId == QLatin1String("noise"))
+        return true;
+    if (typeId == QLatin1String("pwm") && (portId == QLatin1String("out") || portId == QLatin1String("inv")))
+        return true;
+    return false;
+}
+
+// Single source of truth for per-sample socket rail clipping checks.
+// Nominal VcoModule waveforms peak at softLimitVoltage(5.0, 5.0, 0.96) = 4.9264 V,
+// staying cleanly beneath (5.0 - kAudioRailSatMarginV) = 4.990 V.
+inline void evaluateSocketSample(double v, double limitMinV, double limitMaxV,
+                                 bool isAudio, bool isMasterOut,
+                                 bool &overrun, bool &railHit) {
+    const bool hasRange = (limitMaxV > limitMinV);
+    overrun = hasRange && (v > limitMaxV + kRailOverrunEpsV || v < limitMinV - kRailOverrunEpsV);
+    railHit = false;
+    if (!hasRange)
+        return;
+    if (isMasterOut) {
+        railHit = (std::abs(v) >= kMasterOutCeilingV);
+    } else if (isAudio) {
+        railHit = (v >= limitMaxV - kAudioRailSatMarginV || v <= limitMinV + kAudioRailSatMarginV);
+    }
+}
+
+QString classifySocketClip(int64_t overrunSamples, int64_t railHitSamples,
+                           bool isMasterOut, int satMinSamples) {
+    if (overrunSamples > 0)
+        return QStringLiteral("rail-overrun");
+    if (isMasterOut && railHitSamples > 0)
+        return QStringLiteral("master-rail");
+    if (railHitSamples >= satMinSamples)
+        return QStringLiteral("rail-saturated");
+    return {};
+}
+
+double computeHeadroomDb(double peakAbs, double limitMinV, double limitMaxV) {
+    const double rail = std::max(std::abs(limitMinV), std::abs(limitMaxV));
+    if (rail <= 1e-6)
+        return 0.0;
+    if (peakAbs <= 1e-6)
+        return 144.0;
+    return clampVal(20.0 * std::log10(rail / peakAbs), -60.0, 144.0);
+}
+
+bool isDisplayOrPassiveType(const QString &typeId) {
+    return typeId == QLatin1String("scope")
+           || typeId == QLatin1String("spectrum")
+           || typeId == QLatin1String("spectrogram")
+           || typeId == QLatin1String("plot")
+           || typeId == QLatin1String("tuner")
+           || typeId == QLatin1String("vu")
+           || typeId == QLatin1String("db")
+           || typeId == QLatin1String("meter")
+           || typeId == QLatin1String("spacer")
+           || typeId == QLatin1String("notes");
+}
+
+bool isAudioBridgeUtilityType(const QString &typeId) {
+    return typeId == QLatin1String("mix")
+           || typeId == QLatin1String("vca")
+           || typeId == QLatin1String("atten")
+           || typeId == QLatin1String("xfade")
+           || typeId == QLatin1String("pan")
+           || typeId == QLatin1String("mult")
+           || typeId == QLatin1String("matrix")
+           || typeId == QLatin1String("mutes")
+           || typeId == QLatin1String("switch");
+}
+
+QString socketKey(const QString &modId, const QString &portId, bool isOutput) {
+    return (isOutput ? QStringLiteral("out:") : QStringLiteral("in:"))
+           + modId + QLatin1Char('.') + portId;
+}
+
+QSet<QString> computeOutReachableModules(const RackTopology &topology) {
+    QHash<QString, QStringList> reverseAdj;
+    for (const CableConnection &c : topology.cables)
+        reverseAdj[c.toModule].append(c.fromModule);
+
+    QSet<QString> reachable;
+    std::queue<QString> q;
+    for (const ModulePlacement &m : topology.modules) {
+        if (m.type == QLatin1String("out") && !reachable.contains(m.id)) {
+            reachable.insert(m.id);
+            q.push(m.id);
+        }
+    }
+    while (!q.empty()) {
+        const QString cur = q.front();
+        q.pop();
+        const auto it = reverseAdj.constFind(cur);
+        if (it == reverseAdj.constEnd())
+            continue;
+        for (const QString &prev : it.value()) {
+            if (!reachable.contains(prev)) {
+                reachable.insert(prev);
+                q.push(prev);
+            }
+        }
+    }
+    return reachable;
+}
+
+QSet<QString> computeAudioCarryingSockets(const PluginRegistry *registry,
+                                          const RackTopology &topology) {
+    QHash<QString, QString> typeByMod;
+    for (const ModulePlacement &m : topology.modules)
+        typeByMod.insert(m.id, m.type);
+
+    QSet<QString> audioKeys;
+    for (const CableConnection &c : topology.cables) {
+        const PortDef src = resolvePortDef(registry, typeByMod.value(c.fromModule), c.fromPort, true);
+        const PortDef dst = resolvePortDef(registry, typeByMod.value(c.toModule), c.toPort, false);
+        if (src.signal == SignalType::Audio || dst.signal == SignalType::Audio) {
+            audioKeys.insert(socketKey(c.fromModule, c.fromPort, true));
+            audioKeys.insert(socketKey(c.toModule, c.toPort, false));
+        }
+    }
+
+    // Fixed-point propagation through SignalType::Any sockets on audio-routing utilities.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        QSet<QString> audioBridgeMods;
+        for (const CableConnection &c : topology.cables) {
+            const QString srcK = socketKey(c.fromModule, c.fromPort, true);
+            const QString dstK = socketKey(c.toModule, c.toPort, false);
+            if (audioKeys.contains(srcK) != audioKeys.contains(dstK)) {
+                const PortDef src = resolvePortDef(registry, typeByMod.value(c.fromModule), c.fromPort, true);
+                const PortDef dst = resolvePortDef(registry, typeByMod.value(c.toModule), c.toPort, false);
+                if (audioKeys.contains(srcK) && dst.signal == SignalType::Any) {
+                    audioKeys.insert(dstK);
+                    changed = true;
+                } else if (audioKeys.contains(dstK) && src.signal == SignalType::Any) {
+                    audioKeys.insert(srcK);
+                    changed = true;
+                }
+            }
+            if (audioKeys.contains(dstK) && isAudioBridgeUtilityType(typeByMod.value(c.toModule)))
+                audioBridgeMods.insert(c.toModule);
+        }
+        for (const CableConnection &c : topology.cables) {
+            if (!audioBridgeMods.contains(c.fromModule))
+                continue;
+            const PortDef src = resolvePortDef(registry, typeByMod.value(c.fromModule), c.fromPort, true);
+            const QString srcK = socketKey(c.fromModule, c.fromPort, true);
+            if (src.signal == SignalType::Any && !audioKeys.contains(srcK)) {
+                audioKeys.insert(srcK);
+                changed = true;
+            }
+        }
+    }
+    return audioKeys;
+}
+
+} // namespace
 
 RackEngine::RackEngine(PluginRegistry *registry, MidiService *midi, int sampleRate, int blockSize)
     : m_registry(registry),
@@ -723,13 +943,19 @@ void RackEngine::processBlock(Graph *graph) {
         graph->ledValues[i].store(v, std::memory_order_relaxed);
     }
 
-    // Lock-free hovered-socket voltage probe accumulation.
+    // Lock-free hovered-socket voltage probe accumulation (POD only — zero heap allocations).
     if (const float *probeBuf = m_probeBuffer.load(std::memory_order_acquire)) {
-        SocketProbeReading rd;
+        ProbeBlockStats rd;
         rd.valid = true;
         rd.samples = m_blockSize;
         double minV = 1e30, maxV = -1e30, sumV = 0.0, sumSq = 0.0;
         int finiteN = 0;
+        int overrunN = 0;
+        int railHitN = 0;
+        const double limMin = m_probeLimitMinV;
+        const double limMax = m_probeLimitMaxV;
+        const bool isAud = m_probeIsAudio;
+        const bool isOut = m_probeIsMasterOut;
         for (int i = 0; i < m_blockSize; ++i) {
             const float v = probeBuf[i];
             if (std::isfinite(v)) {
@@ -739,6 +965,13 @@ void RackEngine::processBlock(Graph *graph) {
                 sumV += d;
                 sumSq += d * d;
                 ++finiteN;
+                bool overrun = false;
+                bool railHit = false;
+                evaluateSocketSample(d, limMin, limMax, isAud, isOut, overrun, railHit);
+                if (overrun)
+                    ++overrunN;
+                if (overrun || railHit)
+                    ++railHitN;
             } else {
                 ++rd.nonFiniteCount;
             }
@@ -750,7 +983,13 @@ void RackEngine::processBlock(Graph *graph) {
             rd.maxV = maxV;
             rd.dcOffsetV = sumV / static_cast<double>(finiteN);
             rd.rmsV = std::sqrt(sumSq / static_cast<double>(finiteN));
+            atomicMinRelaxed(m_probeStickyMinUv, voltsToUv(minV));
+            atomicMaxRelaxed(m_probeStickyMaxUv, voltsToUv(maxV));
         }
+        if (overrunN > 0)
+            m_probeOverrunAccum.fetch_add(overrunN, std::memory_order_relaxed);
+        if (railHitN > 0)
+            m_probeClipAccum.fetch_add(railHitN, std::memory_order_relaxed);
         const int pWrite = 1 - m_pubProbeIdx.load(std::memory_order_relaxed);
         m_probeReadings[static_cast<size_t>(pWrite)] = rd;
         m_pubProbeIdx.store(pWrite, std::memory_order_release);
@@ -858,7 +1097,7 @@ void RackEngine::flushBackgroundIo() {
 }
 
 void RackEngine::setHoverProbe(const QString &moduleId, const QString &portId, bool isOutput) {
-    // Disarm the RT probe reader before touching m_probeReadings so the audio thread
+    // Disarm the RT probe reader before touching m_probeReadings/limits so the audio thread
     // never races on the double-buffered reading slots.
     m_probeBuffer.store(nullptr, std::memory_order_release);
     if (!m_graph || moduleId.isEmpty() || portId.isEmpty())
@@ -869,8 +1108,21 @@ void RackEngine::setHoverProbe(const QString &moduleId, const QString &portId, b
     const float *buf = isOutput ? it->second->outputBuffer(portId) : it->second->inputBuffer(portId);
     if (!buf)
         return;
+
+    const QString typeId = it->second->typeId();
+    const PortDef pd = resolvePortDef(m_registry, typeId, portId, isOutput);
+    m_probeLimitMinV = pd.minVoltage;
+    m_probeLimitMaxV = pd.maxVoltage;
+    m_probeSignalType = signalTypeName(pd.signal);
+    m_probeIsAudio = (pd.signal == SignalType::Audio)
+                     && !isFullScaleNominalOutput(typeId, portId, isOutput);
+    m_probeIsMasterOut = isMasterOutInput(typeId, portId, isOutput);
     m_probeReadings[0] = {};
     m_probeReadings[1] = {};
+    m_probeClipAccum.store(0, std::memory_order_relaxed);
+    m_probeOverrunAccum.store(0, std::memory_order_relaxed);
+    m_probeStickyMinUv.store(std::numeric_limits<int64_t>::max(), std::memory_order_relaxed);
+    m_probeStickyMaxUv.store(std::numeric_limits<int64_t>::min(), std::memory_order_relaxed);
     m_probeBuffer.store(buf, std::memory_order_release);
 }
 
@@ -882,7 +1134,39 @@ SocketProbeReading RackEngine::hoverProbeReading() const {
     if (!m_probeBuffer.load(std::memory_order_acquire))
         return {};
     const int idx = m_pubProbeIdx.load(std::memory_order_acquire);
-    return m_probeReadings[static_cast<size_t>(idx)];
+    const ProbeBlockStats &st = m_probeReadings[static_cast<size_t>(idx)];
+    SocketProbeReading out;
+    out.valid = st.valid;
+    out.samples = st.samples;
+    out.currentV = st.currentV;
+    out.minV = st.minV;
+    out.maxV = st.maxV;
+    out.rmsV = st.rmsV;
+    out.dcOffsetV = st.dcOffsetV;
+    out.nonFiniteCount = st.nonFiniteCount;
+    out.limitMinV = m_probeLimitMinV;
+    out.limitMaxV = m_probeLimitMaxV;
+    out.isAudio = m_probeIsAudio || m_probeIsMasterOut;
+    out.signalType = m_probeSignalType;
+
+    const int64_t stickyMin = m_probeStickyMinUv.exchange(std::numeric_limits<int64_t>::max(),
+                                                          std::memory_order_acq_rel);
+    const int64_t stickyMax = m_probeStickyMaxUv.exchange(std::numeric_limits<int64_t>::min(),
+                                                          std::memory_order_acq_rel);
+    if (st.valid && stickyMin != std::numeric_limits<int64_t>::max())
+        out.minV = std::min(out.minV, static_cast<double>(stickyMin) / kUvScale);
+    if (st.valid && stickyMax != std::numeric_limits<int64_t>::min())
+        out.maxV = std::max(out.maxV, static_cast<double>(stickyMax) / kUvScale);
+
+    out.overrunSamples = m_probeOverrunAccum.exchange(0, std::memory_order_acq_rel);
+    const int totalHits = m_probeClipAccum.exchange(0, std::memory_order_acq_rel);
+    const int satHits = std::max(0, totalHits - out.overrunSamples);
+    out.clipReason = classifySocketClip(out.overrunSamples, satHits, m_probeIsMasterOut, 1);
+    out.clipped = !out.clipReason.isEmpty();
+    out.clippedSamples = totalHits;
+    const double peakAbs = std::max(std::abs(out.minV), std::abs(out.maxV));
+    out.headroomDb = computeHeadroomDb(peakAbs, out.limitMinV, out.limitMaxV);
+    return out;
 }
 
 bool RackEngine::startCapture(int targetFrames) {
@@ -956,26 +1240,47 @@ QJsonObject RackEngine::inspectAllModules(PluginRegistry *registry, MidiService 
         QString moduleId;
         QString typeId;
         QString portId;
+        QString signalName;
+        SignalType signal = SignalType::Any;
         bool isOutput = true;
+        bool isAudioPath = false;
+        bool isMasterOut = false;
+        bool isConnected = true;
+        double limitMinV = -10.0;
+        double limitMaxV = 10.0;
         const float *buf = nullptr;
         double minV = 1e30;
         double maxV = -1e30;
         double sumV = 0.0;
         double sumSq = 0.0;
+        double prevV = 0.0;
+        bool hasPrev = false;
+        int64_t zeroCrossings = 0;
         int64_t finiteN = 0;
         int64_t nonFiniteN = 0;
+        int64_t railOverrunN = 0;
+        int64_t railHitN = 0;
         std::vector<double> winMin;
         std::vector<double> winMax;
         std::vector<double> winSumSq;
         std::vector<int64_t> winN;
     };
 
-    // Watch every connected output port + every audio-output module's L/R inputs.
+    const QSet<QString> outReachable = computeOutReachableModules(topology);
+    const QSet<QString> audioSockets = computeAudioCarryingSockets(registry, topology);
+
+    // Watch BOTH ends (OUT and IN) of every connected cable, plus every OUT module's L/R inputs,
+    // and primary audio outputs of isolated non-analyzer modules so unrouted voices are caught.
     QSet<QString> seenPorts;
+    QSet<QString> connectedKeys;
+    for (const CableConnection &c : topology.cables) {
+        connectedKeys.insert(socketKey(c.fromModule, c.fromPort, true));
+        connectedKeys.insert(socketKey(c.toModule, c.toPort, false));
+    }
+
     std::vector<PortAcc> ports;
-    auto addPort = [&](const QString &modId, const QString &portId, bool isOutput) {
-        const QString key = (isOutput ? QStringLiteral("out:") : QStringLiteral("in:"))
-                            + modId + QLatin1Char('.') + portId;
+    auto addPort = [&](const QString &modId, const QString &portId, bool isOutput, bool connected) {
+        const QString key = socketKey(modId, portId, isOutput);
         if (seenPorts.contains(key))
             return;
         auto it = graph->instances.find(modId);
@@ -986,11 +1291,22 @@ QJsonObject RackEngine::inspectAllModules(PluginRegistry *registry, MidiService 
         if (!ptr)
             return;
         seenPorts.insert(key);
+        const QString typeId = it->second->typeId();
+        const PortDef pd = resolvePortDef(registry, typeId, portId, isOutput);
         PortAcc acc;
         acc.moduleId = modId;
-        acc.typeId = it->second->typeId();
+        acc.typeId = typeId;
         acc.portId = portId;
+        acc.signal = pd.signal;
+        acc.signalName = signalTypeName(pd.signal);
         acc.isOutput = isOutput;
+        acc.isMasterOut = isMasterOutInput(typeId, portId, isOutput);
+        acc.isAudioPath = ((pd.signal == SignalType::Audio) || acc.isMasterOut
+                           || audioSockets.contains(key))
+                          && !isFullScaleNominalOutput(typeId, portId, isOutput);
+        acc.isConnected = connected;
+        acc.limitMinV = pd.minVoltage;
+        acc.limitMaxV = pd.maxVoltage;
         acc.buf = ptr;
         acc.winMin.assign(static_cast<size_t>(nWin), 1e30);
         acc.winMax.assign(static_cast<size_t>(nWin), -1e30);
@@ -999,12 +1315,55 @@ QJsonObject RackEngine::inspectAllModules(PluginRegistry *registry, MidiService 
         ports.push_back(std::move(acc));
     };
 
-    for (const CableConnection &c : topology.cables)
-        addPort(c.fromModule, c.fromPort, true);
+    for (const CableConnection &c : topology.cables) {
+        addPort(c.fromModule, c.fromPort, true, true);
+        addPort(c.toModule, c.toPort, false, true);
+    }
     for (const ModulePlacement &m : topology.modules) {
         if (m.type == QLatin1String("out")) {
-            addPort(m.id, QStringLiteral("L"), false);
-            addPort(m.id, QStringLiteral("R"), false);
+            addPort(m.id, QStringLiteral("L"), false,
+                    connectedKeys.contains(socketKey(m.id, QStringLiteral("L"), false)));
+            addPort(m.id, QStringLiteral("R"), false,
+                    connectedKeys.contains(socketKey(m.id, QStringLiteral("R"), false)));
+        }
+    }
+
+    // Track unrouted audio probe candidates on modules with zero path to any OUT module.
+    std::vector<PortAcc> unroutedProbes;
+    for (const ModulePlacement &m : topology.modules) {
+        if (m.type == QLatin1String("out") || outReachable.contains(m.id)
+            || isDisplayOrPassiveType(m.type) || !registry)
+            continue;
+        const ModuleDefinition *def = registry->moduleDefinition(m.type);
+        if (!def)
+            continue;
+        auto it = graph->instances.find(m.id);
+        if (it == graph->instances.end() || !it->second)
+            continue;
+        for (const PortDef &raw : def->ui.outputs) {
+            const PortDef pd = PluginRegistry::normalizePort(raw, false);
+            if (pd.signal != SignalType::Audio)
+                continue;
+            const QString key = socketKey(m.id, pd.port, true);
+            if (seenPorts.contains(key))
+                continue;
+            const float *ptr = it->second->outputBuffer(pd.port);
+            if (!ptr)
+                continue;
+            PortAcc acc;
+            acc.moduleId = m.id;
+            acc.typeId = m.type;
+            acc.portId = pd.port;
+            acc.signal = pd.signal;
+            acc.signalName = signalTypeName(pd.signal);
+            acc.isOutput = true;
+            acc.isAudioPath = true;
+            acc.isConnected = false;
+            acc.limitMinV = pd.minVoltage;
+            acc.limitMaxV = pd.maxVoltage;
+            acc.buf = ptr;
+            unroutedProbes.push_back(std::move(acc));
+            break; // First active audio output is enough to flag an uncabled module once.
         }
     }
 
@@ -1040,6 +1399,16 @@ QJsonObject RackEngine::inspectAllModules(PluginRegistry *registry, MidiService 
                 double wMax = p.winMax[wu];
                 double wSq = p.winSumSq[wu];
                 int64_t wN = p.winN[wu];
+                double prev = p.prevV;
+                bool hasPrev = p.hasPrev;
+                int64_t zc = p.zeroCrossings;
+                int64_t ovN = p.railOverrunN;
+                int64_t rhN = p.railHitN;
+                const double limMin = p.limitMinV;
+                const double limMax = p.limitMaxV;
+                const bool isAud = p.isAudioPath;
+                const bool isOut = p.isMasterOut;
+
                 for (int i = 0; i < bs; ++i) {
                     const float v = buf[i];
                     if (std::isfinite(v)) {
@@ -1052,6 +1421,17 @@ QJsonObject RackEngine::inspectAllModules(PluginRegistry *registry, MidiService 
                         const double sq = d * d;
                         p.sumSq += sq;
                         wSq += sq;
+                        if (hasPrev && ((prev <= 0.0 && d > 0.0) || (prev >= 0.0 && d < 0.0)))
+                            ++zc;
+                        prev = d;
+                        hasPrev = true;
+                        bool overrun = false;
+                        bool railHit = false;
+                        evaluateSocketSample(d, limMin, limMax, isAud, isOut, overrun, railHit);
+                        if (overrun)
+                            ++ovN;
+                        else if (railHit)
+                            ++rhN;
                         ++p.finiteN;
                         ++wN;
                     } else {
@@ -1062,6 +1442,23 @@ QJsonObject RackEngine::inspectAllModules(PluginRegistry *registry, MidiService 
                 p.winMax[wu] = wMax;
                 p.winSumSq[wu] = wSq;
                 p.winN[wu] = wN;
+                p.prevV = prev;
+                p.hasPrev = hasPrev;
+                p.zeroCrossings = zc;
+                p.railOverrunN = ovN;
+                p.railHitN = rhN;
+            }
+
+            for (PortAcc &up : unroutedProbes) {
+                const float *buf = up.buf;
+                for (int i = 0; i < bs; ++i) {
+                    const float v = buf[i];
+                    if (std::isfinite(v)) {
+                        const double d = static_cast<double>(v);
+                        up.sumSq += d * d;
+                        ++up.finiteN;
+                    }
+                }
             }
         }
         allL.insert(allL.end(), winL.begin(), winL.end());
@@ -1077,65 +1474,171 @@ QJsonObject RackEngine::inspectAllModules(PluginRegistry *registry, MidiService 
 
     const AudioAnalysisReport fullRep =
         analyzeStereoAudio(allL.data(), allR.data(), static_cast<int>(allL.size()), sr);
+    const double actualDur = static_cast<double>(allL.size()) / static_cast<double>(sr);
 
     QJsonArray portsArr;
     QJsonArray deadPorts;
     QJsonArray stuckPorts;
     QJsonArray nonFinitePorts;
+    QJsonArray wildPitchPorts;
+    QJsonArray clippedPorts;
+    QJsonArray unroutedOutputs;
+    QSet<QString> flaggedUnroutedMods;
 
+    QSet<QString> pitchSources;
+    for (const CableConnection &c : topology.cables) {
+        if (c.toPort == QLatin1String("vOct") || c.toPort == QLatin1String("root"))
+            pitchSources.insert(c.fromModule + QLatin1Char('.') + c.fromPort);
+    }
+
+    int inputPortCount = 0;
+    int outputPortCount = 0;
     for (const PortAcc &p : ports) {
+        if (p.isOutput)
+            ++outputPortCount;
+        else
+            ++inputPortCount;
+
         const double rms = p.finiteN > 0 ? std::sqrt(p.sumSq / static_cast<double>(p.finiteN)) : 0.0;
         const double dc = p.finiteN > 0 ? (p.sumV / static_cast<double>(p.finiteN)) : 0.0;
         const double mn = p.finiteN > 0 ? p.minV : 0.0;
         const double mx = p.finiteN > 0 ? p.maxV : 0.0;
         const double p2p = mx - mn;
         const double peakAbs = std::max(std::abs(mn), std::abs(mx));
+        const double headroomDb = computeHeadroomDb(peakAbs, p.limitMinV, p.limitMaxV);
+        const double crestDb = (peakAbs > 1e-6 && rms > 1e-6)
+                                   ? std::max(0.0, 20.0 * std::log10(peakAbs / rms))
+                                   : 0.0;
+        const double zcHz = (actualDur > 1e-6)
+                                ? (0.5 * static_cast<double>(p.zeroCrossings) / actualDur)
+                                : 0.0;
+
+        const QString clipReason = classifySocketClip(p.railOverrunN, p.railHitN,
+                                                      p.isMasterOut, kAudioRailSatMinSamples);
+        const bool isClipped = !clipReason.isEmpty();
+        const int64_t totalClipped = p.railOverrunN + (isClipped ? p.railHitN : 0);
 
         QJsonArray wRmsArr;
         int activeWins = 0;
         for (int w = 0; w < nWin; ++w) {
             const size_t wu = static_cast<size_t>(w);
-            const double wRms = p.winN[wu] > 0 ? std::sqrt(p.winSumSq[wu] / static_cast<double>(p.winN[wu])) : 0.0;
+            const double wRms = p.winN[wu] > 0
+                                    ? std::sqrt(p.winSumSq[wu] / static_cast<double>(p.winN[wu]))
+                                    : 0.0;
             const double wP2p = p.winN[wu] > 0 ? (p.winMax[wu] - p.winMin[wu]) : 0.0;
             if (wRms > 0.002 || wP2p > 0.005)
                 ++activeWins;
-            wRmsArr.append(std::round(wRms * 10000.0) / 10000.0);
+            wRmsArr.append(round4(wRms));
         }
 
         const QString label = p.moduleId + QLatin1Char('.') + p.portId;
+        const QString direction = p.isOutput ? QStringLiteral("out") : QStringLiteral("in");
         if (p.nonFiniteN > 0)
             nonFinitePorts.append(label);
-        if (peakAbs < 0.002)
-            deadPorts.append(label);
-        else if (p2p < 0.005)
-            stuckPorts.append(label);
+        // Only flag dead/stuck on source outputs and OUT module L/R inputs to avoid duplicating
+        // every downstream input attached to a silent source.
+        if (p.isOutput || p.isMasterOut) {
+            if (peakAbs < 0.002)
+                deadPorts.append(label);
+            else if (p2p < 0.005)
+                stuckPorts.append(label);
+        }
+        if (p.isOutput && pitchSources.contains(label)
+            && (mx > kWildPitchLimitV || mn < -kWildPitchLimitV)) {
+            wildPitchPorts.append(label);
+        }
+        if (isClipped) {
+            clippedPorts.append(QJsonObject{
+                {QStringLiteral("port"), label},
+                {QStringLiteral("direction"), direction},
+                {QStringLiteral("moduleId"), p.moduleId},
+                {QStringLiteral("portId"), p.portId},
+                {QStringLiteral("type"), p.typeId},
+                {QStringLiteral("signal"), p.signalName},
+                {QStringLiteral("minV"), round4(mn)},
+                {QStringLiteral("maxV"), round4(mx)},
+                {QStringLiteral("limitMinV"), round2(p.limitMinV)},
+                {QStringLiteral("limitMaxV"), round2(p.limitMaxV)},
+                {QStringLiteral("headroomDb"), round2(headroomDb)},
+                {QStringLiteral("railOverrunSamples"), static_cast<qint64>(p.railOverrunN)},
+                {QStringLiteral("railHitSamples"), static_cast<qint64>(p.railHitN)},
+                {QStringLiteral("clippedSamples"), static_cast<qint64>(totalClipped)},
+                {QStringLiteral("reason"), clipReason}
+            });
+        }
+        if (p.isOutput && p.signal == SignalType::Audio && !outReachable.contains(p.moduleId)
+            && !isDisplayOrPassiveType(p.typeId) && rms > 0.005
+            && !flaggedUnroutedMods.contains(p.moduleId)) {
+            flaggedUnroutedMods.insert(p.moduleId);
+            unroutedOutputs.append(QJsonObject{
+                {QStringLiteral("port"), label},
+                {QStringLiteral("moduleId"), p.moduleId},
+                {QStringLiteral("portId"), p.portId},
+                {QStringLiteral("type"), p.typeId},
+                {QStringLiteral("rmsV"), round4(rms)}
+            });
+        }
 
         portsArr.append(QJsonObject{
             {QStringLiteral("moduleId"), p.moduleId},
             {QStringLiteral("type"), p.typeId},
             {QStringLiteral("port"), p.portId},
+            {QStringLiteral("direction"), direction},
             {QStringLiteral("isOutput"), p.isOutput},
-            {QStringLiteral("minV"), std::round(mn * 10000.0) / 10000.0},
-            {QStringLiteral("maxV"), std::round(mx * 10000.0) / 10000.0},
-            {QStringLiteral("rmsV"), std::round(rms * 10000.0) / 10000.0},
-            {QStringLiteral("peakToPeakV"), std::round(p2p * 10000.0) / 10000.0},
-            {QStringLiteral("dcV"), std::round(dc * 10000.0) / 10000.0},
+            {QStringLiteral("signal"), p.signalName},
+            {QStringLiteral("limitMinV"), round2(p.limitMinV)},
+            {QStringLiteral("limitMaxV"), round2(p.limitMaxV)},
+            {QStringLiteral("minV"), round4(mn)},
+            {QStringLiteral("maxV"), round4(mx)},
+            {QStringLiteral("rmsV"), round4(rms)},
+            {QStringLiteral("peakToPeakV"), round4(p2p)},
+            {QStringLiteral("dcV"), round4(dc)},
+            {QStringLiteral("headroomDb"), round2(headroomDb)},
+            {QStringLiteral("crestFactorDb"), round2(crestDb)},
+            {QStringLiteral("zeroCrossingHz"), round2(zcHz)},
+            {QStringLiteral("railOverrunSamples"), static_cast<qint64>(p.railOverrunN)},
+            {QStringLiteral("railHitSamples"), static_cast<qint64>(p.railHitN)},
+            {QStringLiteral("clippedSamples"), static_cast<qint64>(totalClipped)},
+            {QStringLiteral("clipped"), isClipped},
+            {QStringLiteral("clipReason"), clipReason},
             {QStringLiteral("nonFiniteCount"), static_cast<qint64>(p.nonFiniteN)},
             {QStringLiteral("activeWindows"), activeWins},
             {QStringLiteral("windowRms"), wRmsArr}
         });
     }
 
+    for (const PortAcc &up : unroutedProbes) {
+        if (flaggedUnroutedMods.contains(up.moduleId))
+            continue;
+        const double rms = up.finiteN > 0 ? std::sqrt(up.sumSq / static_cast<double>(up.finiteN)) : 0.0;
+        if (rms > 0.005) {
+            flaggedUnroutedMods.insert(up.moduleId);
+            unroutedOutputs.append(QJsonObject{
+                {QStringLiteral("port"), up.moduleId + QLatin1Char('.') + up.portId},
+                {QStringLiteral("moduleId"), up.moduleId},
+                {QStringLiteral("portId"), up.portId},
+                {QStringLiteral("type"), up.typeId},
+                {QStringLiteral("rmsV"), round4(rms)}
+            });
+        }
+    }
+
     return QJsonObject{
-        {QStringLiteral("durationSeconds"), static_cast<double>(allL.size()) / sr},
+        {QStringLiteral("durationSeconds"), actualDur},
         {QStringLiteral("windowCount"), nWin},
         {QStringLiteral("portCount"), static_cast<int>(ports.size())},
+        {QStringLiteral("inputPortCount"), inputPortCount},
+        {QStringLiteral("outputPortCount"), outputPortCount},
+        {QStringLiteral("clippedPortCount"), static_cast<int>(clippedPorts.size())},
         {QStringLiteral("fullReport"), fullRep.toJson()},
         {QStringLiteral("windows"), windowsArr},
         {QStringLiteral("ports"), portsArr},
+        {QStringLiteral("clippedPorts"), clippedPorts},
+        {QStringLiteral("unroutedOutputs"), unroutedOutputs},
         {QStringLiteral("deadPorts"), deadPorts},
         {QStringLiteral("stuckPorts"), stuckPorts},
-        {QStringLiteral("nonFinitePorts"), nonFinitePorts}
+        {QStringLiteral("nonFinitePorts"), nonFinitePorts},
+        {QStringLiteral("wildPitchPorts"), wildPitchPorts}
     };
 }
 

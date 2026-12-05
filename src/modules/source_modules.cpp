@@ -1034,9 +1034,9 @@ public:
                 }
             }
 
-            double finalM = softLimitVoltage(sumMono * 4.0, 5.0);
-            double finalA = softLimitVoltage(sumA * 4.0, 5.0);
-            double finalB = softLimitVoltage(sumB * 4.0, 5.0);
+            double finalM = softLimitVoltage(sumMono * 2.2, 4.80, 0.90);
+            double finalA = softLimitVoltage(sumA * 2.2, 4.80, 0.90);
+            double finalB = softLimitVoltage(sumB * 2.2, 4.80, 0.90);
 
             if (doBrass) {
                 const double bm = m_osMono.down(softLimitVoltage(bEvenM * 3.0, 4.5), softLimitVoltage(bOddM * 3.0, 4.5));

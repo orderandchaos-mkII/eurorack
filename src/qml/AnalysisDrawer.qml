@@ -180,31 +180,101 @@ Rectangle {
                     : qsTr("Measures native stereo output (levels, LUFS, DC, stereo width, FFT spectrum).")
             }
 
-            // Structured metrics grid
-            GridLayout {
+            // Scrollable structured mastering & musicality metrics grid
+            Flickable {
                 Layout.fillWidth: true
-                columns: 2
-                columnSpacing: 8
-                rowSpacing: 4
+                Layout.fillHeight: true
+                clip: true
                 visible: root.report && root.report.frames > 0
+                contentWidth: width
+                contentHeight: metricsCol.implicitHeight
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                Repeater {
-                    model: root.report && root.report.frames > 0 ? [
-                        { k: "Peak", v: root.report.peakDbfs + " dBFS" },
-                        { k: "RMS", v: root.report.rmsDbfs + " dBFS" },
-                        { k: "Loudness", v: root.report.integratedLufs + " LUFS" },
-                        { k: "Crest", v: root.report.crestFactorDb + " dB" },
-                        { k: "Correlation", v: root.report.correlation },
-                        { k: "Stereo Width", v: Math.round(root.report.stereoWidth * 100) + "%" },
-                        { k: "Centroid", v: root.report.spectralCentroidHz + " Hz" },
-                        { k: "Rolloff 85%", v: root.report.spectralRolloff85Hz + " Hz" },
-                        { k: "Dominant", v: root.report.dominantFreqHz + " Hz" },
-                        { k: "Clipped", v: root.report.clippedSamples + " smp" }
-                    ] : []
-                    delegate: Rectangle {
-                        required property var modelData
+                ColumnLayout {
+                    id: metricsCol
+                    width: parent.width
+                    spacing: 6
+
+                    GridLayout {
                         Layout.fillWidth: true
-                        implicitHeight: 34
+                        columns: 2
+                        columnSpacing: 6
+                        rowSpacing: 4
+
+                        Repeater {
+                            model: {
+                                const r = root.report
+                                if (!r || !(r.frames > 0))
+                                    return []
+                                const pct = function(v) { return Math.round((v || 0) * 100) + "%" }
+                                const bpmStr = (r.estimatedBpm && r.estimatedBpm > 0)
+                                    ? r.estimatedBpm.toFixed(1) + " BPM"
+                                    : "—"
+                                const keyStr = (r.estimatedKey && r.estimatedKey !== "")
+                                    ? r.estimatedKey + " (" + Math.round((r.keyConfidence || 0) * 100) + "%)"
+                                    : "—"
+                                return [
+                                    { k: "Sample Peak", v: r.peakDbfs + " dBFS" },
+                                    { k: "True Peak 4×", v: r.truePeakDbtp + " dBTP" },
+                                    { k: "Integrated", v: r.integratedLufs + " LUFS" },
+                                    { k: "Momentary Max", v: r.momentaryLufsMax + " LUFS" },
+                                    { k: "Short-Term Max", v: r.shortTermLufsMax + " LUFS" },
+                                    { k: "LRA / Crest", v: r.loudnessRangeLu + " LU · " + r.crestFactorDb + " dB" },
+                                    { k: "Correlation", v: r.correlation },
+                                    { k: "Sub Phase <200", v: r.lowEndCorrelation },
+                                    { k: "Mono Loss", v: r.monoSumLossDb + " dB" },
+                                    { k: "Stereo / S:M", v: pct(r.stereoWidth) + " · " + r.sideToMidRatio },
+                                    { k: "Flatness", v: r.spectralFlatness },
+                                    { k: "Tonality", v: pct(r.tonalityScore) },
+                                    { k: "Pulse / Tempo", v: pct(r.rhythmicPulse) + " · " + bpmStr },
+                                    { k: "Onsets / s", v: r.onsetsPerSec + " /s" },
+                                    { k: "Est. Key", v: keyStr },
+                                    { k: "Tuning / Err", v: (r.tuningOffsetCents >= 0 ? "+" : "") + r.tuningOffsetCents + "c · ±" + r.intonationErrorCents + "c" },
+                                    { k: "In-Tune / Scale", v: pct(r.inTuneRatio) + " · " + pct(r.scaleFitRatio) },
+                                    { k: "Centroid", v: Math.round(r.spectralCentroidHz || 0) + " Hz" },
+                                    { k: "Rolloff 85%", v: Math.round(r.spectralRolloff85Hz || 0) + " Hz" },
+                                    { k: "Contrast", v: r.spectralContrastDb + " dB" },
+                                    { k: "Clipped / Clicks", v: r.clippedSamples + " · " + r.clickCount },
+                                    { k: "Silence", v: pct(r.silenceRatio) + " (" + r.longestSilenceSec + "s)" }
+                                ]
+                            }
+                            delegate: Rectangle {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                implicitHeight: 34
+                                color: theme.background
+                                border.width: 1
+                                border.color: theme.foreground
+
+                                Column {
+                                    anchors.fill: parent
+                                    anchors.margins: 4
+                                    spacing: 1
+
+                                    Label {
+                                        text: modelData.k.toUpperCase()
+                                        font.family: "monospace"
+                                        font.pixelSize: 8
+                                        color: theme.colors.muted || theme.foreground
+                                    }
+                                    Label {
+                                        width: parent.width
+                                        elide: Text.ElideRight
+                                        text: String(modelData.v)
+                                        font.family: "monospace"
+                                        font.pixelSize: 10
+                                        font.bold: true
+                                        color: theme.foreground
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 5-band mastering tonal balance readout
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 38
                         color: theme.background
                         border.width: 1
                         border.color: theme.foreground
@@ -212,24 +282,38 @@ Rectangle {
                         Column {
                             anchors.fill: parent
                             anchors.margins: 4
-                            spacing: 1
+                            spacing: 2
 
                             Label {
-                                text: modelData.k.toUpperCase()
+                                text: qsTr("5-Band Balance (Sub / Bass / LMid / HMid / Air)").toUpperCase()
                                 font.family: "monospace"
                                 font.pixelSize: 8
                                 color: theme.colors.muted || theme.foreground
                             }
                             Label {
-                                text: String(modelData.v)
+                                width: parent.width
+                                elide: Text.ElideRight
                                 font.family: "monospace"
                                 font.pixelSize: 10
                                 font.bold: true
                                 color: theme.foreground
+                                text: {
+                                    const r = root.report
+                                    if (!r || !(r.frames > 0))
+                                        return ""
+                                    const p = function(v) { return Math.round((v || 0) * 100) + "%" }
+                                    return p(r.subBassRatio) + " · " + p(r.bassRatio) + " · "
+                                        + p(r.lowMidRatio) + " · " + p(r.highMidRatio) + " · " + p(r.airRatio)
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            Item {
+                Layout.fillHeight: true
+                visible: !(root.report && root.report.frames > 0)
             }
 
             RowLayout {
@@ -243,8 +327,6 @@ Rectangle {
                     onClicked: root.copyJsonRequested()
                 }
             }
-
-            Item { Layout.fillHeight: true }
         }
 
         // Tab 1: Live MCP / Agent Activity feed

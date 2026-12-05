@@ -64,6 +64,13 @@ class Backend : public QObject {
     Q_PROPERTY(int rackRevision READ rackRevision NOTIFY rackRevisionChanged)
     Q_PROPERTY(bool socketTooltipsEnabled READ socketTooltipsEnabled WRITE setSocketTooltipsEnabled NOTIFY socketProbeChanged)
     Q_PROPERTY(QString socketProbeText READ socketProbeText NOTIFY socketProbeChanged)
+    Q_PROPERTY(bool socketProbeClipping READ socketProbeClipping NOTIFY socketProbeChanged)
+    Q_PROPERTY(QVariantList socketDiagnostics READ socketDiagnostics NOTIFY socketDiagnosticsChanged)
+    Q_PROPERTY(int socketDiagnosticCount READ socketDiagnosticCount NOTIFY socketDiagnosticsChanged)
+    Q_PROPERTY(int socketClippedCount READ socketClippedCount NOTIFY socketDiagnosticsChanged)
+    Q_PROPERTY(bool socketScanRunning READ socketScanRunning NOTIFY socketDiagnosticsChanged)
+    Q_PROPERTY(bool socketScanStale READ socketScanStale NOTIFY socketDiagnosticsChanged)
+    Q_PROPERTY(QString socketScanStatus READ socketScanStatus NOTIFY socketDiagnosticsChanged)
     Q_PROPERTY(QVariantList debugIssues READ debugIssues NOTIFY rackChanged)
     Q_PROPERTY(int debugIssueCount READ debugIssueCount NOTIFY rackChanged)
     Q_PROPERTY(bool analysisRunning READ analysisRunning NOTIFY analysisChanged)
@@ -140,6 +147,13 @@ public:
     bool socketTooltipsEnabled() const { return m_socketTooltipsEnabled; }
     void setSocketTooltipsEnabled(bool enabled);
     QString socketProbeText() const { return m_socketProbeText; }
+    bool socketProbeClipping() const { return m_socketProbeClipping; }
+    QVariantList socketDiagnostics() const { return m_socketDiagnostics; }
+    int socketDiagnosticCount() const { return static_cast<int>(m_socketDiagnostics.size()); }
+    int socketClippedCount() const { return m_socketClippedCount; }
+    bool socketScanRunning() const { return m_socketScanRunning; }
+    bool socketScanStale() const { return m_socketScanStale; }
+    QString socketScanStatus() const { return m_socketScanStatus; }
     QVariantList debugIssues() const;
     int debugIssueCount() const;
     bool analysisRunning() const { return m_analysisRunning; }
@@ -195,6 +209,8 @@ public:
 
     Q_INVOKABLE void setHoveredJack(const QString &moduleId, const QString &portId, bool isOutput);
     Q_INVOKABLE void clearHoveredJack();
+    Q_INVOKABLE void runSocketDiagnostics(double durationSeconds = 4.0);
+    Q_INVOKABLE void applySocketInspectionReport(const QJsonObject &report);
     Q_INVOKABLE QVariantMap debugReportMap() const;
     Q_INVOKABLE bool startAudioAnalysis(double durationSeconds = 2.0);
     Q_INVOKABLE void cancelAudioAnalysis();
@@ -259,6 +275,7 @@ signals:
     void midiChanged();
     void rackRevisionChanged();
     void socketProbeChanged();
+    void socketDiagnosticsChanged();
     void analysisChanged();
     void agentActivityChanged();
     void agentCaptionChanged();
@@ -359,11 +376,24 @@ private:
     QString m_hoveredSpecLine;
     QString m_hoveredSignalType;
     QString m_socketProbeText;
+    bool m_socketProbeClipping = false;
     double m_probeHoldMin = 0.0;
     double m_probeHoldMax = 0.0;
     qint64 m_probeHoldMinAt = 0;
     qint64 m_probeHoldMaxAt = 0;
+    qint64 m_probeClipAt = 0;
+    QString m_probeClipReason;
     bool m_probeHasHold = false;
+
+    // Background offline IN/OUT socket clipping & signal diagnostics (Code panel Diagnostics tab).
+    QVariantList m_socketDiagnostics;
+    int m_socketClippedCount = 0;
+    bool m_socketScanRunning = false;
+    bool m_socketScanStale = false;
+    bool m_socketScanCompleted = false;
+    QString m_socketScanStatus;
+    quint64 m_socketScanGeneration = 0;
+    class QThread *m_socketScanThread = nullptr;
 
     // Native C++ audio analysis & MCP activity/presentation state.
     bool m_analysisRunning = false;

@@ -1354,14 +1354,14 @@ void appendUtilityModules(QList<ModuleDefinition> &out) {
             makePort(QStringLiteral("sizeCV2"), QStringLiteral("Sz2"), SignalType::Cv, true, -5.0, 5.0, 0.0),
         };
         ui.outputs = {
-            makePort(QStringLiteral("out1"), QStringLiteral("Out1"), SignalType::Gate, false, 0.0, 5.0),
-            makePort(QStringLiteral("not1"), QStringLiteral("Not1"), SignalType::Gate, false, 0.0, 5.0),
-            makePort(QStringLiteral("out2"), QStringLiteral("Out2"), SignalType::Gate, false, 0.0, 5.0),
-            makePort(QStringLiteral("not2"), QStringLiteral("Not2"), SignalType::Gate, false, 0.0, 5.0),
-            makePort(QStringLiteral("and"), QStringLiteral("AND"), SignalType::Gate, false, 0.0, 5.0),
-            makePort(QStringLiteral("or"), QStringLiteral("OR"), SignalType::Gate, false, 0.0, 5.0),
-            makePort(QStringLiteral("xor"), QStringLiteral("XOR"), SignalType::Gate, false, 0.0, 5.0),
-            makePort(QStringLiteral("ff"), QStringLiteral("FF"), SignalType::Gate, false, 0.0, 5.0),
+            makePort(QStringLiteral("out1"), QStringLiteral("Out1"), SignalType::Gate, false, 0.0, 10.0),
+            makePort(QStringLiteral("not1"), QStringLiteral("Not1"), SignalType::Gate, false, 0.0, 10.0),
+            makePort(QStringLiteral("out2"), QStringLiteral("Out2"), SignalType::Gate, false, 0.0, 10.0),
+            makePort(QStringLiteral("not2"), QStringLiteral("Not2"), SignalType::Gate, false, 0.0, 10.0),
+            makePort(QStringLiteral("and"), QStringLiteral("AND"), SignalType::Gate, false, 0.0, 10.0),
+            makePort(QStringLiteral("or"), QStringLiteral("OR"), SignalType::Gate, false, 0.0, 10.0),
+            makePort(QStringLiteral("xor"), QStringLiteral("XOR"), SignalType::Gate, false, 0.0, 10.0),
+            makePort(QStringLiteral("ff"), QStringLiteral("FF"), SignalType::Gate, false, 0.0, 10.0),
         };
 
         ModuleDefinition def;
