@@ -783,6 +783,37 @@ QStringList RackEngine::processOrder() const {
     return m_guiProcessOrder;
 }
 
+QVariantMap RackEngine::moduleTraces() const {
+    QVariantMap out;
+    if (!m_graph)
+        return out;
+    std::array<float, 64> buf{};
+    for (const auto &entry : m_graph->instances) {
+        if (!entry.second)
+            continue;
+        const int n = entry.second->copyDisplayTrace(buf.data(), static_cast<int>(buf.size()));
+        if (n > 0) {
+            QVariantList list;
+            list.reserve(n);
+            for (int i = 0; i < n; ++i)
+                list.append(static_cast<double>(buf[static_cast<size_t>(i)]));
+            out.insert(entry.first, list);
+        }
+    }
+    return out;
+}
+
+void RackEngine::flushBackgroundIo() {
+    if (m_midi)
+        m_midi->flushOutputQueue();
+    if (!m_graph)
+        return;
+    for (const auto &entry : m_graph->instances) {
+        if (entry.second)
+            entry.second->flushBackgroundIo();
+    }
+}
+
 void RackEngine::setHoverProbe(const QString &moduleId, const QString &portId, bool isOutput) {
     if (!m_graph || moduleId.isEmpty() || portId.isEmpty()) {
         clearHoverProbe();

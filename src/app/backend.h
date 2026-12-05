@@ -22,6 +22,7 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantMap moduleParams READ moduleParams NOTIFY paramsChanged)
     Q_PROPERTY(QVariantList cables READ cables NOTIFY rackChanged)
     Q_PROPERTY(QVariantMap leds READ leds NOTIFY telemetryChanged)
+    Q_PROPERTY(QVariantMap moduleTraces READ moduleTraces NOTIFY telemetryChanged)
     Q_PROPERTY(double masterPeakL READ masterPeakL NOTIFY telemetryChanged)
     Q_PROPERTY(double masterPeakR READ masterPeakR NOTIFY telemetryChanged)
     Q_PROPERTY(QVariantList masterWave READ masterWave NOTIFY telemetryChanged)
@@ -87,6 +88,7 @@ public:
     QVariantMap moduleParams() const { return m_moduleParams; }
     QVariantList cables() const;
     QVariantMap leds() const { return m_leds; }
+    QVariantMap moduleTraces() const { return m_moduleTraces; }
     double masterPeakL() const { return m_masterPeakL; }
     double masterPeakR() const { return m_masterPeakR; }
     QVariantList masterWave() const { return m_masterWave; }
@@ -166,6 +168,8 @@ public:
     Q_INVOKABLE bool setModuleParam(const QString &moduleId, const QString &paramId, double value,
                                     bool recordUndo = true);
     Q_INVOKABLE bool editGateVelocity(const QString &moduleId, int track, int step, double velocity);
+    Q_INVOKABLE QVariantMap editSpacer(const QString &action, const QString &moduleId,
+                                       int row, int hp, int style);
     Q_INVOKABLE void commitHistory();
     Q_INVOKABLE bool connectCable(const QString &fromModule, const QString &fromPort,
                                   const QString &toModule, const QString &toPort);
@@ -325,6 +329,7 @@ private:
     QTimer m_telemetryTimer;
     QVariantMap m_moduleParams;
     QVariantMap m_leds;
+    QVariantMap m_moduleTraces;
     double m_masterPeakL = 0.0;
     double m_masterPeakR = 0.0;
     QVariantList m_masterWave;

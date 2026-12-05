@@ -26,9 +26,11 @@ MidiService::~MidiService() {
 }
 
 void MidiService::openAlsaSequencer() {
-    if (snd_seq_open(&m_seq, "default", SND_SEQ_OPEN_INPUT, SND_SEQ_NONBLOCK) < 0) {
-        m_seq = nullptr;
-        return;
+    if (snd_seq_open(&m_seq, "default", SND_SEQ_OPEN_DUPLEX, SND_SEQ_NONBLOCK) < 0) {
+        if (snd_seq_open(&m_seq, "default", SND_SEQ_OPEN_INPUT, SND_SEQ_NONBLOCK) < 0) {
+            m_seq = nullptr;
+            return;
+        }
     }
 
     snd_seq_set_client_name(m_seq, "Eurorack");
@@ -41,6 +43,10 @@ void MidiService::openAlsaSequencer() {
         closeAlsaSequencer();
         return;
     }
+    m_outPortId = snd_seq_create_simple_port(
+        m_seq, "MIDI Out",
+        SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ,
+        SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION);
 
     const int npfds = snd_seq_poll_descriptors_count(m_seq, POLLIN);
     if (npfds > 0) {
@@ -66,6 +72,7 @@ void MidiService::closeAlsaSequencer() {
     }
     m_clientId = -1;
     m_inPortId = -1;
+    m_outPortId = -1;
     m_connectedClient = -1;
     m_connectedPort = -1;
     m_connectedPortId.clear();
@@ -182,6 +189,18 @@ void MidiService::drainAlsaEvents() {
         case SND_SEQ_EVENT_PITCHBEND:
             injectPitchBend(ev->data.control.channel, ev->data.control.value);
             break;
+        case SND_SEQ_EVENT_CLOCK:
+            injectClockPulse();
+            break;
+        case SND_SEQ_EVENT_START:
+            injectClockTransport(true, true);
+            break;
+        case SND_SEQ_EVENT_CONTINUE:
+            injectClockTransport(true, false);
+            break;
+        case SND_SEQ_EVENT_STOP:
+            injectClockTransport(false, false);
+            break;
         default:
             break;
         }
@@ -231,6 +250,49 @@ void MidiService::injectPitchBend(int channel, int value14BitSigned) {
     const int ch = std::clamp(channel, 0, 15);
     const int bend = std::clamp(value14BitSigned, -8192, 8191);
     m_pitchBend[static_cast<size_t>(ch)].store(bend, std::memory_order_relaxed);
+}
+
+void MidiService::injectClockPulse() {
+    m_clockPulses.fetch_add(1, std::memory_order_release);
+}
+
+void MidiService::injectClockTransport(bool running, bool reset) {
+    m_clockRunning.store(running, std::memory_order_release);
+    if (reset)
+        m_clockResets.fetch_add(1, std::memory_order_release);
+}
+
+void MidiService::enqueueOutputNote(int channel, int note, int velocity, bool isNoteOn) {
+    const uint32_t w = m_outNoteWrite.load(std::memory_order_relaxed);
+    const uint32_t r = m_outNoteRead.load(std::memory_order_acquire);
+    if (static_cast<uint32_t>(w - r) < kNoteRingCapacity) {
+        m_outNoteRing[w & kNoteRingMask] = {
+            isNoteOn, std::clamp(channel, 0, 15), std::clamp(note, 0, 127), std::clamp(velocity, 0, 127), 0
+        };
+        m_outNoteWrite.store(w + 1, std::memory_order_release);
+    }
+}
+
+void MidiService::flushOutputQueue() {
+    uint32_t r = m_outNoteRead.load(std::memory_order_relaxed);
+    const uint32_t w = m_outNoteWrite.load(std::memory_order_acquire);
+    while (r != w) {
+        const MidiNoteEvent &ev = m_outNoteRing[r & kNoteRingMask];
+        if (m_seq && m_outPortId >= 0) {
+            snd_seq_event_t seqEv;
+            snd_seq_ev_clear(&seqEv);
+            snd_seq_ev_set_source(&seqEv, m_outPortId);
+            snd_seq_ev_set_subs(&seqEv);
+            snd_seq_ev_set_direct(&seqEv);
+            if (ev.isNoteOn)
+                snd_seq_ev_set_noteon(&seqEv, ev.channel, ev.note, ev.velocity);
+            else
+                snd_seq_ev_set_noteoff(&seqEv, ev.channel, ev.note, 0);
+            snd_seq_event_output_direct(m_seq, &seqEv);
+        }
+        ++r;
+    }
+    m_outNoteRead.store(r, std::memory_order_release);
 }
 
 void MidiService::clearState() {

@@ -9,6 +9,7 @@ Rectangle {
     required property var moduleData
     property var liveParams: ({})
     property var moduleLeds: ({})
+    property var moduleTrace: []
     property var connectedPorts: ({})
     property bool selected: false
     property string pendingKey: ""
@@ -41,10 +42,16 @@ Rectangle {
     signal jackRegistered(string key, Item jackItem)
     signal jackUnregistered(string key, Item jackItem)
 
-    // Matches eurorack-js HP widths cleanly scaled so 2HP..4HP panels stay crisp & flush
-    readonly property int panelWidth: moduleData.type === "seq"
-        ? Math.max(108, moduleData.hp * hpUnit)
-        : Math.max(52, moduleData.hp * hpUnit)
+    // Matches eurorack-js HP widths cleanly scaled so 2HP..16HP panels stay crisp & flush
+    readonly property int panelWidth: moduleData.type === "spacer"
+        ? Math.max(hpUnit, Math.round(paramValue("hp", moduleData.hp)) * hpUnit)
+        : (moduleData.type === "seq"
+            ? Math.max(108, moduleData.hp * hpUnit)
+            : Math.max(52, moduleData.hp * hpUnit))
+    readonly property bool hasAnalyzerDisplay: moduleData.type === "scope"
+        || moduleData.type === "spectrum"
+        || moduleData.type === "spectrogram"
+        || moduleData.type === "plot"
 
     width: panelWidth
     height: 364
@@ -281,24 +288,170 @@ Rectangle {
         anchors.rightMargin: 4
         spacing: 4
 
-        // LED strip (for non-SEQ modules)
-        Row {
+        // LED strip (for non-SEQ, non-DB modules)
+        Flow {
+            Layout.fillWidth: true
             Layout.alignment: Qt.AlignHCenter
-            spacing: 6
-            visible: panel.moduleData.type !== "seq" && panel.moduleData.leds.length > 0
+            spacing: 4
+            visible: panel.moduleData.type !== "seq" && panel.moduleData.type !== "db" && panel.moduleData.leds.length > 0
 
             Repeater {
-                model: panel.moduleData.type === "seq" ? [] : panel.moduleData.leds
+                model: (panel.moduleData.type === "seq" || panel.moduleData.type === "db") ? [] : panel.moduleData.leds
                 delegate: Rectangle {
                     required property string modelData
                     readonly property real level: panel.ledLevel(modelData)
-                    width: 7
-                    height: 7
-                    radius: 3.5
+                    width: 6
+                    height: 6
+                    radius: 3
                     color: level > 0.08 ? theme.accent : theme.background
                     border.width: 1
                     border.color: theme.foreground
                 }
+            }
+        }
+
+        // Live Analyzer CRT display (SCOPE, SPECTRUM, SPECTRO, PLOT)
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 80
+            visible: panel.hasAnalyzerDisplay
+            color: "#0e1211"
+            border.width: 1
+            border.color: theme.foreground
+
+            Canvas {
+                id: analyzerCanvas
+                anchors.fill: parent
+                anchors.margins: 2
+                property var traceRef: panel.moduleTrace
+                onTraceRefChanged: requestPaint()
+                onPaint: {
+                    const ctx = getContext("2d")
+                    const w = width
+                    const h = height
+                    ctx.clearRect(0, 0, w, h)
+                    // Subtle graticule grid
+                    ctx.strokeStyle = Qt.alpha(theme.foreground, 0.16)
+                    ctx.lineWidth = 1
+                    ctx.beginPath()
+                    ctx.moveTo(0, h * 0.5); ctx.lineTo(w, h * 0.5)
+                    ctx.moveTo(w * 0.5, 0); ctx.lineTo(w * 0.5, h)
+                    ctx.stroke()
+
+                    const tr = panel.moduleTrace
+                    if (!tr || tr.length < 2)
+                        return
+
+                    if (panel.moduleData.type === "spectrum" || panel.moduleData.type === "spectrogram") {
+                        const barW = Math.max(2, w / tr.length - 1)
+                        ctx.fillStyle = theme.accent
+                        for (let i = 0; i < tr.length; ++i) {
+                            const mag = Math.max(0.0, Math.min(1.0, tr[i]))
+                            const bh = mag * (h - 2)
+                            ctx.fillRect(i * (w / tr.length), h - bh, barW, bh)
+                        }
+                    } else {
+                        ctx.strokeStyle = theme.accent
+                        ctx.lineWidth = 1.6
+                        ctx.beginPath()
+                        for (let i = 0; i < tr.length; ++i) {
+                            const px = (i / (tr.length - 1)) * w
+                            const py = (0.5 - Math.max(-1.0, Math.min(1.0, tr[i])) * 0.45) * h
+                            if (i === 0) ctx.moveTo(px, py)
+                            else ctx.lineTo(px, py)
+                        }
+                        ctx.stroke()
+                    }
+                }
+            }
+        }
+
+        // Live 12-segment vertical stereo VU/Peak meter for DB module
+        Row {
+            Layout.alignment: Qt.AlignHCenter
+            spacing: 8
+            visible: panel.moduleData.type === "db"
+
+            Repeater {
+                model: panel.moduleData.type === "db" ? ["L", "R"] : []
+                delegate: Column {
+                    required property string modelData
+                    readonly property string chanPrefix: modelData
+                    spacing: 2
+
+                    Repeater {
+                        model: 12
+                        delegate: Rectangle {
+                            required property int index
+                            readonly property int segIdx: 11 - index
+                            readonly property bool lit: panel.ledLevel(chanPrefix + String(segIdx)) > 0.5
+                            width: 14
+                            height: 6
+                            color: !lit
+                                ? theme.background
+                                : (segIdx >= 10 ? (theme.colors.red || "#e55")
+                                    : (segIdx >= 8 ? (theme.colors.yellow || "#e9c46a") : theme.accent))
+                            border.width: 1
+                            border.color: theme.foreground
+                        }
+                    }
+                }
+            }
+        }
+
+        // Interactive 2D X/Y drag pad for JOY module
+        Rectangle {
+            id: joyPad
+            Layout.alignment: Qt.AlignHCenter
+            Layout.preferredWidth: 84
+            Layout.preferredHeight: 84
+            visible: panel.moduleData.type === "joystick"
+            color: theme.background
+            border.width: 2
+            border.color: theme.foreground
+
+            readonly property real joyX: panel.paramValue("x", 0.0)
+            readonly property real joyY: panel.paramValue("y", 0.0)
+
+            Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.left: parent.left
+                anchors.right: parent.right
+                height: 1
+                color: theme.foreground
+                opacity: 0.25
+            }
+            Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: 1
+                color: theme.foreground
+                opacity: 0.25
+            }
+            Rectangle {
+                width: 12
+                height: 12
+                radius: 6
+                x: Math.round(((joyPad.joyX + 1.0) * 0.5) * (joyPad.width - 12))
+                y: Math.round(((1.0 - (joyPad.joyY + 1.0) * 0.5)) * (joyPad.height - 12))
+                color: theme.accent
+                border.width: 2
+                border.color: theme.foreground
+            }
+            MouseArea {
+                anchors.fill: parent
+                preventStealing: true
+                cursorShape: Qt.CrossCursor
+                function updateFromMouse(mx, my, commit) {
+                    const nx = Math.max(-1.0, Math.min(1.0, (mx / width) * 2.0 - 1.0))
+                    const ny = Math.max(-1.0, Math.min(1.0, 1.0 - (my / height) * 2.0))
+                    panel.paramEdited(panel.moduleData.id, "x", nx, commit)
+                    panel.paramEdited(panel.moduleData.id, "y", ny, commit)
+                }
+                onPressed: function(mouse) { updateFromMouse(mouse.x, mouse.y, false) }
+                onPositionChanged: function(mouse) { if (pressed) updateFromMouse(mouse.x, mouse.y, false) }
+                onReleased: function(mouse) { updateFromMouse(mouse.x, mouse.y, true); panel.paramDragFinished() }
             }
         }
 
@@ -416,9 +569,13 @@ Rectangle {
 
             Grid {
                 Layout.alignment: Qt.AlignHCenter
-                columns: panel.moduleData.knobs.length >= 3 && panel.moduleData.hp >= 4 ? 2 : 1
-                columnSpacing: 6
-                rowSpacing: panel.moduleData.staggeredSockets ? 2 : 4
+                columns: panel.moduleData.hp >= 10 && panel.moduleData.knobs.length >= 9
+                    ? 4
+                    : (panel.moduleData.hp >= 6 && panel.moduleData.knobs.length >= 6
+                        ? 3
+                        : (panel.moduleData.knobs.length >= 3 && panel.moduleData.hp >= 4 ? 2 : 1))
+                columnSpacing: 4
+                rowSpacing: panel.moduleData.staggeredSockets ? 2 : 3
                 horizontalItemAlignment: Grid.AlignHCenter
                 visible: panel.moduleData.knobs.length > 0
 

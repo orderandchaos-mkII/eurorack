@@ -179,7 +179,7 @@ private slots:
         eurorack::PluginRegistry registry;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(registry, &err), qPrintable(err));
-        QCOMPARE(registry.allModuleIds().size(), 79);
+        QCOMPARE(registry.allModuleIds().size(), 94);
         QCOMPARE(registry.pluginForModule("vco"), QString("core"));
         QCOMPARE(registry.pluginForModule("midi-cv"), QString("core"));
 
@@ -906,7 +906,7 @@ private slots:
             "mix", "atten", "slew", "mult", "mutes", "sh", "logic",
             "pwm", "ring", "quant", "octo-send", "octo-receive"
         };
-        QCOMPARE(reg.allModuleDefinitions().size(), 79);
+        QCOMPARE(reg.allModuleDefinitions().size(), 94);
         for (const QString &id : wave1Ids) {
             const auto *def = reg.moduleDefinition(id);
             QVERIFY2(def != nullptr, qPrintable("Missing Wave 1 module: " + id));
@@ -1086,7 +1086,7 @@ private slots:
         eurorack::PluginRegistry reg;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
-        QCOMPARE(reg.allModuleDefinitions().size(), 79);
+        QCOMPARE(reg.allModuleDefinitions().size(), 94);
 
         const QStringList wave3Ids = {
             "div", "swing", "burst", "gate-delay", "cascade",
@@ -1159,7 +1159,7 @@ private slots:
         eurorack::PluginRegistry reg;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
-        QCOMPARE(reg.allModuleDefinitions().size(), 79);
+        QCOMPARE(reg.allModuleDefinitions().size(), 94);
 
         const QList<QPair<QString, QString>> drumTrigPorts = {
             {"kick", "trigger"}, {"bd9", "trig"}, {"snare", "trigger"}, {"snare-pro", "trig"},
@@ -1194,7 +1194,7 @@ private slots:
         eurorack::PluginRegistry reg;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
-        QCOMPARE(reg.allModuleDefinitions().size(), 79);
+        QCOMPARE(reg.allModuleDefinitions().size(), 94);
         // Third-party kaputt remains intentionally absent from core.
         QVERIFY(reg.moduleDefinition("kaputt") == nullptr);
 
@@ -1230,6 +1230,153 @@ private slots:
             }
             if (id != "loop") // LOOP outputs dry/wet when mix < 1 or after recording
                 QVERIFY2(peak > 0.01, qPrintable("Effect stayed silent: " + id));
+        }
+    }
+
+    void wave6MidiAnalyzersDisplaysAndSpacerMcpWork() {
+        eurorack::PluginRegistry reg;
+        QString err;
+        QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
+        QCOMPARE(reg.allModuleDefinitions().size(), 94);
+        QVERIFY(reg.moduleDefinition("kaputt") == nullptr);
+
+        const QStringList wave6Ids = {
+            "midi-4", "midi-cc", "midi-clk", "midi-drum", "midi-out",
+            "db", "scope", "spectrum", "spectrogram", "plot",
+            "pitch-track", "joystick", "cv-rec", "rec", "spacer"
+        };
+        for (const QString &id : wave6Ids) {
+            const auto *def = reg.moduleDefinition(id);
+            QVERIFY2(def != nullptr, qPrintable("Missing Wave 6 module: " + id));
+            auto dsp = def->createDsp(48000, eurorack::kBlockSize);
+            QVERIFY(dsp != nullptr);
+            dsp->process();
+            for (const eurorack::PortDef &outPort : def->ui.outputs) {
+                const float *buf = dsp->outputBuffer(outPort.port);
+                QVERIFY(buf != nullptr);
+                for (int i = 0; i < eurorack::kBlockSize; ++i)
+                    QVERIFY(std::isfinite(buf[i]));
+            }
+        }
+
+        // Verify MIDI-4 polyphony, MIDI-CC, M-CLK, and MIDI-DRUM with live MidiService events.
+        {
+            eurorack::MidiService midi(false);
+            auto m4 = reg.moduleDefinition("midi-4")->createDsp(48000, eurorack::kBlockSize);
+            auto mcc = reg.moduleDefinition("midi-cc")->createDsp(48000, eurorack::kBlockSize);
+            auto mclk = reg.moduleDefinition("midi-clk")->createDsp(48000, eurorack::kBlockSize);
+            auto mdrum = reg.moduleDefinition("midi-drum")->createDsp(48000, eurorack::kBlockSize);
+            m4->setMidiService(&midi);
+            mcc->setMidiService(&midi);
+            mclk->setMidiService(&midi);
+            mdrum->setMidiService(&midi);
+
+            midi.injectNoteOn(0, 60, 100);
+            midi.injectNoteOn(0, 64, 100);
+            midi.injectNoteOn(0, 36, 127); // Kick pad1
+            midi.injectControlChange(0, 1, 127);
+            midi.injectClockTransport(true, true);
+            for (int t = 0; t < 6; ++t)
+                midi.injectClockPulse();
+
+            midi.beginBlock();
+            m4->process();
+            mcc->process();
+            mclk->process();
+            mdrum->process();
+            midi.endBlock();
+
+            QCOMPARE(m4->outputBuffer("gate1")[0], 10.0f);
+            QCOMPARE(m4->outputBuffer("gate2")[0], 10.0f);
+            QVERIFY(mcc->outputBuffer("cv1")[eurorack::kBlockSize - 1] > 1.0f);
+            QCOMPARE(mclk->outputBuffer("run")[0], 10.0f);
+            QCOMPARE(mclk->outputBuffer("clock")[0], 10.0f);
+            QCOMPARE(mdrum->outputBuffer("trig1")[0], 10.0f);
+        }
+
+        // Verify SCOPE, SPECTRUM, and PITCH TRACK on a 440 Hz ±4V sine wave.
+        {
+            auto scope = reg.moduleDefinition("scope")->createDsp(48000, eurorack::kBlockSize);
+            auto spec = reg.moduleDefinition("spectrum")->createDsp(48000, eurorack::kBlockSize);
+            auto pt = reg.moduleDefinition("pitch-track")->createDsp(48000, eurorack::kBlockSize);
+            pt->setParam("smooth", 0.0);
+
+            int sampleIdx = 0;
+            for (int b = 0; b < 12; ++b) {
+                float *sIn = scope->inputBuffer("in1");
+                float *spIn = spec->inputBuffer("audio");
+                float *ptIn = pt->inputBuffer("audio");
+                for (int i = 0; i < eurorack::kBlockSize; ++i) {
+                    const float v = static_cast<float>(4.0 * std::sin(eurorack::kTwoPi * 440.0 * sampleIdx / 48000.0));
+                    sIn[i] = v;
+                    spIn[i] = v;
+                    ptIn[i] = v;
+                    ++sampleIdx;
+                }
+                scope->process();
+                spec->process();
+                pt->process();
+            }
+
+            std::array<float, 64> trace{};
+            QCOMPARE(scope->copyDisplayTrace(trace.data(), 64), 64);
+            double maxScope = 0.0;
+            for (float v : trace)
+                maxScope = std::max(maxScope, std::abs(static_cast<double>(v)));
+            QVERIFY(maxScope > 0.2);
+
+            std::array<float, 32> bins{};
+            QCOMPARE(spec->copyDisplayTrace(bins.data(), 32), 32);
+            double maxBin = 0.0;
+            for (float v : bins)
+                maxBin = std::max(maxBin, static_cast<double>(v));
+            QVERIFY(maxBin > 0.1);
+
+            QCOMPARE(pt->outputBuffer("gate")[eurorack::kBlockSize - 1], 10.0f);
+            // 440 Hz is A4 = +9/12 = +0.75 V above C4 (261.63 Hz)
+            QVERIFY(std::abs(pt->outputBuffer("pitch")[eurorack::kBlockSize - 1] - 0.75f) < 0.08f);
+        }
+
+        // Verify MCP edit_spacer (add fill, resize, restyle, remove).
+        {
+            Backend backend(nullptr, false);
+            McpServer server(&backend, QString());
+            auto call = [&](const QJsonObject &arguments) {
+                QJsonObject req;
+                req.insert("jsonrpc", "2.0");
+                req.insert("id", 88);
+                req.insert("method", "tools/call");
+                req.insert("params", QJsonObject{{"name", "edit_spacer"}, {"arguments", arguments}});
+                return server.handleJsonRpc(req).value("result").toObject();
+            };
+
+            const QJsonObject added = call(QJsonObject{
+                {"expectedRevision", backend.rackRevision()},
+                {"action", "add"},
+                {"row", 2},
+                {"hp", "fill"},
+                {"style", "grid"}
+            });
+            QVERIFY(!added.value("isError").toBool());
+            const QString spId = added.value("structuredContent").toObject().value("moduleId").toString();
+            QVERIFY(!spId.isEmpty());
+            QCOMPARE(added.value("structuredContent").toObject().value("hp").toInt(), 84);
+
+            const QJsonObject resized = call(QJsonObject{
+                {"expectedRevision", backend.rackRevision()},
+                {"action", "resize"},
+                {"moduleId", spId},
+                {"hp", 12}
+            });
+            QVERIFY(!resized.value("isError").toBool());
+            QCOMPARE(resized.value("structuredContent").toObject().value("hp").toInt(), 12);
+
+            const QJsonObject removed = call(QJsonObject{
+                {"expectedRevision", backend.rackRevision()},
+                {"action", "remove"},
+                {"moduleId", spId}
+            });
+            QVERIFY(!removed.value("isError").toBool());
         }
     }
 

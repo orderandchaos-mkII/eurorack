@@ -50,7 +50,13 @@ public:
     void injectNoteOff(int channel, int note);
     void injectControlChange(int channel, int controller, int value);
     void injectPitchBend(int channel, int value14BitSigned);
+    void injectClockPulse();
+    void injectClockTransport(bool running, bool reset);
     void clearState();
+
+    // Audio-thread MIDI Out push (lock-free SPSC -> flushed to ALSA MIDI Out port on GUI thread).
+    void enqueueOutputNote(int channel, int note, int velocity, bool isNoteOn);
+    void flushOutputQueue();
 
     // Audio-thread block boundary hooks so all MIDI modules observe identical events.
     void beginBlock();
@@ -60,6 +66,9 @@ public:
     int pitchBend(int channel) const;
     int modWheel(int channel) const;
     int ccValue(int channel, int controller) const;
+    uint32_t clockPulseCount() const { return m_clockPulses.load(std::memory_order_acquire); }
+    uint32_t clockResetCount() const { return m_clockResets.load(std::memory_order_acquire); }
+    bool clockRunning() const { return m_clockRunning.load(std::memory_order_acquire); }
 
 signals:
     void controlChangeReceived(int channel, int controller, int value);
@@ -76,6 +85,7 @@ private:
     _snd_seq *m_seq = nullptr;
     int m_clientId = -1;
     int m_inPortId = -1;
+    int m_outPortId = -1;
     int m_connectedClient = -1;
     int m_connectedPort = -1;
     QString m_connectedPortId;
@@ -92,6 +102,14 @@ private:
     std::array<std::atomic<int>, 16> m_pitchBend{};
     std::array<std::atomic<int>, 16> m_modWheel{};
     std::array<std::array<std::atomic<int>, 128>, 16> m_cc{};
+    std::atomic<uint32_t> m_clockPulses{0};
+    std::atomic<uint32_t> m_clockResets{0};
+    std::atomic<bool> m_clockRunning{false};
+
+    // Lock-free SPSC outgoing MIDI note queue (RT audio thread -> ALSA MIDI Out).
+    std::array<MidiNoteEvent, kNoteRingCapacity> m_outNoteRing{};
+    std::atomic<uint32_t> m_outNoteWrite{0};
+    std::atomic<uint32_t> m_outNoteRead{0};
 };
 
 } // namespace eurorack

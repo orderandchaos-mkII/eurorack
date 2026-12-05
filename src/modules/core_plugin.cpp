@@ -20,6 +20,7 @@ PluginManifest corePluginManifest() {
     appendDynamicsModules(manifest.modules);
     appendFxModules(manifest.modules);
     appendMidiModules(manifest.modules);
+    appendAnalyzerModules(manifest.modules);
     appendUtilityModules(manifest.modules);
 
     return manifest;

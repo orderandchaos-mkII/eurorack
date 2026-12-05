@@ -214,6 +214,18 @@ QJsonArray McpServer::toolSchemas() const {
         schemaObj(gvProps, {QStringLiteral("expectedRevision"), QStringLiteral("moduleId"),
                             QStringLiteral("track"), QStringLiteral("step"), QStringLiteral("velocity")})));
 
+    QJsonObject spProps;
+    spProps.insert(QStringLiteral("expectedRevision"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    spProps.insert(QStringLiteral("action"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    spProps.insert(QStringLiteral("moduleId"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    spProps.insert(QStringLiteral("row"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    spProps.insert(QStringLiteral("hp"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    spProps.insert(QStringLiteral("style"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    tools.append(makeTool(
+        QStringLiteral("edit_spacer"),
+        QStringLiteral("Add, resize (hp 1-84 or 0/'fill'), restyle (contour/grid/flat), or remove a spacer panel."),
+        schemaObj(spProps, {QStringLiteral("expectedRevision"), QStringLiteral("action")})));
+
     return tools;
 }
 
@@ -323,6 +335,8 @@ QJsonObject McpServer::callTool(const QString &name, const QJsonObject &args, bo
         return toolPresentStep(args, isError);
     if (name == QStringLiteral("edit_gate_velocity"))
         return toolEditGateVelocity(args, isError);
+    if (name == QStringLiteral("edit_spacer"))
+        return toolEditSpacer(args, isError);
 
     *isError = true;
     return errorPayload(QStringLiteral("unknown-tool"), QStringLiteral("Unknown tool: %1").arg(name));
@@ -737,6 +751,43 @@ QJsonObject McpServer::toolEditGateVelocity(const QJsonObject &args, bool *isErr
         {QStringLiteral("velocity"), velocity},
         {QStringLiteral("revision"), m_backend->rackRevision()}
     };
+}
+
+QJsonObject McpServer::toolEditSpacer(const QJsonObject &args, bool *isError) {
+    const int expectedRev = args.value(QStringLiteral("expectedRevision")).toInt(-1);
+    if (expectedRev >= 0 && expectedRev != m_backend->rackRevision()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("revision_mismatch"),
+                            QStringLiteral("Expected revision %1, current revision is %2.")
+                                .arg(expectedRev).arg(m_backend->rackRevision()));
+    }
+    const QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    const QString modId = args.value(QStringLiteral("moduleId")).toString();
+    const int row = args.value(QStringLiteral("row")).toInt(1);
+    int hp = 4;
+    const QJsonValue hpVal = args.value(QStringLiteral("hp"));
+    if (hpVal.isString() && hpVal.toString().compare(QStringLiteral("fill"), Qt::CaseInsensitive) == 0)
+        hp = 0;
+    else if (hpVal.isDouble())
+        hp = hpVal.toInt(4);
+
+    int style = -1;
+    const QJsonValue styleVal = args.value(QStringLiteral("style"));
+    if (styleVal.isString()) {
+        const QString s = styleVal.toString().trimmed().toLower();
+        if (s == QStringLiteral("contour")) style = 0;
+        else if (s == QStringLiteral("grid")) style = 1;
+        else if (s == QStringLiteral("flat")) style = 2;
+    } else if (styleVal.isDouble()) {
+        style = styleVal.toInt(-1);
+    }
+
+    const QVariantMap res = m_backend->editSpacer(action, modId, row, hp, style);
+    if (res.contains(QStringLiteral("error"))) {
+        *isError = true;
+        return errorPayload(QStringLiteral("spacer_error"), res.value(QStringLiteral("error")).toString());
+    }
+    return QJsonObject::fromVariantMap(res);
 }
 
 int McpServer::runStdioBridge(const QString &socketPath) {

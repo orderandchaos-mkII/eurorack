@@ -93,6 +93,11 @@ ApplicationWindow {
     function modulePanelWidth(mod) {
         if (!mod)
             return 72
+        if (mod.type === "spacer") {
+            const p = backend.moduleParams[mod.id]
+            const hpVal = (p && p.hp !== undefined) ? Math.round(p.hp) : mod.hp
+            return Math.max(24, hpVal * 24)
+        }
         return mod.type === "seq" ? Math.max(108, mod.hp * 24) : Math.max(52, mod.hp * 24)
     }
 
@@ -1010,6 +1015,7 @@ ApplicationWindow {
                                                     onXChanged: win.jackLayoutRevision += 1
                                                     liveParams: backend.moduleParams[modelData.id] || ({})
                                                     moduleLeds: backend.leds[modelData.id] || ({})
+                                                    moduleTrace: backend.moduleTraces[modelData.id] || []
                                                     connectedPorts: win.connectedPortMap()
                                                     selected: backend.selectedModuleIds.indexOf(modelData.id) !== -1
                                                     pendingKey: win.pendingKey

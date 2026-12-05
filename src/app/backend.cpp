@@ -1202,8 +1202,11 @@ int Backend::rowUsedHp(int row, const QString &excludeModuleId) const {
     for (const eurorack::ModulePlacement &m : m_topology.modules) {
         if (m.row != row || m.id == excludeModuleId)
             continue;
-        if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(m.type))
+        if (m.type == QStringLiteral("spacer")) {
+            hp += std::clamp(static_cast<int>(std::llround(m.params.value(QStringLiteral("hp"), 4.0))), 1, 84);
+        } else if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(m.type)) {
             hp += def->hp;
+        }
     }
     return hp;
 }
@@ -2052,6 +2055,76 @@ bool Backend::editGateVelocity(const QString &moduleId, int track, int step, dou
     return true;
 }
 
+QVariantMap Backend::editSpacer(const QString &action, const QString &moduleId,
+                                int row, int hp, int style) {
+    QVariantMap res;
+    if (action == QStringLiteral("remove")) {
+        if (moduleId.isEmpty() || !removeModule(moduleId)) {
+            res.insert(QStringLiteral("error"), QStringLiteral("Spacer module not found."));
+            return res;
+        }
+        res.insert(QStringLiteral("action"), action);
+        res.insert(QStringLiteral("moduleId"), moduleId);
+        res.insert(QStringLiteral("revision"), m_rackRevision);
+        return res;
+    }
+
+    if (action == QStringLiteral("add")) {
+        const int targetRow = std::clamp(row > 0 ? row : 1, 1, std::max(m_rowCount, 1));
+        const int freeHp = std::max(0, 84 - rowUsedHp(targetRow));
+        const int desiredHp = (hp <= 0) ? freeHp : std::clamp(hp, 1, 84);
+        if (desiredHp < 1 || desiredHp > freeHp) {
+            res.insert(QStringLiteral("error"), QStringLiteral("Not enough free HP on row %1.").arg(targetRow));
+            return res;
+        }
+        const QString created = addModule(QStringLiteral("spacer"), targetRow);
+        if (created.isEmpty()) {
+            res.insert(QStringLiteral("error"), QStringLiteral("Could not add spacer."));
+            return res;
+        }
+        setModuleParam(created, QStringLiteral("hp"), static_cast<double>(desiredHp), true);
+        if (style >= 0 && style <= 2)
+            setModuleParam(created, QStringLiteral("style"), static_cast<double>(style), true);
+        res.insert(QStringLiteral("action"), action);
+        res.insert(QStringLiteral("moduleId"), created);
+        res.insert(QStringLiteral("row"), targetRow);
+        res.insert(QStringLiteral("hp"), desiredHp);
+        res.insert(QStringLiteral("revision"), m_rackRevision);
+        return res;
+    }
+
+    // resize / restyle existing spacer
+    const eurorack::ModulePlacement *found = nullptr;
+    for (const eurorack::ModulePlacement &m : m_topology.modules) {
+        if (m.id == moduleId && m.type == QStringLiteral("spacer")) {
+            found = &m;
+            break;
+        }
+    }
+    if (!found) {
+        res.insert(QStringLiteral("error"), QStringLiteral("Spacer module not found."));
+        return res;
+    }
+    if (action == QStringLiteral("resize")) {
+        const int freeHp = std::max(0, 84 - rowUsedHp(found->row, found->id));
+        const int desiredHp = (hp <= 0) ? freeHp : std::clamp(hp, 1, 84);
+        if (desiredHp < 1 || desiredHp > freeHp) {
+            res.insert(QStringLiteral("error"), QStringLiteral("Not enough free HP on row %1.").arg(found->row));
+            return res;
+        }
+        setModuleParam(moduleId, QStringLiteral("hp"), static_cast<double>(desiredHp), true);
+        res.insert(QStringLiteral("hp"), desiredHp);
+    }
+    if (style >= 0 && style <= 2) {
+        setModuleParam(moduleId, QStringLiteral("style"), static_cast<double>(style), true);
+        res.insert(QStringLiteral("style"), style);
+    }
+    res.insert(QStringLiteral("action"), action);
+    res.insert(QStringLiteral("moduleId"), moduleId);
+    res.insert(QStringLiteral("revision"), m_rackRevision);
+    return res;
+}
+
 void Backend::renderOfflineFrames(float *stereoOut, int frameCount) {
     m_engine.renderInterleaved(stereoOut, frameCount);
 }
@@ -2224,6 +2297,7 @@ void Backend::clearAgentPresentation() {
 }
 
 void Backend::refreshTelemetryNow() {
+    m_engine.flushBackgroundIo();
     const eurorack::TelemetrySnapshot snap = m_engine.telemetry();
     QVariantMap nextLeds;
     for (auto it = snap.leds.constBegin(); it != snap.leds.constEnd(); ++it) {
@@ -2233,6 +2307,7 @@ void Backend::refreshTelemetryNow() {
         nextLeds.insert(it.key(), modMap);
     }
     m_leds = nextLeds;
+    m_moduleTraces = m_engine.moduleTraces();
     m_masterPeakL = snap.masterPeakL;
     m_masterPeakR = snap.masterPeakR;
     for (int i = 0; i < static_cast<int>(snap.masterWave.size()) && i < m_masterWave.size(); ++i)

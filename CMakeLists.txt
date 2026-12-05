@@ -12,6 +12,7 @@ endif()
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Multimedia Test)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
+pkg_check_modules(SNDFILE REQUIRED IMPORTED_TARGET sndfile)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -21,7 +22,7 @@ add_library(eurorack_core STATIC ${eurorack_sources})
 target_include_directories(eurorack_core PUBLIC
   src src/core src/patch src/modules src/app)
 target_link_libraries(eurorack_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Multimedia asound PkgConfig::PIPEWIRE)
+  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Multimedia asound PkgConfig::PIPEWIRE PkgConfig::SNDFILE)
 target_compile_options(eurorack_core PUBLIC -Wall -Wextra)
 
 add_executable(eurorack src/app/main.cpp src/resources.qrc)

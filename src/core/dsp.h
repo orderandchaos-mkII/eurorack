@@ -89,6 +89,8 @@ public:
     void renderInterleaved(float *outStereo, int frameCount);
 
     TelemetrySnapshot telemetry() const;
+    QVariantMap moduleTraces() const;
+    void flushBackgroundIo();
     int sampleRate() const { return m_sampleRate; }
     int blockSize() const { return m_blockSize; }
     QStringList processOrder() const;

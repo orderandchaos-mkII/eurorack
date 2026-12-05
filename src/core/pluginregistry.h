@@ -106,6 +106,14 @@ public:
         Q_UNUSED(velocity);
         return false;
     }
+    // Optional lock-free visual trace (up to 64 normalized floats) for Scope/Spectrum/Spectro/Plot.
+    virtual int copyDisplayTrace(float *outBuf, int maxSamples) const {
+        Q_UNUSED(outBuf);
+        Q_UNUSED(maxSamples);
+        return 0;
+    }
+    // Optional non-RT background flush (called from GUI timer, e.g., libsndfile WAV writer).
+    virtual void flushBackgroundIo() {}
 
     virtual void setParam(const QString &id, double value) = 0;
     virtual double param(const QString &id) const = 0;
