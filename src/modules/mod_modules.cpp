@@ -420,6 +420,226 @@ private:
     double m_env = 0.0;
 };
 
+// ---------------------------------------------------------------------------
+// FUNC - Rise/Fall Function Generator (Maths-inspired)
+// ---------------------------------------------------------------------------
+class FuncModule : public CoreModuleBase {
+public:
+    FuncModule(const UiContract &ui, int sr, int bs)
+        : CoreModuleBase(QStringLiteral("func"), ui, false, sr, bs) {}
+
+    void onInputConnected(const QString &port) override {
+        if (port == QStringLiteral("in"))
+            m_inConnected = true;
+    }
+
+    void onInputDisconnected(const QString &port) override {
+        if (port == QStringLiteral("in"))
+            m_inConnected = false;
+    }
+
+    void process() override {
+        const double riseKnob = clampVal(param(QStringLiteral("rise")), 0.0, 1.0);
+        const double fallKnob = clampVal(param(QStringLiteral("fall")), 0.0, 1.0);
+        const double curve = clampVal(param(QStringLiteral("curve")), 0.0, 1.0);
+        const bool cycleSwitch = param(QStringLiteral("cycle")) >= 0.5;
+
+        const float *inBuf = m_inputs[QStringLiteral("in")].data();
+        const float *trigBuf = m_inputs[QStringLiteral("trig")].data();
+        const float *riseCv = m_inputs[QStringLiteral("riseCV")].data();
+        const float *fallCv = m_inputs[QStringLiteral("fallCV")].data();
+        const float *cycleCv = m_inputs[QStringLiteral("cycleCV")].data();
+
+        float *outBuf = m_outputs[QStringLiteral("out")].data();
+        float *invBuf = m_outputs[QStringLiteral("inv")].data();
+        float *eorBuf = m_outputs[QStringLiteral("eor")].data();
+        float *eocBuf = m_outputs[QStringLiteral("eoc")].data();
+
+        const double sr = static_cast<double>(m_sampleRate);
+        auto timeForParam = [](double p) {
+            return expMap(clampVal(p, 0.0, 1.0), 0.001, 10.0);
+        };
+        auto shapeLevel = [curve](double x) {
+            const double xc = clampVal(x, 0.0, 1.0);
+            if (std::abs(curve - 0.5) < 1e-4)
+                return xc;
+            // curve < 0.5 -> logarithmic (fast start), curve > 0.5 -> exponential (slow start)
+            const double power = curve < 0.5
+                                     ? 1.0 / (1.0 + (0.5 - curve) * 6.0)
+                                     : 1.0 + (curve - 0.5) * 6.0;
+            return std::pow(xc, power);
+        };
+
+        for (int i = 0; i < m_blockSize; ++i) {
+            const bool trigHigh = std::isfinite(trigBuf[i]) && trigBuf[i] >= 1.0f;
+            const bool trigRise = trigHigh && !m_lastTrig;
+            m_lastTrig = trigHigh;
+
+            const bool cycling = cycleSwitch || (std::isfinite(cycleCv[i]) && cycleCv[i] >= 1.0f);
+            const double riseSec = timeForParam(riseKnob + finiteOr(riseCv[i]) * 0.1);
+            const double fallSec = timeForParam(fallKnob + finiteOr(fallCv[i]) * 0.1);
+            const double riseStep = 1.0 / std::max(1.0, riseSec * sr);
+            const double fallStep = 1.0 / std::max(1.0, fallSec * sr);
+
+            if (m_inConnected) {
+                const double target = clampVal(finiteOr(inBuf[i]) / 10.0, 0.0, 1.0);
+                if (target > m_level) {
+                    m_rising = true;
+                    m_level = std::min(target, m_level + riseStep);
+                } else if (target < m_level) {
+                    m_rising = false;
+                    m_level = std::max(target, m_level - fallStep);
+                }
+            } else {
+                if (trigRise) {
+                    m_rising = true;
+                    m_active = true;
+                } else if (cycling && !m_active && m_level <= 0.0) {
+                    m_rising = true;
+                    m_active = true;
+                }
+
+                if (m_active) {
+                    if (m_rising) {
+                        m_level += riseStep;
+                        if (m_level >= 1.0) {
+                            m_level = 1.0;
+                            m_rising = false;
+                        }
+                    } else {
+                        m_level -= fallStep;
+                        if (m_level <= 0.0) {
+                            m_level = 0.0;
+                            if (cycling) {
+                                m_rising = true;
+                            } else {
+                                m_active = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const double shaped = shapeLevel(m_level);
+            const double volts = shaped * 10.0;
+            outBuf[i] = static_cast<float>(volts);
+            invBuf[i] = static_cast<float>(10.0 - volts);
+            eorBuf[i] = (!m_rising && (m_active || m_level > 0.0)) ? 10.0f : 0.0f;
+            eocBuf[i] = (!m_active || (m_rising && m_level < 0.001)) ? 10.0f : 0.0f;
+        }
+
+        m_leds[QStringLiteral("level")] = clampVal(m_level, 0.0, 1.0);
+    }
+
+    void reset() override {
+        resetBaseBuffers();
+        m_level = 0.0;
+        m_rising = false;
+        m_active = false;
+        m_lastTrig = false;
+    }
+
+private:
+    bool m_inConnected = false;
+    double m_level = 0.0;
+    bool m_rising = false;
+    bool m_active = false;
+    bool m_lastTrig = false;
+};
+
+// ---------------------------------------------------------------------------
+// Chaos - 3D Strange Attractor Modulation Source (Lorenz / Rossler / Chua)
+// ---------------------------------------------------------------------------
+class ChaosModule : public CoreModuleBase {
+public:
+    ChaosModule(const UiContract &ui, int sr, int bs)
+        : CoreModuleBase(QStringLiteral("chaos"), ui, false, sr, bs) {}
+
+    void process() override {
+        const double rateKnob = clampVal(param(QStringLiteral("rate")), 0.0, 1.0);
+        const double charKnob = clampVal(param(QStringLiteral("character")), 0.0, 1.0);
+        const double depth = clampVal(param(QStringLiteral("depth")), 0.0, 1.0);
+
+        const float *rateCv = m_inputs[QStringLiteral("rateCV")].data();
+        const float *charCv = m_inputs[QStringLiteral("characterCV")].data();
+        const float *resetBuf = m_inputs[QStringLiteral("reset")].data();
+
+        float *outX = m_outputs[QStringLiteral("x")].data();
+        float *outY = m_outputs[QStringLiteral("y")].data();
+        float *outZ = m_outputs[QStringLiteral("z")].data();
+        float *outLobe = m_outputs[QStringLiteral("lobe")].data();
+
+        const double sr = static_cast<double>(m_sampleRate);
+        for (int i = 0; i < m_blockSize; ++i) {
+            const bool rstHigh = std::isfinite(resetBuf[i]) && resetBuf[i] >= 1.0f;
+            if (rstHigh && !m_lastReset) {
+                m_x = 0.1;
+                m_y = 0.0;
+                m_z = 0.0;
+            }
+            m_lastReset = rstHigh;
+
+            const double rNorm = clampVal(rateKnob + finiteOr(rateCv[i]) * 0.1, 0.0, 1.0);
+            const double cNorm = clampVal(charKnob + finiteOr(charCv[i]) * 0.1, 0.0, 1.0);
+            // Integration speed from glacial drift to audio-rate chaos
+            const double speed = expMap(rNorm, 0.04, 45.0);
+            const double dt = std::min(0.008, speed / sr);
+
+            // Morph Lorenz parameters smoothly via character (rho 20..36, sigma 8..14, beta 2..3.4)
+            const double sigma = 8.0 + cNorm * 6.0;
+            const double rho = 22.0 + cNorm * 14.0;
+            const double beta = 2.2 + cNorm * 1.2;
+
+            // RK2 midpoint step keeps Lorenz numerically stable even at audio-rate speeds
+            const double dx1 = sigma * (m_y - m_x);
+            const double dy1 = m_x * (rho - m_z) - m_y;
+            const double dz1 = m_x * m_y - beta * m_z;
+
+            const double mx = m_x + 0.5 * dt * dx1;
+            const double my = m_y + 0.5 * dt * dy1;
+            const double mz = m_z + 0.5 * dt * dz1;
+
+            m_x += dt * (sigma * (my - mx));
+            m_y += dt * (mx * (rho - mz) - my);
+            m_z += dt * (mx * my - beta * mz);
+
+            if (!std::isfinite(m_x) || !std::isfinite(m_y) || !std::isfinite(m_z)
+                || std::abs(m_x) > 100.0 || std::abs(m_y) > 100.0 || std::abs(m_z) > 120.0) {
+                m_x = 0.1;
+                m_y = 0.0;
+                m_z = 0.0;
+            }
+
+            const double vx = clampVal((m_x / 20.0) * 5.0 * depth, -5.0, 5.0);
+            const double vy = clampVal((m_y / 25.0) * 5.0 * depth, -5.0, 5.0);
+            const double vz = clampVal(((m_z - 25.0) / 20.0) * 5.0 * depth, -5.0, 5.0);
+            outX[i] = static_cast<float>(vx);
+            outY[i] = static_cast<float>(vy);
+            outZ[i] = static_cast<float>(vz);
+            outLobe[i] = m_x >= 0.0 ? 10.0f : 0.0f;
+        }
+
+        m_leds[QStringLiteral("xLed")] = clampVal((m_x / 20.0) * 0.5 + 0.5, 0.0, 1.0);
+        m_leds[QStringLiteral("yLed")] = clampVal((m_y / 25.0) * 0.5 + 0.5, 0.0, 1.0);
+        m_leds[QStringLiteral("zLed")] = clampVal(m_z / 50.0, 0.0, 1.0);
+        m_leds[QStringLiteral("lobeLed")] = m_x >= 0.0 ? 1.0 : 0.0;
+    }
+
+    void reset() override {
+        resetBaseBuffers();
+        m_x = 0.1;
+        m_y = 0.0;
+        m_z = 0.0;
+        m_lastReset = false;
+    }
+
+private:
+    double m_x = 0.1;
+    double m_y = 0.0;
+    double m_z = 0.0;
+    bool m_lastReset = false;
+};
+
 } // namespace
 
 void appendModulationModules(QList<ModuleDefinition> &out) {
@@ -605,6 +825,76 @@ void appendModulationModules(QList<ModuleDefinition> &out) {
         def.category = QStringLiteral("utility");
         def.ui = ui;
         def.createDsp = [ui](int sr, int bs) { return std::make_unique<EnvfModule>(ui, sr, bs); };
+        out.append(def);
+    }
+
+    // FUNC
+    {
+        UiContract ui;
+        ui.leds = {QStringLiteral("level")};
+        ui.knobs = {
+            makeKnob(QStringLiteral("rise"), QStringLiteral("Rise"), 0.0, 1.0, 0.3),
+            makeKnob(QStringLiteral("fall"), QStringLiteral("Fall"), 0.0, 1.0, 0.3),
+            makeKnob(QStringLiteral("curve"), QStringLiteral("Curve"), 0.0, 1.0, 0.5),
+        };
+        ui.switches = {
+            makeSwitch(QStringLiteral("cycle"), QStringLiteral("Cycle"), 0.0, {0.0, 1.0},
+                       {QStringLiteral("Off"), QStringLiteral("On")}),
+        };
+        ui.inputs = {
+            makePort(QStringLiteral("in"), QStringLiteral("In"), SignalType::Cv, true, 0.0, 10.0, 0.0),
+            makePort(QStringLiteral("trig"), QStringLiteral("Trig"), SignalType::Trigger, true, 0.0, 10.0, 0.0),
+            makePort(QStringLiteral("riseCV"), QStringLiteral("R CV"), SignalType::Cv, true, -5.0, 5.0, 0.0),
+            makePort(QStringLiteral("fallCV"), QStringLiteral("F CV"), SignalType::Cv, true, -5.0, 5.0, 0.0),
+            makePort(QStringLiteral("cycleCV"), QStringLiteral("Cyc"), SignalType::Gate, true, 0.0, 10.0, 0.0),
+        };
+        ui.outputs = {
+            makePort(QStringLiteral("out"), QStringLiteral("Out"), SignalType::Cv, false, 0.0, 10.0),
+            makePort(QStringLiteral("inv"), QStringLiteral("Inv"), SignalType::Cv, false, 0.0, 10.0),
+            makePort(QStringLiteral("eor"), QStringLiteral("EOR"), SignalType::Gate, false, 0.0, 10.0),
+            makePort(QStringLiteral("eoc"), QStringLiteral("EOC"), SignalType::Gate, false, 0.0, 10.0),
+        };
+
+        ModuleDefinition def;
+        def.id = QStringLiteral("func");
+        def.name = QStringLiteral("FUNC");
+        def.hp = 6;
+        def.colorToken = QStringLiteral("module-color-four");
+        def.category = QStringLiteral("modulation");
+        def.ui = ui;
+        def.createDsp = [ui](int sr, int bs) { return std::make_unique<FuncModule>(ui, sr, bs); };
+        out.append(def);
+    }
+
+    // Chaos
+    {
+        UiContract ui;
+        ui.leds = {QStringLiteral("xLed"), QStringLiteral("yLed"), QStringLiteral("zLed"), QStringLiteral("lobeLed")};
+        ui.knobs = {
+            makeKnob(QStringLiteral("rate"), QStringLiteral("Rate"), 0.0, 1.0, 0.5),
+            makeKnob(QStringLiteral("character"), QStringLiteral("Char"), 0.0, 1.0, 1.0 / 3.0),
+            makeKnob(QStringLiteral("depth"), QStringLiteral("Depth"), 0.0, 1.0, 1.0),
+        };
+        ui.inputs = {
+            makePort(QStringLiteral("rateCV"), QStringLiteral("Rate"), SignalType::Cv, true, -5.0, 5.0, 0.0),
+            makePort(QStringLiteral("characterCV"), QStringLiteral("Char"), SignalType::Cv, true, -5.0, 5.0, 0.0),
+            makePort(QStringLiteral("reset"), QStringLiteral("Reset"), SignalType::Trigger, true, 0.0, 10.0, 0.0),
+        };
+        ui.outputs = {
+            makePort(QStringLiteral("x"), QStringLiteral("X"), SignalType::Cv, false, -5.0, 5.0),
+            makePort(QStringLiteral("y"), QStringLiteral("Y"), SignalType::Cv, false, -5.0, 5.0),
+            makePort(QStringLiteral("z"), QStringLiteral("Z"), SignalType::Cv, false, -5.0, 5.0),
+            makePort(QStringLiteral("lobe"), QStringLiteral("Lobe"), SignalType::Gate, false, 0.0, 10.0),
+        };
+
+        ModuleDefinition def;
+        def.id = QStringLiteral("chaos");
+        def.name = QStringLiteral("Chaos");
+        def.hp = 4;
+        def.colorToken = QStringLiteral("module-color-ten");
+        def.category = QStringLiteral("modulation");
+        def.ui = ui;
+        def.createDsp = [ui](int sr, int bs) { return std::make_unique<ChaosModule>(ui, sr, bs); };
         out.append(def);
     }
 }

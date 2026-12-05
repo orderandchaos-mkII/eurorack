@@ -752,6 +752,150 @@ public:
     void reset() override { resetBaseBuffers(); }
 };
 
+// ---------------------------------------------------------------------------
+// CMP2 - Dual Window Comparator with Logic & Flip-Flop Outputs
+// ---------------------------------------------------------------------------
+class Cmp2Module : public CoreModuleBase {
+public:
+    Cmp2Module(const UiContract &ui, int sr, int bs)
+        : CoreModuleBase(QStringLiteral("cmp2"), ui, false, sr, bs) {}
+
+    void onInputConnected(const QString &port) override {
+        if (port == QStringLiteral("in2"))
+            m_in2Connected = true;
+    }
+
+    void onInputDisconnected(const QString &port) override {
+        if (port == QStringLiteral("in2"))
+            m_in2Connected = false;
+    }
+
+    void process() override {
+        const double sh1 = clampVal(param(QStringLiteral("shift1")), -5.0, 5.0);
+        const double sz1 = clampVal(param(QStringLiteral("size1")), 0.0, 10.0);
+        const double sh2 = clampVal(param(QStringLiteral("shift2")), -5.0, 5.0);
+        const double sz2 = clampVal(param(QStringLiteral("size2")), 0.0, 10.0);
+
+        const float *in1 = m_inputs[QStringLiteral("in1")].data();
+        const float *shCv1 = m_inputs[QStringLiteral("shiftCV1")].data();
+        const float *szCv1 = m_inputs[QStringLiteral("sizeCV1")].data();
+        const float *in2 = m_in2Connected ? m_inputs[QStringLiteral("in2")].data() : in1;
+        const float *shCv2 = m_inputs[QStringLiteral("shiftCV2")].data();
+        const float *szCv2 = m_inputs[QStringLiteral("sizeCV2")].data();
+
+        float *out1 = m_outputs[QStringLiteral("out1")].data();
+        float *not1 = m_outputs[QStringLiteral("not1")].data();
+        float *out2 = m_outputs[QStringLiteral("out2")].data();
+        float *not2 = m_outputs[QStringLiteral("not2")].data();
+        float *andOut = m_outputs[QStringLiteral("and")].data();
+        float *orOut = m_outputs[QStringLiteral("or")].data();
+        float *xorOut = m_outputs[QStringLiteral("xor")].data();
+        float *ffOut = m_outputs[QStringLiteral("ff")].data();
+
+        bool lastS1 = false, lastS2 = false, lastAnd = false, lastOr = false, lastXor = false;
+        for (int i = 0; i < m_blockSize; ++i) {
+            const double c1 = sh1 + finiteOr(shCv1[i]);
+            const double half1 = std::max(0.0, sz1 + finiteOr(szCv1[i])) * 0.5;
+            const double c2 = sh2 + finiteOr(shCv2[i]);
+            const double half2 = std::max(0.0, sz2 + finiteOr(szCv2[i])) * 0.5;
+
+            const bool s1 = std::abs(finiteOr(in1[i]) - c1) <= half1;
+            const bool s2 = std::abs(finiteOr(in2[i]) - c2) <= half2;
+            const bool rXor = s1 != s2;
+            if (rXor && !m_lastXor)
+                m_ffState = !m_ffState;
+            m_lastXor = rXor;
+
+            out1[i] = s1 ? 5.0f : 0.0f;
+            not1[i] = s1 ? 0.0f : 5.0f;
+            out2[i] = s2 ? 5.0f : 0.0f;
+            not2[i] = s2 ? 0.0f : 5.0f;
+            andOut[i] = (s1 && s2) ? 5.0f : 0.0f;
+            orOut[i] = (s1 || s2) ? 5.0f : 0.0f;
+            xorOut[i] = rXor ? 5.0f : 0.0f;
+            ffOut[i] = m_ffState ? 5.0f : 0.0f;
+
+            lastS1 = s1;
+            lastS2 = s2;
+            lastAnd = s1 && s2;
+            lastOr = s1 || s2;
+            lastXor = rXor;
+        }
+
+        m_leds[QStringLiteral("state1")] = lastS1 ? 1.0 : 0.0;
+        m_leds[QStringLiteral("state2")] = lastS2 ? 1.0 : 0.0;
+        m_leds[QStringLiteral("and")] = lastAnd ? 1.0 : 0.0;
+        m_leds[QStringLiteral("or")] = lastOr ? 1.0 : 0.0;
+        m_leds[QStringLiteral("xor")] = lastXor ? 1.0 : 0.0;
+        m_leds[QStringLiteral("ff")] = m_ffState ? 1.0 : 0.0;
+    }
+
+    void reset() override {
+        resetBaseBuffers();
+        m_ffState = false;
+        m_lastXor = false;
+    }
+
+private:
+    bool m_in2Connected = false;
+    bool m_ffState = false;
+    bool m_lastXor = false;
+};
+
+// ---------------------------------------------------------------------------
+// MATRIX - 4x4 DC-Coupled Matrix Mixer with Per-Row Bipolar Mode
+// ---------------------------------------------------------------------------
+class MatrixModule : public CoreModuleBase {
+public:
+    MatrixModule(const UiContract &ui, int sr, int bs)
+        : CoreModuleBase(QStringLiteral("matrix"), ui, false, sr, bs),
+          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))) {}
+
+    void process() override {
+        static const char kRows[4] = {'a', 'b', 'c', 'd'};
+        static const QString kMode[4] = {
+            QStringLiteral("modeA"), QStringLiteral("modeB"), QStringLiteral("modeC"), QStringLiteral("modeD")
+        };
+        static const QString kOut[4] = {
+            QStringLiteral("outA"), QStringLiteral("outB"), QStringLiteral("outC"), QStringLiteral("outD")
+        };
+
+        const float *ins[4] = {
+            m_inputs[QStringLiteral("in1")].data(),
+            m_inputs[QStringLiteral("in2")].data(),
+            m_inputs[QStringLiteral("in3")].data(),
+            m_inputs[QStringLiteral("in4")].data(),
+        };
+
+        for (int r = 0; r < 4; ++r) {
+            const bool bipolar = param(kMode[r]) >= 0.5;
+            double gains[4];
+            for (int c = 0; c < 4; ++c) {
+                const QString key = QStringLiteral("%1%2").arg(QLatin1Char(kRows[r])).arg(c + 1);
+                const double raw = clampVal(param(key), 0.0, 1.0);
+                gains[c] = bipolar ? (raw * 2.0 - 1.0) : raw;
+            }
+            float *outBuf = m_outputs[kOut[r]].data();
+            double peak = 0.0;
+            for (int i = 0; i < m_blockSize; ++i) {
+                const double sum = finiteOr(ins[0][i]) * gains[0]
+                                   + finiteOr(ins[1][i]) * gains[1]
+                                   + finiteOr(ins[2][i]) * gains[2]
+                                   + finiteOr(ins[3][i]) * gains[3];
+                const double lim = softLimitVoltage(sum, 10.0);
+                outBuf[i] = static_cast<float>(lim);
+                peak = std::max(peak, std::abs(lim));
+            }
+            m_leds[kOut[r]] = clampVal(std::max(peak / 5.0, m_leds[kOut[r]] * m_ledDecay), 0.0, 1.0);
+        }
+    }
+
+    void reset() override { resetBaseBuffers(); }
+
+private:
+    double m_ledDecay;
+};
+
 } // namespace
 
 void appendUtilityModules(QList<ModuleDefinition> &out) {
@@ -1114,6 +1258,89 @@ void appendUtilityModules(QList<ModuleDefinition> &out) {
         def.createDsp = [ui](int sr, int bs) {
             return std::make_unique<OctoTrunkModule>(QStringLiteral("octo-receive"), ui, sr, bs);
         };
+        out.append(def);
+    }
+
+    // CMP2
+    {
+        UiContract ui;
+        ui.leds = {QStringLiteral("state1"), QStringLiteral("state2"), QStringLiteral("and"),
+                   QStringLiteral("or"), QStringLiteral("xor"), QStringLiteral("ff")};
+        ui.knobs = {
+            makeKnob(QStringLiteral("shift1"), QStringLiteral("Shft1"), -5.0, 5.0, 0.0),
+            makeKnob(QStringLiteral("size1"), QStringLiteral("Size1"), 0.0, 10.0, 5.0),
+            makeKnob(QStringLiteral("shift2"), QStringLiteral("Shft2"), -5.0, 5.0, 0.0),
+            makeKnob(QStringLiteral("size2"), QStringLiteral("Size2"), 0.0, 10.0, 5.0),
+        };
+        ui.inputs = {
+            makePort(QStringLiteral("in1"), QStringLiteral("In1"), SignalType::Cv, true, -10.0, 10.0, 0.0),
+            makePort(QStringLiteral("shiftCV1"), QStringLiteral("Sh1"), SignalType::Cv, true, -5.0, 5.0, 0.0),
+            makePort(QStringLiteral("sizeCV1"), QStringLiteral("Sz1"), SignalType::Cv, true, -5.0, 5.0, 0.0),
+            makePort(QStringLiteral("in2"), QStringLiteral("In2"), SignalType::Cv, true, -10.0, 10.0, 0.0),
+            makePort(QStringLiteral("shiftCV2"), QStringLiteral("Sh2"), SignalType::Cv, true, -5.0, 5.0, 0.0),
+            makePort(QStringLiteral("sizeCV2"), QStringLiteral("Sz2"), SignalType::Cv, true, -5.0, 5.0, 0.0),
+        };
+        ui.outputs = {
+            makePort(QStringLiteral("out1"), QStringLiteral("Out1"), SignalType::Gate, false, 0.0, 5.0),
+            makePort(QStringLiteral("not1"), QStringLiteral("Not1"), SignalType::Gate, false, 0.0, 5.0),
+            makePort(QStringLiteral("out2"), QStringLiteral("Out2"), SignalType::Gate, false, 0.0, 5.0),
+            makePort(QStringLiteral("not2"), QStringLiteral("Not2"), SignalType::Gate, false, 0.0, 5.0),
+            makePort(QStringLiteral("and"), QStringLiteral("AND"), SignalType::Gate, false, 0.0, 5.0),
+            makePort(QStringLiteral("or"), QStringLiteral("OR"), SignalType::Gate, false, 0.0, 5.0),
+            makePort(QStringLiteral("xor"), QStringLiteral("XOR"), SignalType::Gate, false, 0.0, 5.0),
+            makePort(QStringLiteral("ff"), QStringLiteral("FF"), SignalType::Gate, false, 0.0, 5.0),
+        };
+
+        ModuleDefinition def;
+        def.id = QStringLiteral("cmp2");
+        def.name = QStringLiteral("CMP2");
+        def.hp = 6;
+        def.colorToken = QStringLiteral("module-color-eleven");
+        def.category = QStringLiteral("utility");
+        def.ui = ui;
+        def.createDsp = [ui](int sr, int bs) { return std::make_unique<Cmp2Module>(ui, sr, bs); };
+        out.append(def);
+    }
+
+    // MATRIX
+    {
+        UiContract ui;
+        ui.leds = {QStringLiteral("outA"), QStringLiteral("outB"), QStringLiteral("outC"), QStringLiteral("outD")};
+        static const char kRowCh[4] = {'a', 'b', 'c', 'd'};
+        static const char kRowUp[4] = {'A', 'B', 'C', 'D'};
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 1; c <= 4; ++c) {
+                ui.knobs.append(makeKnob(
+                    QStringLiteral("%1%2").arg(QLatin1Char(kRowCh[r])).arg(c),
+                    QStringLiteral("%1>%2").arg(c).arg(QLatin1Char(kRowUp[r])),
+                    0.0, 1.0, 0.0, 0.0, true));
+            }
+            ui.switches.append(makeSwitch(
+                QStringLiteral("mode%1").arg(QLatin1Char(kRowUp[r])),
+                QStringLiteral("%1±").arg(QLatin1Char(kRowUp[r])),
+                0.0, {0.0, 1.0}, {QStringLiteral("Uni"), QStringLiteral("Bi")}));
+        }
+        ui.inputs = {
+            makePort(QStringLiteral("in1"), QStringLiteral("In1"), SignalType::Any, true, -10.0, 10.0, 0.0),
+            makePort(QStringLiteral("in2"), QStringLiteral("In2"), SignalType::Any, true, -10.0, 10.0, 0.0),
+            makePort(QStringLiteral("in3"), QStringLiteral("In3"), SignalType::Any, true, -10.0, 10.0, 0.0),
+            makePort(QStringLiteral("in4"), QStringLiteral("In4"), SignalType::Any, true, -10.0, 10.0, 0.0),
+        };
+        ui.outputs = {
+            makePort(QStringLiteral("outA"), QStringLiteral("A"), SignalType::Any, false, -10.0, 10.0),
+            makePort(QStringLiteral("outB"), QStringLiteral("B"), SignalType::Any, false, -10.0, 10.0),
+            makePort(QStringLiteral("outC"), QStringLiteral("C"), SignalType::Any, false, -10.0, 10.0),
+            makePort(QStringLiteral("outD"), QStringLiteral("D"), SignalType::Any, false, -10.0, 10.0),
+        };
+
+        ModuleDefinition def;
+        def.id = QStringLiteral("matrix");
+        def.name = QStringLiteral("MATRIX");
+        def.hp = 8;
+        def.colorToken = QStringLiteral("module-color-ten");
+        def.category = QStringLiteral("utility");
+        def.ui = ui;
+        def.createDsp = [ui](int sr, int bs) { return std::make_unique<MatrixModule>(ui, sr, bs); };
         out.append(def);
     }
 

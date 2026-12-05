@@ -179,7 +179,7 @@ private slots:
         eurorack::PluginRegistry registry;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(registry, &err), qPrintable(err));
-        QCOMPARE(registry.allModuleIds().size(), 25);
+        QCOMPARE(registry.allModuleIds().size(), 40);
         QCOMPARE(registry.pluginForModule("vco"), QString("core"));
         QCOMPARE(registry.pluginForModule("midi-cv"), QString("core"));
 
@@ -906,7 +906,7 @@ private slots:
             "mix", "atten", "slew", "mult", "mutes", "sh", "logic",
             "pwm", "ring", "quant", "octo-send", "octo-receive"
         };
-        QCOMPARE(reg.allModuleDefinitions().size(), 25);
+        QCOMPARE(reg.allModuleDefinitions().size(), 40);
         for (const QString &id : wave1Ids) {
             const auto *def = reg.moduleDefinition(id);
             QVERIFY2(def != nullptr, qPrintable("Missing Wave 1 module: " + id));
@@ -1007,6 +1007,78 @@ private slots:
                 }
             }
             QVERIFY2(maxAbs > 0.05, "Expected LFO signal routed across OCTO lane 3 to reach OUT");
+        }
+    }
+
+    void wave2SourcesFiltersAndComplexModWork() {
+        eurorack::PluginRegistry reg;
+        QString err;
+        QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
+
+        const QStringList wave2Ids = {
+            "func", "chaos", "cmp2", "matrix",
+            "nse", "wavetable", "complex-vco", "ensemble-vco", "pluck", "drone-voice",
+            "analog-vcf", "dj-filter", "lpg", "formant", "resbank"
+        };
+        for (const QString &id : wave2Ids) {
+            const auto *def = reg.moduleDefinition(id);
+            QVERIFY2(def != nullptr, qPrintable("Missing Wave 1b/2 module: " + id));
+            auto dsp = def->createDsp(48000, eurorack::kBlockSize);
+            QVERIFY(dsp != nullptr);
+            for (int b = 0; b < 4; ++b)
+                dsp->process();
+            for (const eurorack::PortDef &outPort : def->ui.outputs) {
+                const float *buf = dsp->outputBuffer(outPort.port);
+                QVERIFY(buf != nullptr);
+                for (int i = 0; i < eurorack::kBlockSize; ++i)
+                    QVERIFY(std::isfinite(buf[i]));
+            }
+        }
+
+        // Verify PLUCK responds to a rising trigger with audible decaying energy.
+        {
+            auto pluck = reg.moduleDefinition("pluck")->createDsp(48000, eurorack::kBlockSize);
+            float *trig = pluck->inputBuffer("trigger");
+            trig[0] = 5.0f;
+            pluck->process();
+            trig[0] = 0.0f;
+            double pk = 0.0;
+            for (int b = 0; b < 8; ++b) {
+                pluck->process();
+                const float *o = pluck->outputBuffer("out");
+                for (int i = 0; i < eurorack::kBlockSize; ++i)
+                    pk = std::max(pk, std::abs(static_cast<double>(o[i])));
+            }
+            QVERIFY2(pk > 0.1, "Expected PLUCK strike to ring audibly");
+        }
+
+        // Verify RESBANK responds to strum trigger across odd/even/mix outputs.
+        {
+            auto res = reg.moduleDefinition("resbank")->createDsp(48000, eurorack::kBlockSize);
+            float *strum = res->inputBuffer("strum");
+            strum[0] = 5.0f;
+            res->process();
+            strum[0] = 0.0f;
+            double pk = 0.0;
+            for (int b = 0; b < 8; ++b) {
+                res->process();
+                const float *m = res->outputBuffer("mix");
+                for (int i = 0; i < eurorack::kBlockSize; ++i)
+                    pk = std::max(pk, std::abs(static_cast<double>(m[i])));
+            }
+            QVERIFY2(pk > 0.05, "Expected RESBANK strum to resonate");
+        }
+
+        // Verify CMP2 dual window comparator + logic outputs.
+        {
+            auto cmp = reg.moduleDefinition("cmp2")->createDsp(48000, eurorack::kBlockSize);
+            cmp->setParam("shift1", 0.0);
+            cmp->setParam("size1", 2.0); // [-1, +1]
+            std::fill(cmp->inputBuffer("in1"), cmp->inputBuffer("in1") + eurorack::kBlockSize, 0.5f);
+            cmp->process();
+            QCOMPARE(cmp->outputBuffer("out1")[0], 5.0f);
+            QCOMPARE(cmp->outputBuffer("not1")[0], 0.0f);
+            QCOMPARE(cmp->outputBuffer("and")[0], 5.0f); // in2 normals to in1 -> inside [-2.5,+2.5]
         }
     }
 

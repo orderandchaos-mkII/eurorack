@@ -534,11 +534,26 @@ Rectangle {
                 Repeater {
                     model: panel.moduleData.type === "seq" ? [] : panel.moduleData.buttons
                     delegate: Rectangle {
+                        id: btnRect
                         required property var modelData
-                        readonly property bool activeBtn: panel.paramValue(modelData.param, modelData.defaultValue) >= 0.5
+                        readonly property real curVal: panel.paramValue(modelData.param, modelData.defaultValue)
+                        readonly property var vals: (modelData.values && modelData.values.length > 0) ? modelData.values : [0.0, 1.0]
+                        readonly property int valIdx: {
+                            let best = 0
+                            let bestDiff = 1e9
+                            for (let i = 0; i < vals.length; ++i) {
+                                const d = Math.abs(vals[i] - curVal)
+                                if (d < bestDiff) { bestDiff = d; best = i }
+                            }
+                            return best
+                        }
+                        readonly property bool activeBtn: vals.length > 2 ? true : (valIdx > 0)
                         readonly property bool isMomentary: !!modelData.momentary
+                        readonly property string displayLabel: (modelData.positions && modelData.positions.length > valIdx)
+                            ? modelData.positions[valIdx]
+                            : modelData.label
                         objectName: "button-" + panel.moduleData.id + "-" + modelData.param
-                        width: modelData.small ? 32 : 28
+                        width: modelData.small ? 36 : 30
                         height: 16
                         color: activeBtn ? theme.accent : theme.background
                         border.width: 1
@@ -546,11 +561,11 @@ Rectangle {
 
                         Label {
                             anchors.centerIn: parent
-                            text: modelData.label.toUpperCase()
+                            text: btnRect.displayLabel.toUpperCase()
                             font.family: "monospace"
                             font.pixelSize: 7
                             font.weight: Font.Black
-                            color: activeBtn ? theme.accentForeground : theme.foreground
+                            color: btnRect.activeBtn ? theme.accentForeground : theme.foreground
                         }
 
                         MouseArea {
@@ -559,20 +574,22 @@ Rectangle {
                             preventStealing: true
                             cursorShape: Qt.PointingHandCursor
                             onPressed: {
-                                if (isMomentary)
+                                if (btnRect.isMomentary)
                                     panel.paramEdited(panel.moduleData.id, modelData.param, 1.0, false)
                             }
                             onReleased: {
-                                if (isMomentary)
+                                if (btnRect.isMomentary)
                                     panel.paramEdited(panel.moduleData.id, modelData.param, 0.0, true)
                             }
                             onCanceled: {
-                                if (isMomentary)
+                                if (btnRect.isMomentary)
                                     panel.paramEdited(panel.moduleData.id, modelData.param, 0.0, false)
                             }
                             onClicked: {
-                                if (!isMomentary)
-                                    panel.paramEdited(panel.moduleData.id, modelData.param, activeBtn ? 0.0 : 1.0, true)
+                                if (!btnRect.isMomentary) {
+                                    const nextIdx = (btnRect.valIdx + 1) % btnRect.vals.length
+                                    panel.paramEdited(panel.moduleData.id, modelData.param, btnRect.vals[nextIdx], true)
+                                }
                             }
                         }
                     }

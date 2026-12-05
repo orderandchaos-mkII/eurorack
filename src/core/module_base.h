@@ -134,4 +134,12 @@ inline ControlDef makeButton(const QString &param, const QString &label, double 
     return {param, label, param, ControlKind::Button, 0.0, 1.0, defaultV, 1.0, {0.0, 1.0}, {}, small, momentary};
 }
 
+inline ControlDef makeModeButton(const QString &param, const QString &label, double defaultV,
+                                 const QList<double> &values, const QStringList &positions = {},
+                                 bool small = true) {
+    const double lo = values.isEmpty() ? 0.0 : *std::min_element(values.begin(), values.end());
+    const double hi = values.isEmpty() ? 1.0 : *std::max_element(values.begin(), values.end());
+    return {param, label, param, ControlKind::Button, lo, hi, defaultV, 1.0, values, positions, small, false};
+}
+
 } // namespace eurorack
