@@ -202,6 +202,18 @@ QJsonArray McpServer::toolSchemas() const {
         QStringLiteral("Show a short walkthrough caption over the live rack and optionally highlight a module."),
         schemaObj(presProps, {QStringLiteral("caption")})));
 
+    QJsonObject gvProps;
+    gvProps.insert(QStringLiteral("expectedRevision"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    gvProps.insert(QStringLiteral("moduleId"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    gvProps.insert(QStringLiteral("track"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}});
+    gvProps.insert(QStringLiteral("step"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}});
+    gvProps.insert(QStringLiteral("velocity"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}});
+    tools.append(makeTool(
+        QStringLiteral("edit_gate_velocity"),
+        QStringLiteral("Set per-step velocity (0-10V) on a gate-seq track (A-D) and step (1-64)."),
+        schemaObj(gvProps, {QStringLiteral("expectedRevision"), QStringLiteral("moduleId"),
+                            QStringLiteral("track"), QStringLiteral("step"), QStringLiteral("velocity")})));
+
     return tools;
 }
 
@@ -309,6 +321,8 @@ QJsonObject McpServer::callTool(const QString &name, const QJsonObject &args, bo
         return toolMeasureAudio(args, isError);
     if (name == QStringLiteral("present_step"))
         return toolPresentStep(args, isError);
+    if (name == QStringLiteral("edit_gate_velocity"))
+        return toolEditGateVelocity(args, isError);
 
     *isError = true;
     return errorPayload(QStringLiteral("unknown-tool"), QStringLiteral("Unknown tool: %1").arg(name));
@@ -686,6 +700,42 @@ QJsonObject McpServer::toolPresentStep(const QJsonObject &args, bool *isError) {
         {QStringLiteral("caption"), caption},
         {QStringLiteral("moduleId"), modId},
         {QStringLiteral("holdSeconds"), holdSec}
+    };
+}
+
+QJsonObject McpServer::toolEditGateVelocity(const QJsonObject &args, bool *isError) {
+    const int expectedRev = args.value(QStringLiteral("expectedRevision")).toInt(-1);
+    if (expectedRev >= 0 && expectedRev != m_backend->rackRevision()) {
+        *isError = true;
+        return errorPayload(QStringLiteral("revision_mismatch"),
+                            QStringLiteral("Expected revision %1, current revision is %2.")
+                                .arg(expectedRev).arg(m_backend->rackRevision()));
+    }
+    const QString modId = args.value(QStringLiteral("moduleId")).toString();
+    const QString trackStr = args.value(QStringLiteral("track")).toString().trimmed().toUpper();
+    int trackIdx = -1;
+    if (trackStr == QStringLiteral("A") || trackStr == QStringLiteral("0")) trackIdx = 0;
+    else if (trackStr == QStringLiteral("B") || trackStr == QStringLiteral("1")) trackIdx = 1;
+    else if (trackStr == QStringLiteral("C") || trackStr == QStringLiteral("2")) trackIdx = 2;
+    else if (trackStr == QStringLiteral("D") || trackStr == QStringLiteral("3")) trackIdx = 3;
+    const int stepOneBased = args.value(QStringLiteral("step")).toInt(0);
+    const double velocity = args.value(QStringLiteral("velocity")).toDouble(-1.0);
+    if (trackIdx < 0 || stepOneBased < 1 || stepOneBased > 64 || velocity < 0.0 || velocity > 10.0) {
+        *isError = true;
+        return errorPayload(QStringLiteral("invalid_arguments"),
+                            QStringLiteral("track must be A-D, step 1-64, velocity 0-10."));
+    }
+    if (!m_backend->editGateVelocity(modId, trackIdx, stepOneBased - 1, velocity)) {
+        *isError = true;
+        return errorPayload(QStringLiteral("not_found"),
+                            QStringLiteral("Module \"%1\" is not an active gate-seq module.").arg(modId));
+    }
+    return QJsonObject{
+        {QStringLiteral("moduleId"), modId},
+        {QStringLiteral("track"), trackStr},
+        {QStringLiteral("step"), stepOneBased},
+        {QStringLiteral("velocity"), velocity},
+        {QStringLiteral("revision"), m_backend->rackRevision()}
     };
 }
 

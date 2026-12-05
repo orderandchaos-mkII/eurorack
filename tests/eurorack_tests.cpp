@@ -179,7 +179,7 @@ private slots:
         eurorack::PluginRegistry registry;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(registry, &err), qPrintable(err));
-        QCOMPARE(registry.allModuleIds().size(), 40);
+        QCOMPARE(registry.allModuleIds().size(), 53);
         QCOMPARE(registry.pluginForModule("vco"), QString("core"));
         QCOMPARE(registry.pluginForModule("midi-cv"), QString("core"));
 
@@ -906,7 +906,7 @@ private slots:
             "mix", "atten", "slew", "mult", "mutes", "sh", "logic",
             "pwm", "ring", "quant", "octo-send", "octo-receive"
         };
-        QCOMPARE(reg.allModuleDefinitions().size(), 40);
+        QCOMPARE(reg.allModuleDefinitions().size(), 53);
         for (const QString &id : wave1Ids) {
             const auto *def = reg.moduleDefinition(id);
             QVERIFY2(def != nullptr, qPrintable("Missing Wave 1 module: " + id));
@@ -1079,6 +1079,79 @@ private slots:
             QCOMPARE(cmp->outputBuffer("out1")[0], 5.0f);
             QCOMPARE(cmp->outputBuffer("not1")[0], 0.0f);
             QCOMPARE(cmp->outputBuffer("and")[0], 5.0f); // in2 normals to in1 -> inside [-2.5,+2.5]
+        }
+    }
+
+    void wave3ClocksSequencersAndGateVelocityWork() {
+        eurorack::PluginRegistry reg;
+        QString err;
+        QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
+        QCOMPARE(reg.allModuleDefinitions().size(), 53);
+
+        const QStringList wave3Ids = {
+            "div", "swing", "burst", "gate-delay", "cascade",
+            "arp", "euclid", "turing", "seq-switch", "prob-seq", "gate-seq", "changes", "refrain"
+        };
+        for (const QString &id : wave3Ids) {
+            const auto *def = reg.moduleDefinition(id);
+            QVERIFY2(def != nullptr, qPrintable("Missing Wave 3 module: " + id));
+            auto dsp = def->createDsp(48000, eurorack::kBlockSize);
+            QVERIFY(dsp != nullptr);
+            for (int b = 0; b < 4; ++b)
+                dsp->process();
+            for (const eurorack::PortDef &outPort : def->ui.outputs) {
+                const float *buf = dsp->outputBuffer(outPort.port);
+                QVERIFY(buf != nullptr);
+                for (int i = 0; i < eurorack::kBlockSize; ++i)
+                    QVERIFY(std::isfinite(buf[i]));
+            }
+        }
+
+        // Verify EUCLID produces exact 3 hits in 8 steps.
+        {
+            auto euc = reg.moduleDefinition("euclid")->createDsp(48000, eurorack::kBlockSize);
+            euc->setParam("length", 8.0);
+            euc->setParam("hits", 3.0);
+            euc->setParam("rotate", 0.0);
+            int hits = 0;
+            for (int step = 0; step < 8; ++step) {
+                float *clk = euc->inputBuffer("clock");
+                std::fill(clk, clk + eurorack::kBlockSize, 0.0f);
+                clk[0] = 10.0f;
+                euc->process();
+                if (euc->outputBuffer("trig")[0] > 5.0f)
+                    ++hits;
+                std::fill(clk, clk + eurorack::kBlockSize, 0.0f);
+                for (int pad = 0; pad < 5; ++pad)
+                    euc->process();
+            }
+            QCOMPARE(hits, 3);
+        }
+
+        // Verify GATE SEQ + MCP edit_gate_velocity updates live track velocity cleanly.
+        {
+            Backend backend(nullptr, false);
+            const QString gsId = backend.addModule("gate-seq", 2);
+            QVERIFY(!gsId.isEmpty());
+            McpServer server(&backend, QString());
+            QJsonObject req;
+            req.insert("jsonrpc", "2.0");
+            req.insert("id", 77);
+            req.insert("method", "tools/call");
+            req.insert("params", QJsonObject{
+                {"name", "edit_gate_velocity"},
+                {"arguments", QJsonObject{
+                    {"expectedRevision", backend.rackRevision()},
+                    {"moduleId", gsId},
+                    {"track", "A"},
+                    {"step", 1},
+                    {"velocity", 6.5}
+                }}
+            });
+            const QJsonObject resp = server.handleJsonRpc(req);
+            const QJsonObject result = resp.value("result").toObject();
+            QVERIFY(!result.value("isError").toBool());
+            QCOMPARE(result.value("structuredContent").toObject().value("velocity").toDouble(), 6.5);
         }
     }
 

@@ -75,6 +75,7 @@ private:
     QJsonObject toolDebugRack();
     QJsonObject toolMeasureAudio(const QJsonObject &args, bool *isError);
     QJsonObject toolPresentStep(const QJsonObject &args, bool *isError);
+    QJsonObject toolEditGateVelocity(const QJsonObject &args, bool *isError);
 
     static double applyEasing(double t, const QString &easing);
     static QJsonObject errorPayload(const QString &code, const QString &message);

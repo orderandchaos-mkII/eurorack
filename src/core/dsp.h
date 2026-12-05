@@ -81,6 +81,7 @@ public:
                        bool forceRecreate = false);
     bool setSampleRate(int sampleRate, const RackTopology &topology, QString *error = nullptr);
     void setParam(const QString &moduleId, const QString &paramId, double value);
+    bool setGateVelocity(const QString &moduleId, int track, int step, double velocity);
     void resetAll();
 
     // Renders `frameCount` interleaved stereo float samples (L, R) in [-1, 1].

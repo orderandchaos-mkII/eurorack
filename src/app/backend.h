@@ -165,6 +165,7 @@ public:
     Q_INVOKABLE int rowUsedHp(int row, const QString &excludeModuleId = {}) const;
     Q_INVOKABLE bool setModuleParam(const QString &moduleId, const QString &paramId, double value,
                                     bool recordUndo = true);
+    Q_INVOKABLE bool editGateVelocity(const QString &moduleId, int track, int step, double velocity);
     Q_INVOKABLE void commitHistory();
     Q_INVOKABLE bool connectCable(const QString &fromModule, const QString &fromPort,
                                   const QString &toModule, const QString &toPort);

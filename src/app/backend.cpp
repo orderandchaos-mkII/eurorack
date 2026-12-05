@@ -2044,6 +2044,14 @@ void Backend::clearError() {
     emit statusChanged();
 }
 
+bool Backend::editGateVelocity(const QString &moduleId, int track, int step, double velocity) {
+    if (!m_engine.setGateVelocity(moduleId, track, step, velocity))
+        return false;
+    ++m_rackRevision;
+    emit rackRevisionChanged();
+    return true;
+}
+
 void Backend::renderOfflineFrames(float *stereoOut, int frameCount) {
     m_engine.renderInterleaved(stereoOut, frameCount);
 }

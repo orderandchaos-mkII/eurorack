@@ -100,6 +100,12 @@ public:
     virtual void onInputConnected(const QString &port) { Q_UNUSED(port); }
     virtual void onInputDisconnected(const QString &port) { Q_UNUSED(port); }
     virtual void setMidiService(MidiService *midi) { Q_UNUSED(midi); }
+    virtual bool setGateVelocity(int track, int step, double velocity) {
+        Q_UNUSED(track);
+        Q_UNUSED(step);
+        Q_UNUSED(velocity);
+        return false;
+    }
 
     virtual void setParam(const QString &id, double value) = 0;
     virtual double param(const QString &id) const = 0;

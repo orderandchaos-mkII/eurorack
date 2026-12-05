@@ -537,6 +537,16 @@ void RackEngine::setParam(const QString &moduleId, const QString &paramId, doubl
     }
 }
 
+bool RackEngine::setGateVelocity(const QString &moduleId, int track, int step, double velocity) {
+    QMutexLocker locker(&m_swapMutex);
+    if (!m_graph)
+        return false;
+    auto it = m_graph->instances.find(moduleId);
+    if (it == m_graph->instances.end() || !it->second)
+        return false;
+    return it->second->setGateVelocity(track, step, velocity);
+}
+
 void RackEngine::drainParamQueue(Graph *graph) {
     if (!graph)
         return;

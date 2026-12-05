@@ -6,6 +6,7 @@ namespace eurorack {
 
 void appendMidiModules(QList<ModuleDefinition> &out);
 void appendClockSeqModules(QList<ModuleDefinition> &out);
+void appendSequencerModules(QList<ModuleDefinition> &out);
 void appendSourceModules(QList<ModuleDefinition> &out);
 void appendFilterModules(QList<ModuleDefinition> &out);
 void appendModulationModules(QList<ModuleDefinition> &out);

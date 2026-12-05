@@ -12,6 +12,7 @@ PluginManifest corePluginManifest() {
     manifest.patchVersion = 1;
 
     appendClockSeqModules(manifest.modules);
+    appendSequencerModules(manifest.modules);
     appendSourceModules(manifest.modules);
     appendFilterModules(manifest.modules);
     appendModulationModules(manifest.modules);
