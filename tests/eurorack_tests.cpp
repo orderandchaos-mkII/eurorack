@@ -1956,6 +1956,38 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void allFactoryPatchesLoadAndRenderCleanly() {
+        Backend backend(nullptr, false);
+        const QVariantList patches = backend.factoryPatches();
+        // 6 built-in starter patches + all 93 non-kaputt eurorack-js patches = 99 total.
+        QCOMPARE(patches.size(), 99);
+
+        bool sawIntroduction = false;
+        std::vector<float> buf(eurorack::kBlockSize * 4 * 2, 0.0f);
+        for (int i = 0; i < patches.size(); ++i) {
+            const QVariantMap entry = patches.at(i).toMap();
+            const QString name = entry.value(QStringLiteral("name")).toString();
+            const QString modTypes = entry.value(QStringLiteral("moduleTypes")).toString();
+            QVERIFY2(!name.contains(QStringLiteral("KAPUTT"), Qt::CaseInsensitive), qPrintable(name));
+            QVERIFY2(!modTypes.contains(QStringLiteral("kaputt"), Qt::CaseInsensitive), qPrintable(name));
+            if (name == QStringLiteral("Introduction"))
+                sawIntroduction = true;
+
+            QVERIFY2(backend.loadFactoryPatch(i),
+                     qPrintable(QStringLiteral("Failed to load factory patch #%1 (%2): %3")
+                                    .arg(i).arg(name, backend.errorMessage())));
+            QVERIFY2(backend.errorMessage().isEmpty(),
+                     qPrintable(QStringLiteral("Unexpected error on patch %1: %2").arg(name, backend.errorMessage())));
+
+            std::fill(buf.begin(), buf.end(), 0.0f);
+            backend.engine().renderInterleaved(buf.data(), eurorack::kBlockSize * 4);
+            for (float s : buf) {
+                QVERIFY2(std::isfinite(s), qPrintable(QStringLiteral("Non-finite audio in factory patch %1").arg(name)));
+            }
+        }
+        QVERIFY(sawIntroduction);
+    }
 };
 
 QTEST_MAIN(EurorackTests)

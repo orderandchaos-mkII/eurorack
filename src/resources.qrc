@@ -12,5 +12,6 @@
         <file alias="eurorack.svg">../share/eurorack.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
+        <file alias="patches/eurorackjs_patches.json">patches/eurorackjs_patches.json</file>
     </qresource>
 </RCC>

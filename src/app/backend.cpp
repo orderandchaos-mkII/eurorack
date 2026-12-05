@@ -372,7 +372,38 @@ void Backend::initFactoryPatches() {
         };
         m_factoryPatches.append({QStringLiteral("Studio Showcase"),
                                  QStringLiteral("Euclid + Turing + Quant + Analog VCF + LPG + Shimmer + Scope + Spectrum + Joystick + DB"),
-                                 topo});
+                                 topo,
+                                 QStringLiteral("Starter")});
+    }
+
+    // Load all eurorack-js factory & module demo patches (excluding kaputt) from bundled JSON resource.
+    QFile bundleFile(QStringLiteral(":/patches/eurorackjs_patches.json"));
+    if (bundleFile.open(QIODevice::ReadOnly)) {
+        QJsonParseError parseErr;
+        const QJsonDocument doc = QJsonDocument::fromJson(bundleFile.readAll(), &parseErr);
+        if (parseErr.error == QJsonParseError::NoError && doc.isArray()) {
+            const QJsonArray arr = doc.array();
+            for (const QJsonValue &val : arr) {
+                if (!val.isObject())
+                    continue;
+                const QJsonObject obj = val.toObject();
+                const QString name = obj.value(QStringLiteral("name")).toString();
+                const QString category = obj.value(QStringLiteral("category")).toString(QStringLiteral("Module Demo"));
+                const QString description = obj.value(QStringLiteral("description")).toString();
+                const QJsonObject stateObj = obj.value(QStringLiteral("state")).toObject();
+                eurorack::RackTopology topo;
+                QString err;
+                if (!parsePatchStateObject(stateObj, &topo, &err)) {
+                    qWarning() << "Failed to load bundled patch" << name << ":" << err;
+                    continue;
+                }
+                m_factoryPatches.append({name, description, topo, category});
+            }
+        } else {
+            qWarning() << "Failed to parse bundled eurorackjs_patches.json:" << parseErr.errorString();
+        }
+    } else {
+        qWarning() << "Could not open bundled resource :/patches/eurorackjs_patches.json";
     }
 }
 
@@ -515,11 +546,22 @@ QVariantList Backend::cables() const {
 
 QVariantList Backend::factoryPatches() const {
     QVariantList list;
+    list.reserve(m_factoryPatches.size());
     for (int i = 0; i < m_factoryPatches.size(); ++i) {
+        const FactoryPatch &fp = m_factoryPatches[i];
+        QStringList types;
+        for (const eurorack::ModulePlacement &m : fp.topology.modules) {
+            if (!types.contains(m.type))
+                types.append(m.type);
+        }
         QVariantMap item;
         item.insert(QStringLiteral("index"), i);
-        item.insert(QStringLiteral("name"), m_factoryPatches[i].name);
-        item.insert(QStringLiteral("description"), m_factoryPatches[i].description);
+        item.insert(QStringLiteral("name"), fp.name);
+        item.insert(QStringLiteral("category"), fp.category);
+        item.insert(QStringLiteral("description"), fp.description);
+        item.insert(QStringLiteral("moduleCount"), fp.topology.modules.size());
+        item.insert(QStringLiteral("cableCount"), fp.topology.cables.size());
+        item.insert(QStringLiteral("moduleTypes"), types.join(QLatin1Char(' ')));
         list.append(item);
     }
     return list;
@@ -1880,22 +1922,15 @@ QByteArray Backend::serializePatchJson() const {
     return QJsonDocument(root).toJson(QJsonDocument::Indented);
 }
 
-bool Backend::loadPatchJson(const QByteArray &jsonBytes, const QString &displayName,
-                            const QString &filePath, QString *errorOut) {
+bool Backend::parsePatchStateObject(const QJsonObject &rootObj, eurorack::RackTopology *outTopology,
+                                    QString *errorOut) const {
     auto fail = [&](const QString &msg) {
-        setError(msg);
         if (errorOut)
             *errorOut = msg;
         return false;
     };
 
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(jsonBytes, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject())
-        return fail(tr("Patch file is not valid JSON."));
-
-    QJsonObject root = doc.object();
-    // Accept both raw state objects and wrapped { "state": { ... } } patch files.
+    QJsonObject root = rootObj;
     if (root.contains(QStringLiteral("state")) && root.value(QStringLiteral("state")).isObject())
         root = root.value(QStringLiteral("state")).toObject();
 
@@ -2001,6 +2036,30 @@ bool Backend::loadPatchJson(const QByteArray &jsonBytes, const QString &displayN
         if (!modId.isEmpty() && !paramId.isEmpty() && modTypes.contains(modId))
             topo.midiMappings.insert(mit.key(), {modId, paramId});
     }
+
+    if (outTopology)
+        *outTopology = topo;
+    return true;
+}
+
+bool Backend::loadPatchJson(const QByteArray &jsonBytes, const QString &displayName,
+                            const QString &filePath, QString *errorOut) {
+    auto fail = [&](const QString &msg) {
+        setError(msg);
+        if (errorOut)
+            *errorOut = msg;
+        return false;
+    };
+
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonBytes, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject())
+        return fail(tr("Patch file is not valid JSON."));
+
+    eurorack::RackTopology topo;
+    QString parseErr;
+    if (!parsePatchStateObject(doc.object(), &topo, &parseErr))
+        return fail(parseErr);
 
     QString engineErr;
     if (!m_engine.applyTopology(topo, &engineErr))

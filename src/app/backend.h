@@ -253,9 +253,12 @@ private:
         QString name;
         QString description;
         eurorack::RackTopology topology;
+        QString category = QStringLiteral("Starter");
     };
 
     void initFactoryPatches();
+    bool parsePatchStateObject(const QJsonObject &root, eurorack::RackTopology *outTopology,
+                               QString *errorOut) const;
     void pushHistorySnapshot();
     void rebuildModuleParamsCache();
     void restoreTopology(const eurorack::RackTopology &topology);

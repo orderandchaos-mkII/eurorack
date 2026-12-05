@@ -55,6 +55,7 @@
   "Failed to start audio output.": "Kunne ikke starte lydudgangen.",
   "File picker is not available.": "Filvælger er ikke tilgængelig.",
   "Filter modules...": "Filtrer moduler...",
+  "Filter patches by name, category, or module (Enter to load)...": "Filtrer patches efter navn, kategori eller modul (Enter for at indlæse)...",
   "Invalid cable entry in patch.": "Ugyldigt kabel i patch.",
   "Invalid module entry in patch.": "Ugyldigt modul i patch.",
   "Invalid parameter value in patch.": "Ugyldig parameterværdi i patch.",

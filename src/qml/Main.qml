@@ -1868,7 +1868,7 @@ ApplicationWindow {
         }
     }
 
-    // Patch Selector & File I/O Dialog
+    // Patch Selector & File I/O Dialog (searchable, scrollable, keyboard-navigable)
     Dialog {
         id: patchDialog
         objectName: "patchDialog"
@@ -1876,63 +1876,200 @@ ApplicationWindow {
         Overlay.modal: Rectangle { color: Qt.alpha(theme.background, 0.72) }
         modal: true
         focus: true
+        width: 540
         title: qsTr("Patches")
         Material.roundedScale: theme.radius
+
+        property string query: ""
+        property var filteredPatches: {
+            const q = query.trim().toLowerCase()
+            const list = backend.factoryPatches
+            if (q === "")
+                return list
+            const out = []
+            for (let i = 0; i < list.length; ++i) {
+                const p = list[i]
+                if (p.name.toLowerCase().indexOf(q) !== -1
+                    || p.description.toLowerCase().indexOf(q) !== -1
+                    || p.category.toLowerCase().indexOf(q) !== -1
+                    || p.moduleTypes.toLowerCase().indexOf(q) !== -1) {
+                    out.push(p)
+                }
+            }
+            return out
+        }
+
+        onOpened: {
+            query = ""
+            patchSearchInput.text = ""
+            patchList.currentIndex = 0
+            patchSearchInput.forceActiveFocus()
+        }
+
         background: Rectangle {
             color: theme.background
             border.width: 2
-            border.color: theme.foreground
-            radius: theme.radius
+            border.color: Qt.alpha(theme.foreground, 0.85)
+            radius: Math.min(6, theme.radius)
         }
         header: Rectangle {
-            implicitHeight: 42
-            color: theme.background
-            border.width: 2
-            border.color: theme.foreground
+            implicitHeight: 40
+            color: theme.light ? Qt.darker(theme.background, 1.03) : Qt.lighter(theme.background, 1.06)
+            radius: Math.min(6, theme.radius)
             Label {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.left: parent.left
                 anchors.leftMargin: 16
                 text: patchDialog.title.toUpperCase()
                 font.family: "monospace"
-                font.pixelSize: 12
+                font.pixelSize: 11
                 font.weight: Font.Black
+                font.letterSpacing: 1.0
                 color: theme.foreground
+            }
+            Label {
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.right: parent.right
+                anchors.rightMargin: 16
+                text: qsTr("%1 / %2").arg(patchDialog.filteredPatches.length).arg(backend.factoryPatches.length)
+                font.family: "monospace"
+                font.pixelSize: 10
+                color: Qt.alpha(theme.foreground, 0.55)
+            }
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: Qt.alpha(theme.foreground, 0.35)
             }
         }
 
         ColumnLayout {
-            implicitWidth: 420
+            anchors.fill: parent
             spacing: 8
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            Repeater {
-                model: backend.factoryPatches
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 34
+                radius: Math.min(4, theme.radius)
+                color: theme.light ? Qt.darker(theme.background, 1.03) : Qt.lighter(theme.background, 1.08)
+                border.width: 1.5
+                border.color: patchSearchInput.activeFocus ? theme.accent : Qt.alpha(theme.foreground, 0.45)
+
+                TextInput {
+                    id: patchSearchInput
+                    objectName: "patchSearchInput"
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    verticalAlignment: TextInput.AlignVCenter
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    color: theme.foreground
+                    selectionColor: theme.accent
+                    selectedTextColor: theme.accentForeground
+                    clip: true
+                    onTextChanged: {
+                        patchDialog.query = text
+                        patchList.currentIndex = 0
+                    }
+                    Keys.onDownPressed: {
+                        if (patchList.count > 0)
+                            patchList.currentIndex = Math.min(patchList.count - 1, patchList.currentIndex + 1)
+                    }
+                    Keys.onUpPressed: {
+                        if (patchList.count > 0)
+                            patchList.currentIndex = Math.max(0, patchList.currentIndex - 1)
+                    }
+                    Keys.onReturnPressed: {
+                        if (patchList.count > 0 && patchList.currentIndex >= 0 && patchList.currentIndex < patchDialog.filteredPatches.length) {
+                            backend.loadFactoryPatch(patchDialog.filteredPatches[patchList.currentIndex].index)
+                            patchDialog.close()
+                        }
+                    }
+                    Keys.onEnterPressed: {
+                        if (patchList.count > 0 && patchList.currentIndex >= 0 && patchList.currentIndex < patchDialog.filteredPatches.length) {
+                            backend.loadFactoryPatch(patchDialog.filteredPatches[patchList.currentIndex].index)
+                            patchDialog.close()
+                        }
+                    }
+                    Keys.onEscapePressed: patchDialog.close()
+                }
+
+                Label {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: patchSearchInput.text.length === 0
+                    elide: Text.ElideRight
+                    text: qsTr("Filter patches by name, category, or module (Enter to load)...")
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    color: Qt.alpha(theme.foreground, 0.45)
+                }
+            }
+
+            ListView {
+                id: patchList
+                Layout.fillWidth: true
+                Layout.preferredHeight: 380
+                clip: true
+                spacing: 3
+                model: patchDialog.filteredPatches
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
                 delegate: Rectangle {
                     required property var modelData
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 52
-                    color: patchArea.containsMouse ? theme.accent : "transparent"
+                    required property int index
+                    readonly property bool highlighted: patchList.currentIndex === index || patchArea.containsMouse
+                    width: patchList.width
+                    height: 52
+                    radius: Math.min(3, theme.radius)
+                    color: highlighted ? theme.accent : "transparent"
                     border.width: 1
-                    border.color: theme.foreground
+                    border.color: highlighted ? theme.accent : Qt.alpha(theme.foreground, 0.22)
 
                     ColumnLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 12
-                        anchors.rightMargin: 12
-                        anchors.topMargin: 6
-                        anchors.bottomMargin: 6
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        anchors.topMargin: 5
+                        anchors.bottomMargin: 5
                         spacing: 2
 
-                        Label {
+                        RowLayout {
                             Layout.fillWidth: true
-                            text: modelData.name
-                            font.family: "monospace"
-                            font.pixelSize: 12
-                            font.weight: Font.Black
-                            color: patchArea.containsMouse ? theme.accentForeground : theme.foreground
-                            elide: Text.ElideRight
+                            spacing: 8
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: modelData.name
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                                font.weight: Font.Black
+                                color: highlighted ? theme.accentForeground : theme.foreground
+                                elide: Text.ElideRight
+                            }
+
+                            Label {
+                                text: modelData.category.toUpperCase()
+                                font.family: "monospace"
+                                font.pixelSize: 9
+                                font.bold: true
+                                color: highlighted ? Qt.alpha(theme.accentForeground, 0.85) : Qt.alpha(theme.foreground, 0.52)
+                            }
+
+                            Label {
+                                text: modelData.moduleCount + "m · " + modelData.cableCount + "c"
+                                font.family: "monospace"
+                                font.pixelSize: 9
+                                color: highlighted ? Qt.alpha(theme.accentForeground, 0.85) : Qt.alpha(theme.foreground, 0.45)
+                            }
                         }
 
                         Label {
@@ -1940,7 +2077,7 @@ ApplicationWindow {
                             text: modelData.description
                             font.family: "monospace"
                             font.pixelSize: 10
-                            color: patchArea.containsMouse ? theme.accentForeground : (theme.colors.muted || theme.foreground)
+                            color: highlighted ? Qt.alpha(theme.accentForeground, 0.9) : Qt.alpha(theme.foreground, 0.65)
                             elide: Text.ElideRight
                         }
                     }
@@ -1950,6 +2087,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
+                        onEntered: patchList.currentIndex = index
                         onClicked: {
                             backend.loadFactoryPatch(modelData.index)
                             patchDialog.close()
