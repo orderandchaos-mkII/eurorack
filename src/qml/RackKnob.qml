@@ -65,7 +65,40 @@ Item {
             height: root.dialSize + 2
             anchors.horizontalCenter: parent.horizontalCenter
 
-            // Analytical GPU-antialiased vector Eurorack knob (resolution-independent at any rackScale/DPI)
+            // Hybrid MSAA cap + analytical GPU CurveRenderer arcs & pointer (fast even on 128+ module patches)
+            readonly property real rArc: Math.min(dialBox.width, dialBox.height) * 0.5 - 1.35
+            readonly property real rCap: Math.max(4.0, rArc - (root.compact ? 2.7 : 3.2))
+            readonly property color learnColor: theme.colors.yellow || "#c9a227"
+            readonly property color capColor: theme.light
+                ? Qt.lighter(theme.foreground, 1.25)
+                : Qt.darker(theme.background, 1.45)
+
+            // Matte anodized hardware knob body (1 GPU MSAA quad)
+            Rectangle {
+                anchors.centerIn: parent
+                width: Math.round(dialBox.rCap * 2)
+                height: width
+                radius: width * 0.5
+                antialiasing: true
+                color: dialBox.capColor
+                border.width: root.hovered ? 1.35 : 1.1
+                border.color: root.midiLearning
+                    ? dialBox.learnColor
+                    : (root.hovered ? theme.accent : Qt.alpha(theme.foreground, 0.62))
+
+                // Subtle top-face machined sheen
+                Rectangle {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.verticalCenterOffset: -0.4
+                    width: Math.max(4, parent.width - 4)
+                    height: width
+                    radius: width * 0.5
+                    antialiasing: true
+                    color: theme.light ? Qt.alpha("#ffffff", 0.08) : Qt.alpha(theme.foreground, 0.08)
+                }
+            }
+
             Shape {
                 id: knobShape
                 anchors.fill: parent
@@ -74,14 +107,8 @@ Item {
 
                 readonly property real cx: width * 0.5
                 readonly property real cy: height * 0.5
-                readonly property real rArc: Math.min(width, height) * 0.5 - 1.35
-                readonly property real rCap: Math.max(4.0, rArc - (root.compact ? 2.7 : 3.2))
                 readonly property real dx: Math.cos(root.valueAngleRad)
                 readonly property real dy: Math.sin(root.valueAngleRad)
-                readonly property color learnColor: theme.colors.yellow || "#c9a227"
-                readonly property color capColor: theme.light
-                    ? Qt.lighter(theme.foreground, 1.25)
-                    : Qt.darker(theme.background, 1.45)
 
                 // 1. Background 270-degree track arc
                 ShapePath {
@@ -92,8 +119,8 @@ Item {
                     PathAngleArc {
                         centerX: knobShape.cx
                         centerY: knobShape.cy
-                        radiusX: knobShape.rArc
-                        radiusY: knobShape.rArc
+                        radiusX: dialBox.rArc
+                        radiusY: dialBox.rArc
                         startAngle: 135
                         sweepAngle: 270
                     }
@@ -103,7 +130,7 @@ Item {
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: (root.norm > 0.002 || root.hovered || root.midiLearning)
-                        ? (root.midiLearning ? knobShape.learnColor : theme.accent)
+                        ? (root.midiLearning ? dialBox.learnColor : theme.accent)
                         : "transparent"
                     strokeWidth: (root.hovered || root.midiLearning)
                         ? (root.compact ? 2.0 : 2.3)
@@ -112,48 +139,14 @@ Item {
                     PathAngleArc {
                         centerX: knobShape.cx
                         centerY: knobShape.cy
-                        radiusX: knobShape.rArc
-                        radiusY: knobShape.rArc
+                        radiusX: dialBox.rArc
+                        radiusY: dialBox.rArc
                         startAngle: 135
                         sweepAngle: Math.max(1.0, root.norm * 270.0)
                     }
                 }
 
-                // 3. Matte anodized hardware knob body with single crisp rim
-                ShapePath {
-                    fillColor: knobShape.capColor
-                    strokeColor: root.midiLearning
-                        ? knobShape.learnColor
-                        : (root.hovered ? theme.accent : Qt.alpha(theme.foreground, 0.62))
-                    strokeWidth: root.hovered ? 1.35 : 1.1
-                    PathAngleArc {
-                        centerX: knobShape.cx
-                        centerY: knobShape.cy
-                        radiusX: knobShape.rCap
-                        radiusY: knobShape.rCap
-                        startAngle: 0
-                        sweepAngle: 360
-                    }
-                }
-
-                // 4. Subtle top-face machined cap shading (no stroke, zero ring clutter)
-                ShapePath {
-                    fillColor: theme.light
-                        ? Qt.alpha("#ffffff", 0.08)
-                        : Qt.alpha(theme.foreground, 0.08)
-                    strokeColor: "transparent"
-                    strokeWidth: 0
-                    PathAngleArc {
-                        centerX: knobShape.cx
-                        centerY: knobShape.cy - 0.35
-                        radiusX: Math.max(2.0, knobShape.rCap - 1.8)
-                        radiusY: Math.max(2.0, knobShape.rCap - 1.8)
-                        startAngle: 0
-                        sweepAngle: 360
-                    }
-                }
-
-                // 5. Crisp high-contrast pointer notch
+                // 3. Crisp high-contrast pointer notch
                 ShapePath {
                     fillColor: "transparent"
                     strokeColor: root.hovered
@@ -161,28 +154,27 @@ Item {
                         : (theme.light ? theme.background : theme.foreground)
                     strokeWidth: root.compact ? 1.7 : (root.small ? 1.95 : 2.2)
                     capStyle: ShapePath.RoundCap
-                    startX: knobShape.cx + knobShape.dx * (knobShape.rCap * 0.22)
-                    startY: knobShape.cy + knobShape.dy * (knobShape.rCap * 0.22)
+                    startX: knobShape.cx + knobShape.dx * (dialBox.rCap * 0.22)
+                    startY: knobShape.cy + knobShape.dy * (dialBox.rCap * 0.22)
                     PathLine {
-                        x: knobShape.cx + knobShape.dx * (knobShape.rCap * 0.88)
-                        y: knobShape.cy + knobShape.dy * (knobShape.rCap * 0.88)
+                        x: knobShape.cx + knobShape.dx * (dialBox.rCap * 0.88)
+                        y: knobShape.cy + knobShape.dy * (dialBox.rCap * 0.88)
                     }
                 }
+            }
 
-                // 6. MIDI mapped corner indicator dot
-                ShapePath {
-                    fillColor: root.midiMapped ? knobShape.learnColor : "transparent"
-                    strokeColor: root.midiMapped ? theme.background : "transparent"
-                    strokeWidth: root.midiMapped ? 0.8 : 0
-                    PathAngleArc {
-                        centerX: knobShape.width - 2.6
-                        centerY: 2.6
-                        radiusX: 2.2
-                        radiusY: 2.2
-                        startAngle: 0
-                        sweepAngle: 360
-                    }
-                }
+            // MIDI mapped corner indicator dot
+            Rectangle {
+                visible: root.midiMapped
+                width: 5
+                height: 5
+                radius: 2.5
+                antialiasing: true
+                anchors.right: parent.right
+                anchors.top: parent.top
+                color: dialBox.learnColor
+                border.width: 0.8
+                border.color: theme.background
             }
 
             MouseArea {

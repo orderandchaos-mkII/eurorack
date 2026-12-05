@@ -8,7 +8,7 @@
 namespace eurorack {
 
 constexpr int kMaxHpPerRow = 84;
-constexpr int kMaxRackRows = 8;
+constexpr int kMaxRackRows = 16;
 
 struct PatchScriptResult {
     bool ok = false;

@@ -2,7 +2,6 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
-import QtQuick.Shapes
 
 Rectangle {
     id: panel
@@ -291,37 +290,31 @@ Rectangle {
         }
 
         // Subtle left & right Eurorack mounting screws on wider faceplates (>= 4HP)
-        Shape {
+        Rectangle {
             visible: panel.effectiveHp >= 4
-            width: 6
-            height: 6
+            width: 5
+            height: 5
+            radius: 2.5
+            antialiasing: true
             anchors.left: parent.left
             anchors.leftMargin: 4
             anchors.verticalCenter: parent.verticalCenter
-            preferredRendererType: Shape.CurveRenderer
-            antialiasing: true
-            ShapePath {
-                fillColor: Qt.alpha(theme.background, 0.35)
-                strokeColor: Qt.alpha(theme.foreground, 0.38)
-                strokeWidth: 0.9
-                PathAngleArc { centerX: 3; centerY: 3; radiusX: 2.2; radiusY: 2.2; startAngle: 0; sweepAngle: 360 }
-            }
+            color: Qt.alpha(theme.background, 0.35)
+            border.width: 1
+            border.color: Qt.alpha(theme.foreground, 0.38)
         }
-        Shape {
+        Rectangle {
             visible: panel.effectiveHp >= 4 && !closeBadge.visible
-            width: 6
-            height: 6
+            width: 5
+            height: 5
+            radius: 2.5
+            antialiasing: true
             anchors.right: parent.right
             anchors.rightMargin: 4
             anchors.verticalCenter: parent.verticalCenter
-            preferredRendererType: Shape.CurveRenderer
-            antialiasing: true
-            ShapePath {
-                fillColor: Qt.alpha(theme.background, 0.35)
-                strokeColor: Qt.alpha(theme.foreground, 0.38)
-                strokeWidth: 0.9
-                PathAngleArc { centerX: 3; centerY: 3; radiusX: 2.2; radiusY: 2.2; startAngle: 0; sweepAngle: 360 }
-            }
+            color: Qt.alpha(theme.background, 0.35)
+            border.width: 1
+            border.color: Qt.alpha(theme.foreground, 0.38)
         }
 
         Label {
@@ -372,41 +365,35 @@ Rectangle {
     }
 
     // Bottom Eurorack rail mounting screws on wider faceplates (>= 4HP)
-    Shape {
+    Rectangle {
         visible: panel.effectiveHp >= 4
-        width: 6
-        height: 6
+        width: 5
+        height: 5
+        radius: 2.5
+        antialiasing: true
         anchors.left: parent.left
         anchors.leftMargin: 4
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 4
         z: 12
-        preferredRendererType: Shape.CurveRenderer
-        antialiasing: true
-        ShapePath {
-            fillColor: Qt.alpha(theme.background, 0.35)
-            strokeColor: Qt.alpha(theme.foreground, 0.35)
-            strokeWidth: 0.9
-            PathAngleArc { centerX: 3; centerY: 3; radiusX: 2.2; radiusY: 2.2; startAngle: 0; sweepAngle: 360 }
-        }
+        color: Qt.alpha(theme.background, 0.35)
+        border.width: 1
+        border.color: Qt.alpha(theme.foreground, 0.35)
     }
-    Shape {
+    Rectangle {
         visible: panel.effectiveHp >= 4
-        width: 6
-        height: 6
+        width: 5
+        height: 5
+        radius: 2.5
+        antialiasing: true
         anchors.right: parent.right
         anchors.rightMargin: 4
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 4
         z: 12
-        preferredRendererType: Shape.CurveRenderer
-        antialiasing: true
-        ShapePath {
-            fillColor: Qt.alpha(theme.background, 0.35)
-            strokeColor: Qt.alpha(theme.foreground, 0.35)
-            strokeWidth: 0.9
-            PathAngleArc { centerX: 3; centerY: 3; radiusX: 2.2; radiusY: 2.2; startAngle: 0; sweepAngle: 360 }
-        }
+        color: Qt.alpha(theme.background, 0.35)
+        border.width: 1
+        border.color: Qt.alpha(theme.foreground, 0.35)
     }
 
     // 2px accent selection ring / ghost outline over the whole panel (non-intercepting)
@@ -774,28 +761,25 @@ Rectangle {
                     width: 8
                     height: 8
 
-                    Shape {
+                    Rectangle {
                         anchors.centerIn: parent
-                        width: 11
-                        height: 11
-                        preferredRendererType: Shape.CurveRenderer
+                        width: 10
+                        height: 10
+                        radius: 5
                         antialiasing: true
+                        visible: ledDot.lit
+                        color: Qt.alpha(theme.accent, 0.34 * ledDot.level)
+                    }
 
-                        // Soft diffused LED glow when lit
-                        ShapePath {
-                            fillColor: ledDot.lit ? Qt.alpha(theme.accent, 0.34 * ledDot.level) : "transparent"
-                            strokeColor: "transparent"
-                            strokeWidth: 0
-                            PathAngleArc { centerX: 5.5; centerY: 5.5; radiusX: 5.0; radiusY: 5.0; startAngle: 0; sweepAngle: 360 }
-                        }
-
-                        // LED bezel + glass lens
-                        ShapePath {
-                            fillColor: ledDot.lit ? theme.accent : Qt.darker(theme.background, 1.35)
-                            strokeColor: ledDot.lit ? theme.accent : Qt.alpha(theme.foreground, 0.65)
-                            strokeWidth: 0.95
-                            PathAngleArc { centerX: 5.5; centerY: 5.5; radiusX: 2.7; radiusY: 2.7; startAngle: 0; sweepAngle: 360 }
-                        }
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 6
+                        height: 6
+                        radius: 3
+                        antialiasing: true
+                        color: ledDot.lit ? theme.accent : Qt.darker(theme.background, 1.35)
+                        border.width: 1
+                        border.color: ledDot.lit ? theme.accent : Qt.alpha(theme.foreground, 0.65)
                     }
                 }
             }

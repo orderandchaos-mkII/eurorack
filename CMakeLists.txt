@@ -41,4 +41,19 @@ include(GNUInstallDirs)
 install(TARGETS eurorack RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/eurorack.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/eurorack.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+# When installing locally into ~/.local on Omarchy, keep the active themed icon
+# symlink instead of shadowing ~/.local/state/omarchy/current/icons/eurorack.svg
+# with the static fallback file.
+install(CODE "
+  if(\"\$ENV{DESTDIR}\" STREQUAL \"\" AND EXISTS \"\$ENV{HOME}/.local/state/omarchy/current/icons/eurorack.svg\")
+    get_filename_component(_prefix \"\${CMAKE_INSTALL_PREFIX}\" REALPATH)
+    get_filename_component(_local \"\$ENV{HOME}/.local\" REALPATH)
+    if(_prefix STREQUAL _local)
+      file(CREATE_LINK
+        \"\$ENV{HOME}/.local/state/omarchy/current/icons/eurorack.svg\"
+        \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps/eurorack.svg\"
+        SYMBOLIC)
+    endif()
+  endif()
+")
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/eurorack)

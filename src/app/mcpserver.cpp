@@ -823,13 +823,15 @@ int McpServer::runStdioBridge(const QString &socketPath) {
                 break;
             QByteArray resp;
             while (!resp.contains('\n')) {
-                if (!sock.waitForReadyRead(10000))
+                if (sock.state() != QLocalSocket::ConnectedState || !sock.waitForReadyRead(10000))
                     break;
                 resp.append(sock.readAll());
             }
             const qsizetype nl = resp.indexOf('\n');
             if (nl >= 0) {
                 std::cout << resp.left(nl).constData() << std::endl;
+            } else if (sock.state() != QLocalSocket::ConnectedState) {
+                break;
             }
         } else {
             const QJsonDocument doc = QJsonDocument::fromJson(payload);

@@ -70,7 +70,41 @@ ApplicationWindow {
     property var jackItems: ({})
     property var ghostJackItems: ({})
     property int jackLayoutRevision: 0
+    property bool jackLayoutSyncQueued: false
     property bool forceQuit: false
+
+    // Cached per-patch lookup tables (computed once per rack/cable/MIDI change, not per module)
+    readonly property var connectedPortsCache: {
+        const map = ({})
+        const list = backend.cables
+        for (let i = 0; i < list.length; ++i) {
+            const c = list[i]
+            map["out:" + c.fromModule + "." + c.fromPort] = true
+            map["in:" + c.toModule + "." + c.toPort] = true
+        }
+        return map
+    }
+    readonly property var rowModulesCache: {
+        const byRow = ({})
+        const all = backend.modules
+        for (let i = 0; i < all.length; ++i) {
+            const m = all[i]
+            if (!byRow[m.row])
+                byRow[m.row] = []
+            byRow[m.row].push(m)
+        }
+        return byRow
+    }
+
+    function scheduleJackLayoutSync() {
+        if (jackLayoutSyncQueued)
+            return
+        jackLayoutSyncQueued = true
+        Qt.callLater(function() {
+            win.jackLayoutSyncQueued = false
+            win.jackLayoutRevision += 1
+        })
+    }
 
     // Module drag-and-drop state with rack-aligned shifting ghost
     property bool moduleDragActive: false
@@ -430,24 +464,11 @@ ApplicationWindow {
     }
 
     function connectedPortMap() {
-        const map = ({})
-        const list = backend.cables
-        for (let i = 0; i < list.length; ++i) {
-            const c = list[i]
-            map["out:" + c.fromModule + "." + c.fromPort] = true
-            map["in:" + c.toModule + "." + c.toPort] = true
-        }
-        return map
+        return connectedPortsCache
     }
 
     function modulesInRow(rowNum) {
-        const out = []
-        const all = backend.modules
-        for (let i = 0; i < all.length; ++i) {
-            if (all[i].row === rowNum)
-                out.push(all[i])
-        }
-        return out
+        return rowModulesCache[rowNum] || []
     }
 
     function sidebarItems() {
@@ -489,13 +510,13 @@ ApplicationWindow {
     function registerJackItem(key, item) {
         if (key !== "__layout__")
             jackItems[key] = item
-        jackLayoutRevision += 1
+        scheduleJackLayoutSync()
     }
 
     function unregisterJackItem(key, item) {
         if (jackItems[key] === item) {
             delete jackItems[key]
-            jackLayoutRevision += 1
+            scheduleJackLayoutSync()
         }
     }
 
@@ -992,8 +1013,8 @@ ApplicationWindow {
 
                                             width: Math.max(win.rackRowWidth, rowPanels.width)
                                             height: win.rackRowHeight
-                                            onYChanged: win.jackLayoutRevision += 1
-                                            onHeightChanged: win.jackLayoutRevision += 1
+                                            onYChanged: win.scheduleJackLayoutSync()
+                                            onHeightChanged: win.scheduleJackLayoutSync()
                                             radius: 0
                                             color: theme.light
                                                 ? Qt.darker(theme.background, 1.07)
@@ -1111,7 +1132,7 @@ ApplicationWindow {
                                                             enabled: win.moduleDragActive && !isBeingDragged
                                                             NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
                                                         }
-                                                        onXChanged: win.jackLayoutRevision += 1
+                                                        onXChanged: win.scheduleJackLayoutSync()
                                                         liveParams: backend.moduleParams[modelData.id] || ({})
                                                         moduleLeds: backend.leds[modelData.id] || ({})
                                                         moduleTrace: backend.moduleTraces[modelData.id] || []
