@@ -82,6 +82,7 @@ public:
                        bool forceRecreate = false);
     bool setSampleRate(int sampleRate, const RackTopology &topology, QString *error = nullptr);
     void setParam(const QString &moduleId, const QString &paramId, double value);
+    bool setStateParam(const QString &moduleId, const QString &paramId, const QJsonValue &value);
     bool setGateVelocity(const QString &moduleId, int track, int step, double velocity);
     void resetAll();
 

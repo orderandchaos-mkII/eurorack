@@ -67,7 +67,8 @@ Item {
             anchors.fill: parent
             preferredRendererType: Shape.CurveRenderer
             antialiasing: true
-            opacity: overlay.dimmed ? 0.32 : 1.0
+            opacity: (overlay.dimmed || overlay.pendingKey !== "") ? 0.22 : 1.0
+            Behavior on opacity { NumberAnimation { duration: 90 } }
 
             readonly property bool isDetached: overlay.detachedCableId !== "" && modelData.id === overlay.detachedCableId
             readonly property var p1: overlay.jackCenter("out:" + modelData.fromModule + "." + modelData.fromPort, overlay.effectiveRevision)

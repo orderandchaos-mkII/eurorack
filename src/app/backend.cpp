@@ -1160,6 +1160,8 @@ QString Backend::addModule(const QString &typeId, int row) {
         placement.params.insert(s.param, s.defaultValue);
     for (const eurorack::ControlDef &b : def->ui.buttons)
         placement.params.insert(b.param, b.defaultValue);
+    for (const eurorack::StateDef &st : def->ui.state)
+        placement.stateParams.insert(st.param, st.defaultValue);
 
     next.modules.append(placement);
     normalizeRowIndices(next);
@@ -1507,6 +1509,8 @@ void Backend::rebuildModuleParamsCache() {
                 modMap.insert(s.param, m.params.value(s.param, s.defaultValue));
             for (const eurorack::ControlDef &b : def->ui.buttons)
                 modMap.insert(b.param, m.params.value(b.param, b.defaultValue));
+            for (const eurorack::StateDef &st : def->ui.state)
+                modMap.insert(st.param, m.stateParams.value(st.param, st.defaultValue).toVariant());
         }
         all.insert(m.id, modMap);
     }
@@ -2223,11 +2227,95 @@ void Backend::clearError() {
     emit statusChanged();
 }
 
+bool Backend::setModuleStateParam(const QString &moduleId, const QString &paramId,
+                                  const QVariant &value, bool commitHistory) {
+    eurorack::ModulePlacement *target = nullptr;
+    for (eurorack::ModulePlacement &m : m_topology.modules) {
+        if (m.id == moduleId) {
+            target = &m;
+            break;
+        }
+    }
+    if (!target)
+        return false;
+
+    QJsonValue jsonVal;
+    if (value.metaType().id() == QMetaType::QString) {
+        const QByteArray raw = value.toString().trimmed().toUtf8();
+        if (raw.startsWith('[') || raw.startsWith('{')) {
+            QJsonParseError pe;
+            const QJsonDocument doc = QJsonDocument::fromJson(raw, &pe);
+            if (pe.error == QJsonParseError::NoError) {
+                jsonVal = doc.isArray() ? QJsonValue(doc.array()) : QJsonValue(doc.object());
+            } else {
+                jsonVal = QJsonValue(value.toString());
+            }
+        } else {
+            jsonVal = QJsonValue(value.toString());
+        }
+    } else {
+        jsonVal = QJsonValue::fromVariant(value);
+    }
+    QString err;
+    if (!m_registry.validateModuleStateParam(target->type, paramId, jsonVal, &err)) {
+        setError(err);
+        return false;
+    }
+
+    target->stateParams.insert(paramId, jsonVal);
+    m_engine.setStateParam(moduleId, paramId, jsonVal);
+
+    QVariantMap modMap = m_moduleParams.value(moduleId).toMap();
+    modMap.insert(paramId, jsonVal.toVariant());
+    m_moduleParams.insert(moduleId, modMap);
+
+    if (commitHistory)
+        pushHistorySnapshot();
+    ++m_rackRevision;
+    emit rackRevisionChanged();
+    emit paramsChanged();
+    emit patchCodeChanged();
+    updateDirtyState();
+    return true;
+}
+
 bool Backend::editGateVelocity(const QString &moduleId, int track, int step, double velocity) {
     if (!m_engine.setGateVelocity(moduleId, track, step, velocity))
         return false;
+    // Also persist into topology pattern state so UI, Save JSON, Patch Code, and Undo stay synced.
+    for (eurorack::ModulePlacement &m : m_topology.modules) {
+        if (m.id == moduleId && m.type == QStringLiteral("gate-seq")) {
+            QJsonArray pat = m.stateParams.value(QStringLiteral("pattern")).toArray();
+            if (pat.isEmpty()) {
+                if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(m.type)) {
+                    for (const eurorack::StateDef &st : def->ui.state) {
+                        if (st.param == QStringLiteral("pattern"))
+                            pat = st.defaultValue.toArray();
+                    }
+                }
+            }
+            if (track >= 0 && track < pat.size() && step >= 0 && step < 64) {
+                QJsonObject trk = pat.at(track).toObject();
+                QJsonArray vels = trk.value(QStringLiteral("velocities")).toArray();
+                while (vels.size() <= step)
+                    vels.append(10.0);
+                vels[step] = std::clamp(velocity, 0.0, 10.0);
+                trk.insert(QStringLiteral("velocities"), vels);
+                pat[track] = trk;
+                m.stateParams.insert(QStringLiteral("pattern"), pat);
+                m_engine.setStateParam(moduleId, QStringLiteral("pattern"), pat);
+                QVariantMap modMap = m_moduleParams.value(moduleId).toMap();
+                modMap.insert(QStringLiteral("pattern"), pat.toVariantList());
+                m_moduleParams.insert(moduleId, modMap);
+            }
+            break;
+        }
+    }
     ++m_rackRevision;
     emit rackRevisionChanged();
+    emit paramsChanged();
+    emit patchCodeChanged();
+    updateDirtyState();
     return true;
 }
 

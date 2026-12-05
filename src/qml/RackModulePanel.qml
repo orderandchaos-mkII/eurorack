@@ -343,6 +343,7 @@ Rectangle {
         // Hover / selected close badge
         Rectangle {
             id: closeBadge
+            objectName: "closeBadge-" + panel.moduleData.id
             width: panel.effectiveHp <= 2 ? 10 : 12
             height: panel.effectiveHp <= 2 ? 10 : 12
             radius: width * 0.5
@@ -688,6 +689,7 @@ Rectangle {
         // Bottom legend strip: click to cycle print artwork, scroll wheel to adjust HP (1..84)
         Rectangle {
             id: spacerLegend
+            objectName: "spacer-legend-" + panel.moduleData.id
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
@@ -917,18 +919,47 @@ Rectangle {
             }
         }
 
-        // Interactive 4x16 clickable step grid for GATE SEQ (sized cleanly to fit true 16HP)
+        // Interactive 4x16 clickable step grid for GATE SEQ (live-bound to pattern state!)
         Column {
             id: gateSeqGrid
+            objectName: "gateSeqGrid-" + panel.moduleData.id
             Layout.alignment: Qt.AlignHCenter
             spacing: 3
             visible: panel.moduleData.type === "gate-seq"
-            property var cellState: [
-                [1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0],
-                [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
-                [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0],
-                [0,0,0,1, 0,0,0,0, 0,0,1,0, 0,0,1,0]
-            ]
+
+            function patternData() {
+                const p = panel.liveParams ? panel.liveParams["pattern"] : null
+                if (p && p.length >= 4)
+                    return p
+                return null
+            }
+
+            function cellActive(trackIdx, stepIdx) {
+                const pat = patternData()
+                if (!pat || !pat[trackIdx] || !pat[trackIdx].cells)
+                    return false
+                return Number(pat[trackIdx].cells[stepIdx]) > 0
+            }
+
+            function toggleCell(trackIdx, stepIdx) {
+                const pat = patternData()
+                if (!pat || !pat[trackIdx])
+                    return
+                const nextPat = []
+                for (let t = 0; t < pat.length; ++t) {
+                    const trk = Object.assign({}, pat[t])
+                    const cells = trk.cells ? trk.cells.slice() : []
+                    while (cells.length < 64)
+                        cells.push(-1)
+                    if (t === trackIdx) {
+                        const cur = Number(cells[stepIdx])
+                        cells[stepIdx] = cur > 0 ? -Math.max(1, cur) : Math.max(1, Math.abs(cur || 1))
+                    }
+                    trk.cells = cells
+                    nextPat.push(trk)
+                }
+                backend.setModuleStateParam(panel.moduleData.id, "pattern", JSON.stringify(nextPat), true)
+            }
 
             Repeater {
                 model: panel.moduleData.type === "gate-seq" ? 4 : 0
@@ -940,9 +971,9 @@ Rectangle {
                         width: 11
                         anchors.verticalCenter: parent.verticalCenter
                         text: ["A", "B", "C", "D"][trackIdx]
-                        font.family: "monospace"
+                        font.family: "sans-serif"
                         font.pixelSize: 8
-                        font.weight: Font.Black
+                        font.weight: Font.Bold
                         color: theme.foreground
                     }
                     Repeater {
@@ -950,25 +981,167 @@ Rectangle {
                         delegate: Rectangle {
                             required property int index
                             readonly property int stepIdx: index
-                            readonly property bool active: !!(gateSeqGrid.cellState[trackIdx] && gateSeqGrid.cellState[trackIdx][stepIdx])
+                            readonly property bool active: gateSeqGrid.cellActive(trackIdx, stepIdx)
+                            objectName: "gateseq-cell-" + panel.moduleData.id + "-" + trackIdx + "-" + stepIdx
                             width: 16
                             height: 16
                             radius: Math.min(2, theme.radius)
                             color: active ? theme.accent : (stepIdx % 4 === 0 ? Qt.alpha(theme.foreground, 0.14) : theme.background)
                             border.width: 1
-                            border.color: Qt.alpha(theme.foreground, 0.7)
+                            border.color: Qt.alpha(theme.foreground, 0.65)
                             MouseArea {
                                 anchors.fill: parent
                                 preventStealing: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    const next = gateSeqGrid.cellState.map(r => r.slice())
-                                    const nv = next[trackIdx][stepIdx] ? 0 : 1
-                                    next[trackIdx][stepIdx] = nv
-                                    gateSeqGrid.cellState = next
-                                    backend.editGateVelocity(panel.moduleData.id, trackIdx, stepIdx, nv ? 10.0 : 0.0)
-                                }
+                                onClicked: gateSeqGrid.toggleCell(trackIdx, stepIdx)
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Interactive 8-step probability & ratchet strip for PROB SEQ (live-bound to steps state!)
+        Row {
+            id: probSeqGrid
+            objectName: "probSeqGrid-" + panel.moduleData.id
+            Layout.alignment: Qt.AlignHCenter
+            spacing: 4
+            visible: panel.moduleData.type === "prob-seq"
+
+            function stepsData() {
+                const s = panel.liveParams ? panel.liveParams["steps"] : null
+                return (s && s.length > 0) ? s : []
+            }
+
+            function updateStep(stepIdx, field, val) {
+                const src = stepsData()
+                const next = []
+                for (let i = 0; i < Math.max(8, src.length); ++i) {
+                    const st = i < src.length
+                        ? Object.assign({}, src[i])
+                        : { enabled: 1, probability: 100, ratchets: 1, condition: 0 }
+                    if (i === stepIdx)
+                        st[field] = val
+                    next.push(st)
+                }
+                backend.setModuleStateParam(panel.moduleData.id, "steps", JSON.stringify(next), true)
+            }
+
+            Repeater {
+                model: panel.moduleData.type === "prob-seq" ? 8 : 0
+                delegate: Column {
+                    required property int index
+                    readonly property int stepIdx: index
+                    readonly property var stepObj: {
+                        const s = probSeqGrid.stepsData()
+                        return stepIdx < s.length ? s[stepIdx] : { enabled: 1, probability: 100, ratchets: 1, condition: 0 }
+                    }
+                    readonly property bool stepEnabled: Number(stepObj.enabled) !== 0
+                    readonly property int stepProb: Math.max(0, Math.min(100, Math.round(Number(stepObj.probability !== undefined ? stepObj.probability : 100))))
+                    readonly property int stepRatchets: Math.max(1, Math.min(8, Math.round(Number(stepObj.ratchets || 1))))
+                    width: 28
+                    spacing: 2
+
+                    // Probability vertical fill bar (click or wheel adjusts 0..100%)
+                    Rectangle {
+                        objectName: "probseq-prob-" + panel.moduleData.id + "-" + stepIdx
+                        width: 26
+                        height: 36
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        radius: Math.min(2, theme.radius)
+                        color: theme.background
+                        border.width: 1
+                        border.color: Qt.alpha(theme.foreground, 0.55)
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.margins: 1
+                            height: Math.round((parent.height - 2) * (stepProb / 100.0))
+                            color: stepEnabled ? Qt.alpha(theme.accent, 0.78) : Qt.alpha(theme.foreground, 0.22)
+                        }
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: stepProb + "%"
+                            font.family: "monospace"
+                            font.pixelSize: 7
+                            font.weight: Font.Bold
+                            color: (stepEnabled && stepProb >= 55) ? theme.accentForeground : theme.foreground
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            preventStealing: true
+                            cursorShape: Qt.SizeVerCursor
+                            function setFromY(my) {
+                                const pct = Math.max(0, Math.min(100, Math.round((1.0 - my / height) * 20) * 5))
+                                probSeqGrid.updateStep(stepIdx, "probability", pct)
+                            }
+                            onClicked: function(mouse) { setFromY(mouse.y) }
+                            onPositionChanged: function(mouse) { if (pressed) setFromY(mouse.y) }
+                            onWheel: function(wheel) {
+                                const delta = wheel.angleDelta.y > 0 ? 5 : -5
+                                probSeqGrid.updateStep(stepIdx, "probability", Math.max(0, Math.min(100, stepProb + delta)))
+                                wheel.accepted = true
+                            }
+                        }
+                    }
+
+                    // Step enable toggle button (1..8)
+                    Rectangle {
+                        objectName: "probseq-enable-" + panel.moduleData.id + "-" + stepIdx
+                        width: 26
+                        height: 15
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        radius: Math.min(2, theme.radius)
+                        color: stepEnabled ? theme.accent : theme.background
+                        border.width: 1
+                        border.color: Qt.alpha(theme.foreground, 0.7)
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: String(stepIdx + 1)
+                            font.family: "sans-serif"
+                            font.pixelSize: 7
+                            font.weight: Font.Bold
+                            color: stepEnabled ? theme.accentForeground : theme.foreground
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            preventStealing: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: probSeqGrid.updateStep(stepIdx, "enabled", stepEnabled ? 0 : 1)
+                        }
+                    }
+
+                    // Ratchet count cycler (x1..x8)
+                    Rectangle {
+                        objectName: "probseq-ratchet-" + panel.moduleData.id + "-" + stepIdx
+                        width: 26
+                        height: 13
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        radius: Math.min(2, theme.radius)
+                        color: stepRatchets > 1 ? Qt.alpha(theme.accent, 0.25) : theme.background
+                        border.width: 1
+                        border.color: Qt.alpha(theme.foreground, 0.45)
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: "×" + stepRatchets
+                            font.family: "monospace"
+                            font.pixelSize: 7
+                            color: theme.foreground
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            preventStealing: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: probSeqGrid.updateStep(stepIdx, "ratchets", (stepRatchets % 8) + 1)
                         }
                     }
                 }
@@ -1011,6 +1184,7 @@ Rectangle {
         // Interactive 2D X/Y drag pad for JOY module
         Rectangle {
             id: joyPad
+            objectName: "joypad-" + panel.moduleData.id
             Layout.alignment: Qt.AlignHCenter
             Layout.preferredWidth: 64
             Layout.preferredHeight: 64

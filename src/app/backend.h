@@ -167,6 +167,8 @@ public:
     Q_INVOKABLE int rowUsedHp(int row, const QString &excludeModuleId = {}) const;
     Q_INVOKABLE bool setModuleParam(const QString &moduleId, const QString &paramId, double value,
                                     bool recordUndo = true);
+    Q_INVOKABLE bool setModuleStateParam(const QString &moduleId, const QString &paramId,
+                                         const QVariant &value, bool commitHistory = true);
     Q_INVOKABLE bool editGateVelocity(const QString &moduleId, int track, int step, double velocity);
     Q_INVOKABLE QVariantMap editSpacer(const QString &action, const QString &moduleId,
                                        int row, int hp, int style);

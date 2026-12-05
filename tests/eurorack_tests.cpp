@@ -2091,6 +2091,293 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void realUserExercisesEveryControl() {
+        QTemporaryDir empty;
+        Theme theme(empty.path(), nullptr, QStringLiteral("/nonexistent/hyprctl"));
+        Backend backend(nullptr, false);
+
+        Translator translator(empty.path(), QStringLiteral("en"));
+        QCoreApplication::installTranslator(&translator);
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QStringList warnings;
+        connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError> &errs) {
+            for (const QQmlError &e : errs)
+                warnings << e.toString();
+        });
+        engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+        window->resize(1440, 900);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTest::qWait(160);
+
+        auto typeText = [&](const QString &str) {
+            for (const QChar &ch : str)
+                QTest::keyClick(window, ch.toLatin1());
+        };
+        auto centerOf = [](QQuickItem *it) -> QPoint {
+            return it ? it->mapToScene(QPointF(it->width() * 0.5, it->height() * 0.5)).toPoint() : QPoint();
+        };
+        auto clickItem = [&](const QString &objName, Qt::MouseButton btn = Qt::LeftButton, Qt::KeyboardModifiers mods = Qt::NoModifier) -> bool {
+            QQuickItem *it = item(window->contentItem(), objName);
+            if (!it || !it->isVisible())
+                return false;
+            QTest::mouseClick(window, btn, mods, centerOf(it));
+            return true;
+        };
+
+        // --- 1. Toolbar controls: Patch name editing, +Row/-Row, Dim Cables, Drawers, Dialogs ---
+        QVERIFY(clickItem(QStringLiteral("patchNameInput")));
+        QQuickItem *nameInput = item(window->contentItem(), QStringLiteral("patchNameInput"));
+        QVERIFY(nameInput && nameInput->hasActiveFocus());
+        nameInput->setProperty("text", QStringLiteral("Live Session"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.patchName(), QStringLiteral("Live Session"));
+        QTRY_VERIFY(!nameInput->hasActiveFocus());
+
+        // + Row adds Row 3, - Row removes empty Row 3.
+        QCOMPARE(backend.rowCount(), 2);
+        QVERIFY(clickItem(QStringLiteral("addRowButton")));
+        QTRY_COMPARE(backend.rowCount(), 3);
+        QVERIFY(clickItem(QStringLiteral("removeRowButton")));
+        QTRY_COMPARE(backend.rowCount(), 2);
+
+        // Dim cables toolbar button + 'C' keyboard shortcut.
+        QVERIFY(!backend.cablesDimmed());
+        QVERIFY(clickItem(QStringLiteral("dimCablesButton")));
+        QTRY_VERIFY(backend.cablesDimmed());
+        QTest::keyClick(window, 'c');
+        QTRY_VERIFY(!backend.cablesDimmed());
+
+        // Debug drawer ('D') & Analysis drawer ('I') are mutually exclusive; Escape closes them.
+        QVERIFY(clickItem(QStringLiteral("debugButton")));
+        QQuickItem *debugDrawer = item(window->contentItem(), QStringLiteral("debugDrawer"));
+        QQuickItem *analysisDrawer = item(window->contentItem(), QStringLiteral("analysisDrawer"));
+        QVERIFY(debugDrawer && analysisDrawer);
+        QTRY_VERIFY(debugDrawer->isVisible());
+        QVERIFY(!analysisDrawer->isVisible());
+
+        QVERIFY(clickItem(QStringLiteral("analysisButton")));
+        QTRY_VERIFY(analysisDrawer->isVisible());
+        QTRY_VERIFY(!debugDrawer->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!analysisDrawer->isVisible());
+
+        // Code workbench drawer (toolbar button + Escape).
+        QQuickItem *codeWorkbench = item(window->contentItem(), QStringLiteral("codeWorkbench"));
+        QVERIFY(codeWorkbench);
+        QVERIFY(clickItem(QStringLiteral("codeButton")));
+        QTRY_VERIFY(codeWorkbench->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!codeWorkbench->isVisible());
+
+        // Plugins dialog ('G') & Shortcuts overlay ('?').
+        QObject *pluginsDialog = window->findChild<QObject *>(QStringLiteral("pluginsDialog"));
+        QVERIFY(pluginsDialog);
+        QTest::keyClick(window, 'g');
+        QTRY_VERIFY(pluginsDialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!pluginsDialog->property("visible").toBool());
+
+        // --- 2. Standard module controls: Knob drag + double-click reset + wheel, Switch, Button ---
+        QQuickItem *cutoffKnob = item(window->contentItem(), QStringLiteral("knob-vcf_1-cutoff"));
+        QVERIFY(cutoffKnob);
+        const double origCutoff = backend.moduleParams().value("vcf_1").toMap().value("cutoff").toDouble();
+        const QPoint knobPt = cutoffKnob->mapToScene(QPointF(cutoffKnob->width() * 0.5, cutoffKnob->height() * 0.4)).toPoint();
+        // Drag up
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, knobPt);
+        QTest::mouseMove(window, QPoint(knobPt.x(), knobPt.y() - 50));
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, QPoint(knobPt.x(), knobPt.y() - 50));
+        QTRY_VERIFY(backend.moduleParams().value("vcf_1").toMap().value("cutoff").toDouble() > origCutoff + 0.15);
+        // Double-click resets cutoff to default (0.5)
+        QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, knobPt);
+        QTRY_VERIFY(std::abs(backend.moduleParams().value("vcf_1").toMap().value("cutoff").toDouble() - 0.5) < 0.02);
+
+        // Rocker switch (clk_1.pause) toggles 0 -> 1 -> 0
+        QCOMPARE(backend.moduleParams().value("clk_1").toMap().value("pause").toDouble(), 0.0);
+        QVERIFY(clickItem(QStringLiteral("switch-clk_1-pause")));
+        QTRY_COMPARE(backend.moduleParams().value("clk_1").toMap().value("pause").toDouble(), 1.0);
+        QVERIFY(clickItem(QStringLiteral("switch-clk_1-pause")));
+        QTRY_COMPARE(backend.moduleParams().value("clk_1").toMap().value("pause").toDouble(), 0.0);
+
+        // MIDI Learn mode button -> click knob maps target -> toggle Learn off.
+        QVERIFY(clickItem(QStringLiteral("midiLearnButton")));
+        QTRY_VERIFY(backend.midiLearnActive());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, knobPt);
+        QTRY_COMPARE(backend.midiLearnTarget(), QStringLiteral("vcf_1.cutoff"));
+        QVERIFY(clickItem(QStringLiteral("midiLearnButton")));
+        QTRY_VERIFY(!backend.midiLearnActive());
+
+        // --- 3. Click-to-patch (verifying other cables dim while patching!), right-click unplug, occupied-input Error Toast + dismiss ---
+        const int cablesStart = backend.cableCount();
+        QQuickItem *existingCable = item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"));
+        QVERIFY(existingCable);
+        QCOMPARE(existingCable->opacity(), 1.0);
+        QVERIFY(clickItem(QStringLiteral("jack-out-vco_1-pulse")));
+        QTRY_VERIFY(existingCable->opacity() < 0.35); // Other cables dim while patching/dragging!
+        QVERIFY(clickItem(QStringLiteral("jack-in-vca_1-ch2In")));
+        QTRY_COMPARE(backend.cableCount(), cablesStart + 1);
+        QTRY_VERIFY(item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L")) != nullptr
+                    && item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"))->opacity() > 0.9); // Cables return to full opacity after connect!
+
+        // Right-click unplugs that cable.
+        QVERIFY(clickItem(QStringLiteral("jack-in-vca_1-ch2In"), Qt::RightButton));
+        QTRY_COMPARE(backend.cableCount(), cablesStart);
+
+        // Trying to patch onto an already-occupied input (vcf_1.audio) displays the floating Error Toast!
+        QVERIFY(clickItem(QStringLiteral("jack-out-vco_1-pulse")));
+        QVERIFY(clickItem(QStringLiteral("jack-in-vcf_1-audio")));
+        QQuickItem *toast = item(window->contentItem(), QStringLiteral("errorToast"));
+        QVERIFY(toast);
+        QTRY_VERIFY(toast->isVisible());
+        QVERIFY(!backend.errorMessage().isEmpty());
+        QVERIFY(clickItem(QStringLiteral("dismissErrorButton")));
+        QTRY_VERIFY(!toast->isVisible());
+
+        // Clear Cables + Undo restores all cables.
+        QVERIFY(clickItem(QStringLiteral("clearCablesButton")));
+        QTRY_COMPARE(backend.cableCount(), 0);
+        QTest::keyClick(window, 'z', Qt::ControlModifier);
+        QTRY_COMPARE(backend.cableCount(), cablesStart);
+
+        // --- 4. Quick Add ('A') typing + Enter, and Patches browser ('P') search + Enter ---
+        QObject *addDialog = window->findChild<QObject *>(QStringLiteral("addDialog"));
+        QVERIFY(addDialog);
+        const int modsBeforeAdd = backend.moduleCount();
+        QTest::keyClick(window, 'a');
+        QTRY_VERIFY(addDialog->property("opened").toBool());
+        typeText(QStringLiteral("pluck"));
+        QTest::qWait(40);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.moduleCount(), modsBeforeAdd + 1);
+        QTRY_VERIFY(!addDialog->property("visible").toBool());
+        bool addedPluck = false;
+        for (const QVariant &v : backend.modules()) {
+            if (v.toMap().value(QStringLiteral("type")).toString() == QStringLiteral("pluck"))
+                addedPluck = true;
+        }
+        QVERIFY(addedPluck);
+
+        // Patches browser ('P'): search "introduction" + Enter loads 18-module, 31-cable Introduction!
+        QObject *patchDialog = window->findChild<QObject *>(QStringLiteral("patchDialog"));
+        QVERIFY(patchDialog);
+        QTest::keyClick(window, 'p');
+        QTRY_VERIFY(patchDialog->property("opened").toBool());
+        typeText(QStringLiteral("introduction"));
+        QTest::qWait(40);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.patchName(), QStringLiteral("Introduction"));
+        QCOMPARE(backend.moduleCount(), 18);
+        QCOMPARE(backend.cableCount(), 31);
+        QTRY_VERIFY(!patchDialog->property("visible").toBool());
+
+        // --- 5. Custom interactive module widgets: GATE SEQ, PROB SEQ, JOYSTICK, SPACER ---
+        backend.newRack();
+        const QString gateSeqId = backend.addModule(QStringLiteral("gate-seq"), 1);
+        const QString probSeqId = backend.addModule(QStringLiteral("prob-seq"), 1);
+        const QString joyId = backend.addModule(QStringLiteral("joystick"), 1);
+        const QString spacerId = backend.addModule(QStringLiteral("spacer"), 1);
+        QVERIFY(!gateSeqId.isEmpty() && !probSeqId.isEmpty() && !joyId.isEmpty() && !spacerId.isEmpty());
+        QTest::qWait(120);
+
+        // GATE SEQ: click step cell (track 0, step 1) -> toggles cells[1] in pattern state & supports Undo!
+        auto gateCellVal = [&]() -> double {
+            const QVariantList pat = backend.moduleParams().value(gateSeqId).toMap().value(QStringLiteral("pattern")).toList();
+            if (pat.isEmpty()) return -999.0;
+            const QVariantList cells = pat.at(0).toMap().value(QStringLiteral("cells")).toList();
+            return cells.size() > 1 ? cells.at(1).toDouble() : -999.0;
+        };
+        const double beforeCell = gateCellVal();
+        QVERIFY(clickItem(QStringLiteral("gateseq-cell-") + gateSeqId + QStringLiteral("-0-1")));
+        QTRY_VERIFY((gateCellVal() > 0.0) != (beforeCell > 0.0));
+        QVERIFY(backend.undo());
+        QCOMPARE(gateCellVal() > 0.0, beforeCell > 0.0);
+
+        // GATE SEQ momentary FILL button: press -> 1.0, release -> 0.0!
+        QQuickItem *fillBtn = item(window->contentItem(), QStringLiteral("button-") + gateSeqId + QStringLiteral("-fill"));
+        QVERIFY(fillBtn);
+        const QPoint fillPt = centerOf(fillBtn);
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, fillPt);
+        QTRY_COMPARE(backend.moduleParams().value(gateSeqId).toMap().value("fill").toDouble(), 1.0);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, fillPt);
+        QTRY_COMPARE(backend.moduleParams().value(gateSeqId).toMap().value("fill").toDouble(), 0.0);
+
+        // PROB SEQ: click enable toggle (step 0), probability bar (step 1), and ratchet cycler (step 2)!
+        auto probStepField = [&](int stepIdx, const QString &field) -> int {
+            const QVariantList steps = backend.moduleParams().value(probSeqId).toMap().value(QStringLiteral("steps")).toList();
+            return stepIdx < steps.size() ? steps.at(stepIdx).toMap().value(field).toInt() : -1;
+        };
+        const int beforeEn = probStepField(0, QStringLiteral("enabled"));
+        QVERIFY(clickItem(QStringLiteral("probseq-enable-") + probSeqId + QStringLiteral("-0")));
+        QTRY_COMPARE(probStepField(0, QStringLiteral("enabled")), beforeEn ? 0 : 1);
+
+        const int beforeRatch = probStepField(2, QStringLiteral("ratchets"));
+        QVERIFY(clickItem(QStringLiteral("probseq-ratchet-") + probSeqId + QStringLiteral("-2")));
+        QTRY_COMPARE(probStepField(2, QStringLiteral("ratchets")), (beforeRatch % 8) + 1);
+
+        QQuickItem *probBar = item(window->contentItem(), QStringLiteral("probseq-prob-") + probSeqId + QStringLiteral("-1"));
+        QVERIFY(probBar);
+        // Click near bottom (75% down -> ~25% probability)
+        const QPoint barClickPt = probBar->mapToScene(QPointF(probBar->width() * 0.5, probBar->height() * 0.75)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, barClickPt);
+        QTRY_VERIFY(probStepField(1, QStringLiteral("probability")) <= 40);
+
+        // JOYSTICK: drag 2D X/Y puck to top-right quadrant -> x > 0.3 and y > 0.3!
+        QQuickItem *joyPad = item(window->contentItem(), QStringLiteral("joypad-") + joyId);
+        QVERIFY(joyPad);
+        const QPoint joyMid = centerOf(joyPad);
+        const QPoint joyTopRight = joyPad->mapToScene(QPointF(joyPad->width() * 0.85, joyPad->height() * 0.15)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, joyMid);
+        QTest::mouseMove(window, joyTopRight);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, joyTopRight);
+        QTRY_VERIFY(backend.moduleParams().value(joyId).toMap().value("x").toDouble() > 0.3);
+        QTRY_VERIFY(backend.moduleParams().value(joyId).toMap().value("y").toDouble() > 0.3);
+
+        // SPACER: click bottom legend cycles artwork 0 -> 1 -> 2, scroll wheel resizes HP width live!
+        QCOMPARE(backend.moduleParams().value(spacerId).toMap().value("style").toDouble(), 0.0);
+        QVERIFY(clickItem(QStringLiteral("spacer-legend-") + spacerId));
+        QTRY_COMPARE(backend.moduleParams().value(spacerId).toMap().value("style").toDouble(), 1.0);
+        QVERIFY(clickItem(QStringLiteral("spacer-legend-") + spacerId));
+        QTRY_COMPARE(backend.moduleParams().value(spacerId).toMap().value("style").toDouble(), 2.0);
+
+        QQuickItem *spacerPanel = item(window->contentItem(), QStringLiteral("module-") + spacerId);
+        QVERIFY(spacerPanel);
+        QCOMPARE(spacerPanel->width(), 80.0); // 4HP * 20
+        backend.setModuleParam(spacerId, QStringLiteral("hp"), 6.0, true);
+        QTRY_COMPARE(spacerPanel->width(), 120.0); // 6HP * 20
+
+        // --- 6. New Rack confirmation flow when dirty (Cancel -> stays, Discard & New -> clears) ---
+        QVERIFY(backend.dirty());
+        QObject *newRackDialog = window->findChild<QObject *>(QStringLiteral("newRackDialog"));
+        QVERIFY(newRackDialog);
+        QVERIFY(clickItem(QStringLiteral("newRackButton")));
+        QTRY_VERIFY(newRackDialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!newRackDialog->property("visible").toBool());
+        QCOMPARE(backend.moduleCount(), 4); // Still intact after Cancel/Esc
+
+        // Delete selected module via keyboard Delete key + Ctrl+Z undo
+        backend.selectModule(joyId, false, false);
+        QTest::keyClick(window, Qt::Key_Delete);
+        QTRY_COMPARE(backend.moduleCount(), 3);
+        QTest::keyClick(window, 'z', Qt::ControlModifier);
+        QTRY_COMPARE(backend.moduleCount(), 4);
+
+        // Optional visual capture of custom widgets + rack when EURORACK_UI_SCREENSHOTS=1
+        if (qEnvironmentVariableIntValue("EURORACK_UI_SCREENSHOTS") == 1) {
+            QTest::qWait(80);
+            window->grabWindow().save(QStringLiteral("/tmp/ui_test_custom_widgets.png"));
+        }
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 };
 
 QTEST_MAIN(EurorackTests)

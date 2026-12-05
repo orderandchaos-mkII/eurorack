@@ -660,6 +660,7 @@ ApplicationWindow {
 
                         TextInput {
                             id: patchNameInput
+                            objectName: "patchNameInput"
                             anchors.fill: parent
                             anchors.leftMargin: 8
                             anchors.rightMargin: 8
