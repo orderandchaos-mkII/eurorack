@@ -10,11 +10,13 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QPointer>
 #include <QUuid>
 
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <memory>
 #include <string>
 
 namespace {
@@ -88,10 +90,13 @@ void McpServer::stopListening() {
 
 void McpServer::acceptClient() {
     while (QLocalSocket *sock = m_server.nextPendingConnection()) {
-        auto *buf = new QByteArray();
-        connect(sock, &QLocalSocket::readyRead, this, [this, sock, buf] {
-            buf->append(sock->readAll());
-            while (true) {
+        auto buf = std::make_shared<QByteArray>();
+        QPointer<QLocalSocket> safeSock(sock);
+        connect(sock, &QLocalSocket::readyRead, this, [this, safeSock, buf] {
+            if (!safeSock)
+                return;
+            buf->append(safeSock->readAll());
+            while (safeSock) {
                 const qsizetype nl = buf->indexOf('\n');
                 if (nl < 0)
                     break;
@@ -112,15 +117,15 @@ void McpServer::acceptClient() {
                 } else {
                     response = handleJsonRpc(doc.object());
                 }
-                if (!response.isEmpty()) {
-                    sock->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + "\n");
-                    sock->flush();
+                if (!response.isEmpty() && safeSock && safeSock->state() == QLocalSocket::ConnectedState) {
+                    safeSock->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + "\n");
+                    safeSock->flush();
                 }
             }
         });
-        connect(sock, &QLocalSocket::disconnected, sock, [sock, buf] {
-            delete buf;
-            sock->deleteLater();
+        connect(sock, &QLocalSocket::disconnected, sock, [safeSock] {
+            if (safeSock)
+                safeSock->deleteLater();
         });
     }
 }
