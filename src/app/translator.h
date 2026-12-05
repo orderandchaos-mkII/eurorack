@@ -27,6 +27,12 @@ public:
     bool isEmpty() const override;
     QString translate(const char *context, const char *sourceText, const char *disambiguation = nullptr,
                       int n = -1) const override;
+    Q_INVOKABLE QString translateDynamic(const QString &sourceText) const;
+
+    void registerPluginCatalog(const QString &pluginId,
+                               const QHash<QString, QHash<QString, QString>> &translations,
+                               const QString &catalogDirectory = {});
+    void unregisterPluginCatalog(const QString &pluginId);
 
     static QString readLanguage(const QString &path);
     static QString pluralCategory(const QString &language, long long count);
@@ -36,10 +42,15 @@ signals:
     void changed();
 
 private:
-    void reload();
+    void reload(bool force = false);
 
     QString m_languageFile;
     QString m_catalogDirectory;
+    struct PluginCatalogSource {
+        QHash<QString, QHash<QString, QString>> inlineTranslations;
+        QString catalogDirectory;
+    };
+    QHash<QString, PluginCatalogSource> m_pluginCatalogs;
     // A translation, and the language whose catalog it came from, so a
     // counted string falling back to English takes English plural rules.
     struct Entry {

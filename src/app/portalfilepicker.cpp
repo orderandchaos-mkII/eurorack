@@ -140,6 +140,17 @@ void PortalFilePicker::savePatch(const QUrl &suggestedUrl) {
     requestFile(QStringLiteral("SaveFile"), tr("Save Patch"), options, Action::Save);
 }
 
+void PortalFilePicker::openFolder() {
+    QVariantMap options;
+    options.insert(QStringLiteral("accept_label"), tr("Add Folder"));
+    options.insert(QStringLiteral("modal"), true);
+    options.insert(QStringLiteral("directory"), true);
+    options.insert(QStringLiteral("multiple"), false);
+    options.insert(QStringLiteral("current_folder"), portalPathBytes(defaultPatchFolder()));
+
+    requestFile(QStringLiteral("OpenFile"), tr("Add Patch Library Folder"), options, Action::OpenFolder);
+}
+
 bool PortalFilePicker::connectToRequestPath(const QString &path) {
     m_pendingPath = path;
     return QDBusConnection::sessionBus().connect(
@@ -241,6 +252,8 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
         emit openSelected(url);
     else if (action == Action::Save)
         emit saveSelected(url);
+    else if (action == Action::OpenFolder)
+        emit folderSelected(url);
 }
 
 void PortalFilePicker::clearPending() {

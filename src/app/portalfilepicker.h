@@ -16,6 +16,7 @@ public:
 
     void openPatch() override;
     void savePatch(const QUrl &suggestedUrl) override;
+    void openFolder() override;
 
 private slots:
     void handleResponse(uint response, const QVariantMap &results);
@@ -24,7 +25,8 @@ private:
     enum class Action {
         None,
         Open,
-        Save
+        Save,
+        OpenFolder
     };
 
     void requestFile(const QString &method, const QString &title,

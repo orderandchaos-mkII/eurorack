@@ -2,15 +2,19 @@
 #include "patchscript.h"
 
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QStandardPaths>
 
 #include <algorithm>
@@ -71,22 +75,46 @@ eurorack::CableConnection makeCable(const QString &fromMod, const QString &fromP
 
 } // namespace
 
-Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent)
+Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent,
+                 const QString &settingsPath)
     : QObject(parent),
       m_registry(static_cast<int>(eurorack::kDefaultSampleRate), eurorack::kBlockSize, this),
       m_midi(loadUserPlugins, this),
       m_engine(&m_registry, &m_midi, static_cast<int>(eurorack::kDefaultSampleRate), eurorack::kBlockSize),
       m_audio(&m_engine),
-      m_filePicker(filePicker) {
+      m_filePicker(filePicker),
+      m_settingsPath(settingsPath) {
     QString coreError;
     eurorack::registerCorePlugin(m_registry, &coreError);
 
     if (loadUserPlugins) {
-        const QString userPluginDir =
-            QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
-            + QStringLiteral("/eurorack/plugins");
-        if (QDir(userPluginDir).exists())
-            m_registry.loadPluginsFromDirectory(userPluginDir);
+        QStringList candidateDirs;
+        const QString appDir = QCoreApplication::applicationDirPath();
+        if (!appDir.isEmpty()) {
+            candidateDirs.append(appDir + QStringLiteral("/plugins"));
+            candidateDirs.append(QDir::cleanPath(appDir + QStringLiteral("/../share/eurorack/plugins")));
+        }
+        const QStringList dataDirs = QStandardPaths::standardLocations(QStandardPaths::GenericDataLocation);
+        for (const QString &base : dataDirs)
+            candidateDirs.append(base + QStringLiteral("/eurorack/plugins"));
+
+        QSet<QString> visited;
+        for (const QString &dirPath : candidateDirs) {
+            const QFileInfo fi(dirPath);
+            if (!fi.exists() || !fi.isDir())
+                continue;
+            const QString canon = fi.canonicalFilePath();
+            if (canon.isEmpty() || visited.contains(canon))
+                continue;
+            visited.insert(canon);
+            m_registry.loadPluginsFromDirectory(canon);
+        }
+
+        if (m_settingsPath.isEmpty()) {
+            const QString cfgDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+            if (!cfgDir.isEmpty())
+                m_settingsPath = cfgDir + QStringLiteral("/settings.json");
+        }
     }
 
     connect(&m_registry, &eurorack::PluginRegistry::pluginRegistered, this, &Backend::catalogChanged);
@@ -115,8 +143,19 @@ Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent)
             const QString path = url.isLocalFile() ? url.toLocalFile() : url.toString();
             savePatchToFile(path);
         });
+        connect(m_filePicker, &FilePicker::folderSelected, this, [this](const QUrl &url) {
+            const QString path = url.isLocalFile() ? url.toLocalFile() : url.toString();
+            addPatchLibraryDir(path);
+        });
         connect(m_filePicker, &FilePicker::failed, this, &Backend::setError);
     }
+
+    m_libraryRefreshDebounce.setSingleShot(true);
+    m_libraryRefreshDebounce.setInterval(200);
+    connect(&m_libraryRefreshDebounce, &QTimer::timeout, this, &Backend::refreshPatchLibraries);
+    connect(&m_libraryWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &) {
+        m_libraryRefreshDebounce.start();
+    });
 
     m_masterWave.reserve(128);
     for (int i = 0; i < 128; ++i)
@@ -126,6 +165,8 @@ Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent)
     connect(&m_telemetryTimer, &QTimer::timeout, this, &Backend::refreshTelemetryNow);
 
     initFactoryPatches();
+    if (!m_settingsPath.isEmpty())
+        loadSettings();
     loadFactoryPatch(0);
 }
 
@@ -555,7 +596,9 @@ QVariantList Backend::factoryPatches() const {
                 types.append(m.type);
         }
         QVariantMap item;
+        item.insert(QStringLiteral("source"), QStringLiteral("factory"));
         item.insert(QStringLiteral("index"), i);
+        item.insert(QStringLiteral("filePath"), QString());
         item.insert(QStringLiteral("name"), fp.name);
         item.insert(QStringLiteral("category"), fp.category);
         item.insert(QStringLiteral("description"), fp.description);
@@ -565,6 +608,256 @@ QVariantList Backend::factoryPatches() const {
         list.append(item);
     }
     return list;
+}
+
+QVariantList Backend::patchLibraryDirs() const {
+    QVariantList list;
+    list.reserve(m_patchLibraryDirs.size());
+    for (const QString &dirPath : m_patchLibraryDirs) {
+        const QFileInfo fi(dirPath);
+        QVariantMap entry;
+        entry.insert(QStringLiteral("path"), dirPath);
+        entry.insert(QStringLiteral("name"), fi.fileName().isEmpty() ? dirPath : fi.fileName());
+        entry.insert(QStringLiteral("exists"), fi.exists() && fi.isDir());
+        entry.insert(QStringLiteral("patchCount"), m_patchLibraryCounts.value(dirPath, 0));
+        list.append(entry);
+    }
+    return list;
+}
+
+QVariantList Backend::allPatches() const {
+    QVariantList list;
+    list.reserve(m_userLibraryPatches.size() + m_factoryPatches.size());
+    for (const UserLibraryPatch &up : m_userLibraryPatches) {
+        QVariantMap item;
+        item.insert(QStringLiteral("source"), QStringLiteral("library"));
+        item.insert(QStringLiteral("index"), -1);
+        item.insert(QStringLiteral("filePath"), up.filePath);
+        item.insert(QStringLiteral("libraryDir"), up.libraryDir);
+        item.insert(QStringLiteral("name"), up.name);
+        item.insert(QStringLiteral("category"), up.category);
+        item.insert(QStringLiteral("description"), up.description);
+        item.insert(QStringLiteral("moduleCount"), up.moduleCount);
+        item.insert(QStringLiteral("cableCount"), up.cableCount);
+        item.insert(QStringLiteral("moduleTypes"), up.moduleTypes);
+        list.append(item);
+    }
+    const QVariantList factory = factoryPatches();
+    for (const QVariant &v : factory)
+        list.append(v);
+    return list;
+}
+
+void Backend::loadSettings() {
+    if (m_settingsPath.isEmpty())
+        return;
+    QFile file(m_settingsPath);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject())
+        return;
+
+    const QJsonArray dirs = doc.object().value(QStringLiteral("patchLibraryDirs")).toArray();
+    m_patchLibraryDirs.clear();
+    for (const QJsonValue &v : dirs) {
+        const QString p = QDir::cleanPath(v.toString().trimmed());
+        if (!p.isEmpty() && !m_patchLibraryDirs.contains(p))
+            m_patchLibraryDirs.append(p);
+    }
+    updatePatchLibraryWatchers();
+    scanPatchLibraries();
+    emit patchLibrariesChanged();
+}
+
+bool Backend::saveSettings() const {
+    if (m_settingsPath.isEmpty())
+        return true;
+    const QFileInfo fi(m_settingsPath);
+    QDir().mkpath(fi.absolutePath());
+
+    QJsonArray dirs;
+    for (const QString &p : m_patchLibraryDirs)
+        dirs.append(p);
+    QJsonObject root;
+    root.insert(QStringLiteral("version"), 1);
+    root.insert(QStringLiteral("patchLibraryDirs"), dirs);
+
+    QSaveFile file(m_settingsPath);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly))
+        return false;
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    return file.write(payload) == payload.size() && file.commit();
+}
+
+void Backend::updatePatchLibraryWatchers() {
+    const QStringList existing = m_libraryWatcher.directories();
+    if (!existing.isEmpty())
+        m_libraryWatcher.removePaths(existing);
+    for (const QString &dirPath : m_patchLibraryDirs) {
+        if (QDir(dirPath).exists())
+            m_libraryWatcher.addPath(dirPath);
+    }
+}
+
+void Backend::scanPatchLibraries() {
+    m_userLibraryPatches.clear();
+    m_patchLibraryCounts.clear();
+
+    static const QRegularExpression kJsModuleRe(QStringLiteral(R"(\.module\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"])"));
+    static const QRegularExpression kJsConnectRe(QStringLiteral(R"(\.connect\s*\()"));
+
+    for (const QString &dirPath : m_patchLibraryDirs) {
+        const QFileInfo dirInfo(dirPath);
+        if (!dirInfo.exists() || !dirInfo.isDir()) {
+            m_patchLibraryCounts.insert(dirPath, 0);
+            continue;
+        }
+        const QString folderLabel = dirInfo.fileName().isEmpty() ? dirPath : dirInfo.fileName();
+        QList<UserLibraryPatch> found;
+
+        QDirIterator it(dirPath, {QStringLiteral("*.json"), QStringLiteral("*.js")},
+                        QDir::Files | QDir::Readable, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString filePath = it.next();
+            const QFileInfo fi(filePath);
+            if (fi.fileName().compare(QStringLiteral("index.json"), Qt::CaseInsensitive) == 0)
+                continue;
+
+            QFile f(filePath);
+            if (!f.open(QIODevice::ReadOnly))
+                continue;
+            const QByteArray raw = f.readAll();
+            if (raw.isEmpty())
+                continue;
+
+            UserLibraryPatch entry;
+            entry.filePath = fi.absoluteFilePath();
+            entry.libraryDir = dirPath;
+            entry.category = folderLabel;
+            entry.name = fi.completeBaseName();
+
+            if (fi.suffix().compare(QStringLiteral("json"), Qt::CaseInsensitive) == 0) {
+                QJsonParseError err;
+                const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+                if (err.error != QJsonParseError::NoError || !doc.isObject())
+                    continue;
+                const QJsonObject root = doc.object();
+                const QJsonObject state = root.contains(QStringLiteral("state")) && root.value(QStringLiteral("state")).isObject()
+                                              ? root.value(QStringLiteral("state")).toObject()
+                                              : root;
+                if (!state.value(QStringLiteral("modules")).isArray())
+                    continue;
+
+                const QString jsonName = root.value(QStringLiteral("name")).toString().trimmed();
+                if (!jsonName.isEmpty())
+                    entry.name = jsonName;
+                const QJsonArray mods = state.value(QStringLiteral("modules")).toArray();
+                const QJsonArray cables = state.value(QStringLiteral("cables")).toArray();
+                entry.moduleCount = mods.size();
+                entry.cableCount = cables.size();
+
+                QStringList types;
+                for (const QJsonValue &mv : mods) {
+                    const QString t = mv.toObject().value(QStringLiteral("type")).toString();
+                    if (!t.isEmpty() && !types.contains(t))
+                        types.append(t);
+                }
+                entry.moduleTypes = types.join(QLatin1Char(' '));
+                const QString desc = root.value(QStringLiteral("description")).toString().trimmed();
+                if (!desc.isEmpty()) {
+                    entry.description = desc;
+                } else {
+                    const QString rel = QDir(dirPath).relativeFilePath(filePath);
+                    entry.description = types.isEmpty()
+                                            ? rel
+                                            : types.mid(0, 6).join(QStringLiteral(" · "));
+                }
+                found.append(entry);
+            } else {
+                const QString text = QString::fromUtf8(raw);
+                if (!text.contains(QStringLiteral("patch(")) && !text.contains(QStringLiteral(".module(")))
+                    continue;
+                QStringList types;
+                int modCount = 0;
+                auto mit = kJsModuleRe.globalMatch(text);
+                while (mit.hasNext()) {
+                    const auto m = mit.next();
+                    ++modCount;
+                    const QString t = m.captured(1);
+                    if (!t.isEmpty() && !types.contains(t))
+                        types.append(t);
+                }
+                int cabCount = 0;
+                auto cit = kJsConnectRe.globalMatch(text);
+                while (cit.hasNext()) {
+                    cit.next();
+                    ++cabCount;
+                }
+                entry.moduleCount = modCount;
+                entry.cableCount = cabCount;
+                entry.moduleTypes = types.join(QLatin1Char(' '));
+                entry.description = types.isEmpty()
+                                        ? QDir(dirPath).relativeFilePath(filePath)
+                                        : types.mid(0, 6).join(QStringLiteral(" · "));
+                found.append(entry);
+            }
+        }
+
+        std::sort(found.begin(), found.end(), [](const UserLibraryPatch &a, const UserLibraryPatch &b) {
+            return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+        });
+        m_patchLibraryCounts.insert(dirPath, found.size());
+        m_userLibraryPatches.append(found);
+    }
+}
+
+void Backend::requestAddPatchLibraryDir() {
+    if (!m_filePicker) {
+        setError(tr("File picker is not available."));
+        return;
+    }
+    m_filePicker->openFolder();
+}
+
+bool Backend::addPatchLibraryDir(const QString &dirPath) {
+    const QFileInfo fi(dirPath.trimmed());
+    if (!fi.exists() || !fi.isDir()) {
+        setError(tr("Patch library folder does not exist."));
+        return false;
+    }
+    const QString canonical = fi.canonicalFilePath().isEmpty() ? fi.absoluteFilePath() : fi.canonicalFilePath();
+    if (!m_patchLibraryDirs.contains(canonical)) {
+        m_patchLibraryDirs.append(canonical);
+        if (!saveSettings()) {
+            setError(tr("Could not save patch library settings."));
+            return false;
+        }
+        updatePatchLibraryWatchers();
+    }
+    scanPatchLibraries();
+    clearError();
+    emit patchLibrariesChanged();
+    return true;
+}
+
+bool Backend::removePatchLibraryDir(const QString &dirPath) {
+    const int idx = m_patchLibraryDirs.indexOf(dirPath);
+    if (idx < 0)
+        return false;
+    m_patchLibraryDirs.removeAt(idx);
+    saveSettings();
+    updatePatchLibraryWatchers();
+    scanPatchLibraries();
+    emit patchLibrariesChanged();
+    return true;
+}
+
+void Backend::refreshPatchLibraries() {
+    scanPatchLibraries();
+    emit patchLibrariesChanged();
 }
 
 void Backend::setPatchName(const QString &name) {

@@ -31,16 +31,32 @@ Rectangle {
             : Qt.lighter(theme.background, 1.15 + s * 0.06)
     }
 
+    function trDyn(s) {
+        if (!s)
+            return ""
+        if (typeof translator !== "undefined" && translator)
+            return translator.translateDynamic(s)
+        return s
+    }
+
     function filteredItems() {
+        // Read translator.language so dynamic plugin/module labels re-evaluate on live language switch.
+        const _lang = (typeof translator !== "undefined" && translator) ? translator.language : ""
         const q = searchInput.text.trim().toLowerCase()
         const order = ["midi", "clock", "sequencer", "quantizer", "source", "voice", "filter", "modulation", "effect", "utility", "output", "other"]
         const byCat = ({})
         for (let i = 0; i < catalog.length; ++i) {
             const m = catalog[i]
+            const tName = root.trDyn(m.name)
+            const tPlug = root.trDyn(m.pluginName || "")
             if (q !== ""
                 && m.name.toLowerCase().indexOf(q) === -1
+                && tName.toLowerCase().indexOf(q) === -1
                 && m.id.toLowerCase().indexOf(q) === -1
-                && m.category.toLowerCase().indexOf(q) === -1) {
+                && m.category.toLowerCase().indexOf(q) === -1
+                && (m.pluginId || "").toLowerCase().indexOf(q) === -1
+                && (m.pluginName || "").toLowerCase().indexOf(q) === -1
+                && tPlug.toLowerCase().indexOf(q) === -1) {
                 continue
             }
             if (!byCat[m.category])
@@ -53,8 +69,35 @@ Rectangle {
             if (!byCat[cat] || byCat[cat].length === 0)
                 continue
             rows.push({ kind: "header", title: cat.toUpperCase() })
-            for (let k = 0; k < byCat[cat].length; ++k)
-                rows.push({ kind: "module", data: byCat[cat][k] })
+            const catMods = byCat[cat]
+            const coreMods = []
+            const pluginOrder = []
+            const byPlugin = ({})
+            for (let k = 0; k < catMods.length; ++k) {
+                const mod = catMods[k]
+                const pid = mod.pluginId || "core"
+                if (pid === "core") {
+                    coreMods.push(mod)
+                } else {
+                    if (!byPlugin[pid]) {
+                        byPlugin[pid] = {
+                            pluginId: pid,
+                            pluginName: root.trDyn(mod.pluginName || pid),
+                            modules: []
+                        }
+                        pluginOrder.push(pid)
+                    }
+                    byPlugin[pid].modules.push(mod)
+                }
+            }
+            for (let k = 0; k < coreMods.length; ++k)
+                rows.push({ kind: "module", data: coreMods[k] })
+            for (let p = 0; p < pluginOrder.length; ++p) {
+                const grp = byPlugin[pluginOrder[p]]
+                rows.push({ kind: "subheader", title: grp.pluginName.toUpperCase(), pluginId: grp.pluginId })
+                for (let k = 0; k < grp.modules.length; ++k)
+                    rows.push({ kind: "module", data: grp.modules[k] })
+            }
         }
         return rows
     }
@@ -162,7 +205,7 @@ Rectangle {
             delegate: Item {
                 required property var modelData
                 width: ListView.view.width
-                height: modelData.kind === "header" ? 24 : 29
+                height: modelData.kind === "header" ? 24 : (modelData.kind === "subheader" ? 20 : 29)
 
                 // Category header
                 Rectangle {
@@ -191,6 +234,42 @@ Rectangle {
                     }
                 }
 
+                // Plugin sub-header inside a category section
+                Rectangle {
+                    anchors.fill: parent
+                    visible: modelData.kind === "subheader"
+                    color: Qt.alpha(theme.accent, theme.light ? 0.08 : 0.11)
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        spacing: 6
+
+                        Rectangle {
+                            Layout.preferredWidth: 5
+                            Layout.preferredHeight: 5
+                            radius: 2.5
+                            color: theme.accent
+                        }
+
+                        Label {
+                            text: modelData.kind === "subheader" ? modelData.title : ""
+                            font.family: "monospace"
+                            font.pixelSize: 8
+                            font.weight: Font.Bold
+                            font.letterSpacing: 0.9
+                            color: Qt.alpha(theme.foreground, 0.8)
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 1
+                            color: Qt.alpha(theme.accent, 0.28)
+                        }
+                    }
+                }
+
                 // Module button row
                 Rectangle {
                     anchors.fill: parent
@@ -214,7 +293,10 @@ Rectangle {
 
                         Label {
                             Layout.fillWidth: true
-                            text: modelData.kind === "module" ? modelData.data.name : ""
+                            text: {
+                                const _l = (typeof translator !== "undefined" && translator) ? translator.language : ""
+                                return modelData.kind === "module" ? root.trDyn(modelData.data.name) : ""
+                            }
                             font.family: "sans-serif"
                             font.pixelSize: 11
                             font.weight: Font.DemiBold

@@ -347,8 +347,14 @@ int PluginRegistry::loadPluginsFromDirectory(const QString &directoryPath, QStri
             lib->deleteLater();
             continue;
         }
+        PluginManifest resolved = *manifest;
+        if (resolved.translationDirectory.isEmpty() && !resolved.id.isEmpty()) {
+            const QString siblingI18n = dir.absoluteFilePath(resolved.id + QStringLiteral(".i18n"));
+            if (QDir(siblingI18n).exists())
+                resolved.translationDirectory = siblingI18n;
+        }
         QString regError;
-        if (!registerPlugin(*manifest, &regError)) {
+        if (!registerPlugin(resolved, &regError)) {
             if (errors)
                 errors->append(QStringLiteral("%1: %2").arg(fileName, regError));
             lib->unload();

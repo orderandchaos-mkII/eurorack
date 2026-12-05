@@ -2378,6 +2378,403 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void patchLibraryDirectoriesScanPersistAndLoad() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString settingsFile = tempDir.filePath(QStringLiteral("settings.json"));
+        const QString libDir = tempDir.filePath(QStringLiteral("My Patches"));
+        const QString nestedDir = libDir + QStringLiteral("/ambient");
+        QVERIFY(QDir().mkpath(nestedDir));
+
+        // Write a real Patch Schema v3 JSON patch, a Patch Script .js file, and an index.json (must be ignored).
+        {
+            Backend seed(nullptr, false);
+            seed.setPatchName(QStringLiteral("Library JSON Test"));
+            QVERIFY(seed.savePatchToFile(libDir + QStringLiteral("/alpha.json")));
+        }
+        {
+            QFile jsFile(nestedDir + QStringLiteral("/beta.js"));
+            QVERIFY(jsFile.open(QIODevice::WriteOnly));
+            jsFile.write("patch()\n"
+                         "  .module('vco', 'vco1')\n"
+                         "  .module('out', 'out1')\n"
+                         "  .connect('vco1.ramp', 'out1.L')\n");
+            jsFile.close();
+        }
+        {
+            QFile indexFile(libDir + QStringLiteral("/index.json"));
+            QVERIFY(indexFile.open(QIODevice::WriteOnly));
+            indexFile.write("{\"patches\": [\"alpha.json\"]}");
+            indexFile.close();
+        }
+
+        // First backend registers the directory via addPatchLibraryDir and persists atomically.
+        {
+            Backend backend(nullptr, false, nullptr, settingsFile);
+            const int baseFactoryCount = backend.factoryPatches().size();
+            QCOMPARE(backend.patchLibraryDirs().size(), 0);
+            QCOMPARE(backend.allPatches().size(), baseFactoryCount);
+
+            QVERIFY(!backend.addPatchLibraryDir(tempDir.filePath(QStringLiteral("missing-dir"))));
+            QVERIFY(backend.addPatchLibraryDir(libDir));
+            QCOMPARE(backend.patchLibraryDirs().size(), 1);
+            QCOMPARE(backend.patchLibraryDirs().first().toMap().value(QStringLiteral("patchCount")).toInt(), 2);
+            QCOMPARE(backend.allPatches().size(), baseFactoryCount + 2);
+            QVERIFY(QFileInfo::exists(settingsFile));
+
+            // Load both user patches directly from allPatches metadata.
+            bool loadedJson = false;
+            bool loadedJs = false;
+            for (const QVariant &v : backend.allPatches()) {
+                const QVariantMap item = v.toMap();
+                if (item.value(QStringLiteral("source")).toString() != QStringLiteral("library"))
+                    continue;
+                const QString fp = item.value(QStringLiteral("filePath")).toString();
+                if (fp.endsWith(QStringLiteral("alpha.json"))) {
+                    QVERIFY(backend.loadPatchFromFile(fp));
+                    loadedJson = true;
+                } else if (fp.endsWith(QStringLiteral("beta.js"))) {
+                    QVERIFY(backend.loadPatchFromFile(fp));
+                    QCOMPARE(backend.moduleCount(), 2);
+                    loadedJs = true;
+                }
+            }
+            QVERIFY(loadedJson);
+            QVERIFY(loadedJs);
+        }
+
+        // Second backend reloads settings.json automatically and removes the folder cleanly.
+        {
+            Backend reloaded(nullptr, false, nullptr, settingsFile);
+            QCOMPARE(reloaded.patchLibraryDirs().size(), 1);
+            const QString savedPath = reloaded.patchLibraryDirs().first().toMap().value(QStringLiteral("path")).toString();
+            QVERIFY(reloaded.removePatchLibraryDir(savedPath));
+            QCOMPARE(reloaded.patchLibraryDirs().size(), 0);
+            QCOMPARE(reloaded.allPatches().size(), reloaded.factoryPatches().size());
+        }
+    }
+
+    void orchestraExternalPluginLoadsAuditionsAndFitsProportionalHp() {
+        const QString pluginDir = QCoreApplication::applicationDirPath() + QStringLiteral("/plugins");
+        QVERIFY2(QDir(pluginDir).exists(), qPrintable(QStringLiteral("Missing built plugin dir: ") + pluginDir));
+
+        eurorack::PluginRegistry reg;
+        QString coreErr;
+        QVERIFY2(eurorack::registerCorePlugin(reg, &coreErr), qPrintable(coreErr));
+
+        QStringList loadErrors;
+        const int loaded = reg.loadPluginsFromDirectory(pluginDir, &loadErrors);
+        QVERIFY2(loadErrors.isEmpty(), qPrintable(loadErrors.join(QStringLiteral("; "))));
+        QCOMPARE(loaded, 1);
+        QVERIFY(reg.plugin(QStringLiteral("orchestra")) != nullptr);
+        QCOMPARE(reg.plugin(QStringLiteral("orchestra"))->version, QStringLiteral("1.0.0"));
+
+        const QStringList expectedIds = {
+            QStringLiteral("orch-strings"), QStringLiteral("orch-brass"), QStringLiteral("orch-winds"),
+            QStringLiteral("orch-timpani"), QStringLiteral("orch-harp"),  QStringLiteral("orch-choir"),
+            QStringLiteral("orch-hall"),
+        };
+        for (const QString &id : expectedIds) {
+            const eurorack::ModuleDefinition *def = reg.moduleDefinition(id);
+            QVERIFY2(def != nullptr, qPrintable(QStringLiteral("Missing Orchestra module: ") + id));
+            const QString expectedCat = (id == QStringLiteral("orch-hall")) ? QStringLiteral("effect") : QStringLiteral("voice");
+            QCOMPARE(def->category, expectedCat);
+            QCOMPARE(reg.pluginForModule(id), QStringLiteral("orchestra"));
+        }
+
+        // Verify external plugin translation catalog integrates live with Translator!
+        {
+            QTemporaryDir i18nDir;
+            QVERIFY(i18nDir.isValid());
+            const QString langFile = i18nDir.filePath(QStringLiteral("language"));
+            {
+                QFile f(langFile);
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("da\n");
+            }
+            Translator plugTr(langFile);
+            const eurorack::PluginManifest *orch = reg.plugin(QStringLiteral("orchestra"));
+            QVERIFY(orch != nullptr);
+            QVERIFY(!orch->translations.isEmpty());
+            plugTr.registerPluginCatalog(orch->id, orch->translations, orch->translationDirectory);
+            QCOMPARE(plugTr.translateDynamic(QStringLiteral("Orchestra")), QStringLiteral("Orkester"));
+            QCOMPARE(plugTr.translateDynamic(QStringLiteral("STRINGS")), QStringLiteral("STRYGERE"));
+            QCOMPARE(plugTr.translateDynamic(QStringLiteral("HALL")), QStringLiteral("KONCERTSAL"));
+            plugTr.unregisterPluginCatalog(orch->id);
+            QCOMPARE(plugTr.translateDynamic(QStringLiteral("STRINGS")), QStringLiteral("STRINGS"));
+        }
+
+        // Verify DSP invariants across 44.1 / 48 / 96 kHz for every Orchestra module.
+        auto measureRmsPeak = [](const float *buf, int n, double *peakOut) {
+            double sumSq = 0.0;
+            double peak = 0.0;
+            for (int i = 0; i < n; ++i) {
+                if (!std::isfinite(buf[i]))
+                    return -1.0;
+                const double a = std::abs(static_cast<double>(buf[i]));
+                peak = std::max(peak, a);
+                sumSq += a * a;
+            }
+            if (peakOut)
+                *peakOut = peak;
+            return std::sqrt(sumSq / std::max(1, n));
+        };
+
+        for (int sr : {44100, 48000, 96000}) {
+            constexpr int bs = 128;
+            // 1. STRINGS: silent idle, audible stereo on gate, stereo decorrelation, reset
+            {
+                auto mod = reg.moduleDefinition(QStringLiteral("orch-strings"))->createDsp(sr, bs);
+                mod->process();
+                double idlePeak = 0.0;
+                QVERIFY(measureRmsPeak(mod->outputBuffer(QStringLiteral("outL")), bs, &idlePeak) >= 0.0);
+                QCOMPARE(idlePeak, 0.0);
+
+                float *gate = mod->inputBuffer(QStringLiteral("gate"));
+                std::fill(gate, gate + bs, 10.0f);
+                double peakL = 0.0, peakR = 0.0, rmsL = 0.0, diff = 0.0;
+                for (int b = 0; b < 45; ++b) {
+                    mod->process();
+                    rmsL = measureRmsPeak(mod->outputBuffer(QStringLiteral("outL")), bs, &peakL);
+                    QVERIFY(rmsL >= 0.0 && peakL <= 5.01);
+                    QVERIFY(measureRmsPeak(mod->outputBuffer(QStringLiteral("outR")), bs, &peakR) >= 0.0 && peakR <= 5.01);
+                }
+                QVERIFY2(rmsL > 0.08, qPrintable(QStringLiteral("STRINGS too quiet: %1").arg(rmsL)));
+                const float *oL = mod->outputBuffer(QStringLiteral("outL"));
+                const float *oR = mod->outputBuffer(QStringLiteral("outR"));
+                for (int i = 0; i < bs; ++i)
+                    diff += std::abs(oL[i] - oR[i]);
+                QVERIFY(diff > 1e-3);
+                mod->reset();
+                mod->process();
+                QCOMPARE(mod->outputBuffer(QStringLiteral("outL"))[0], 0.0f);
+            }
+
+            // 2. BRASS: audible stereo bloom on gate, bounded ±5V
+            {
+                auto mod = reg.moduleDefinition(QStringLiteral("orch-brass"))->createDsp(sr, bs);
+                float *gate = mod->inputBuffer(QStringLiteral("gate"));
+                std::fill(gate, gate + bs, 10.0f);
+                double peak = 0.0, rms = 0.0;
+                for (int b = 0; b < 45; ++b) {
+                    mod->process();
+                    rms = measureRmsPeak(mod->outputBuffer(QStringLiteral("outL")), bs, &peak);
+                    QVERIFY(rms >= 0.0 && peak <= 5.01);
+                }
+                QVERIFY(rms > 0.08);
+            }
+
+            // 3. WINDS: all 3 bore modes (FLT/CLR/OBO) audible and bounded
+            for (double bore : {0.0, 1.0, 2.0}) {
+                auto mod = reg.moduleDefinition(QStringLiteral("orch-winds"))->createDsp(sr, bs);
+                mod->setParam(QStringLiteral("bore"), bore);
+                float *gate = mod->inputBuffer(QStringLiteral("gate"));
+                std::fill(gate, gate + bs, 10.0f);
+                double peak = 0.0, rms = 0.0;
+                for (int b = 0; b < 30; ++b) {
+                    mod->process();
+                    rms = measureRmsPeak(mod->outputBuffer(QStringLiteral("out")), bs, &peak);
+                    QVERIFY(rms >= 0.0 && peak <= 5.01);
+                }
+                QVERIFY(rms > 0.08);
+            }
+
+            // 4. TIMPANI: trigger strike rings, damp gate silences rapidly
+            {
+                auto mod = reg.moduleDefinition(QStringLiteral("orch-timpani"))->createDsp(sr, bs);
+                float *trig = mod->inputBuffer(QStringLiteral("trig"));
+                float *damp = mod->inputBuffer(QStringLiteral("damp"));
+                std::fill(trig, trig + bs, 10.0f);
+                mod->process();
+                std::fill(trig, trig + bs, 0.0f);
+                double ringPeak = 0.0;
+                for (int b = 0; b < 12; ++b) {
+                    mod->process();
+                    double p = 0.0;
+                    QVERIFY(measureRmsPeak(mod->outputBuffer(QStringLiteral("out")), bs, &p) >= 0.0 && p <= 5.01);
+                    ringPeak = std::max(ringPeak, p);
+                }
+                QVERIFY(ringPeak > 0.3);
+
+                std::fill(damp, damp + bs, 10.0f);
+                double dampedRms = 1.0;
+                const int dampBlocks = static_cast<int>((0.35 * sr) / bs);
+                for (int b = 0; b < dampBlocks; ++b) {
+                    mod->process();
+                    double p = 0.0;
+                    dampedRms = measureRmsPeak(mod->outputBuffer(QStringLiteral("out")), bs, &p);
+                    QVERIFY(dampedRms >= 0.0 && p <= 5.01);
+                }
+                QVERIFY(dampedRms < 0.05);
+            }
+
+            // 5. HARP: 4-voice polyphonic pluck rings in stereo
+            {
+                auto mod = reg.moduleDefinition(QStringLiteral("orch-harp"))->createDsp(sr, bs);
+                float *trig = mod->inputBuffer(QStringLiteral("trig"));
+                float *voct = mod->inputBuffer(QStringLiteral("vOct"));
+                double peak = 0.0;
+                for (int n = 0; n < 4; ++n) {
+                    std::fill(voct, voct + bs, static_cast<float>(n * 0.25));
+                    std::fill(trig, trig + bs, 10.0f);
+                    mod->process();
+                    std::fill(trig, trig + bs, 0.0f);
+                    for (int b = 0; b < 6; ++b) {
+                        mod->process();
+                        double p = 0.0;
+                        QVERIFY(measureRmsPeak(mod->outputBuffer(QStringLiteral("outL")), bs, &p) >= 0.0 && p <= 5.01);
+                        peak = std::max(peak, p);
+                    }
+                }
+                QVERIFY(peak > 0.15);
+            }
+
+            // 6. CHOIR: audible stereo vowel formants across SOP/BAS
+            for (double v : {0.0, 3.0}) {
+                auto mod = reg.moduleDefinition(QStringLiteral("orch-choir"))->createDsp(sr, bs);
+                mod->setParam(QStringLiteral("voice"), v);
+                mod->setParam(QStringLiteral("vowel"), v > 1.0 ? 0.85 : 0.15);
+                float *gate = mod->inputBuffer(QStringLiteral("gate"));
+                std::fill(gate, gate + bs, 10.0f);
+                double peak = 0.0, rms = 0.0;
+                const int choirBlocks = std::max(60, static_cast<int>((0.35 * sr) / bs));
+                for (int b = 0; b < choirBlocks; ++b) {
+                    mod->process();
+                    rms = measureRmsPeak(mod->outputBuffer(QStringLiteral("outL")), bs, &peak);
+                    QVERIFY(rms >= 0.0 && peak <= 5.01);
+                }
+                QVERIFY(rms > 0.05);
+            }
+
+            // 7. HALL: mono-in produces stereo wet tail, finite at decay=1.0, reset clears tail
+            {
+                auto mod = reg.moduleDefinition(QStringLiteral("orch-hall"))->createDsp(sr, bs);
+                mod->setParam(QStringLiteral("decay"), 1.0);
+                mod->setParam(QStringLiteral("mix"), 1.0);
+                float *inL = mod->inputBuffer(QStringLiteral("inL"));
+                std::fill(inL, inL + bs, 3.0f);
+                mod->process();
+                std::fill(inL, inL + bs, 0.0f);
+                double tailRmsL = 0.0, tailRmsR = 0.0, peak = 0.0;
+                for (int b = 0; b < 35; ++b) {
+                    mod->process();
+                    tailRmsL = measureRmsPeak(mod->outputBuffer(QStringLiteral("outL")), bs, &peak);
+                    QVERIFY(tailRmsL >= 0.0 && peak <= 5.01);
+                    tailRmsR = measureRmsPeak(mod->outputBuffer(QStringLiteral("outR")), bs, &peak);
+                    QVERIFY(tailRmsR >= 0.0 && peak <= 5.01);
+                }
+                QVERIFY(tailRmsL > 0.01 && tailRmsR > 0.01);
+                mod->reset();
+                mod->process();
+                QCOMPARE(mod->outputBuffer(QStringLiteral("outL"))[0], 0.0f);
+            }
+        }
+
+        // Verify live Backend plugin discovery, Patch Schema v3 dependency tracking, and full Orchestra audio render!
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        Backend backend(nullptr, true, nullptr, tempDir.filePath(QStringLiteral("settings.json")));
+        QVERIFY(backend.pluginRegistry().plugin(QStringLiteral("orchestra")) != nullptr);
+
+        backend.newRack();
+        const QString clk = backend.addModule(QStringLiteral("clk"), 1);
+        const QString str = backend.addModule(QStringLiteral("orch-strings"), 1);
+        const QString brs = backend.addModule(QStringLiteral("orch-brass"), 1);
+        const QString tmp = backend.addModule(QStringLiteral("orch-timpani"), 1);
+        const QString hrp = backend.addModule(QStringLiteral("orch-harp"), 1);
+        const QString mix = backend.addModule(QStringLiteral("mix"), 1);
+        const QString hall = backend.addModule(QStringLiteral("orch-hall"), 1);
+        const QString out = backend.addModule(QStringLiteral("out"), 1);
+        QVERIFY(!str.isEmpty() && !brs.isEmpty() && !tmp.isEmpty() && !hrp.isEmpty() && !hall.isEmpty());
+
+        QVERIFY(backend.connectCable(clk, QStringLiteral("clock"), str, QStringLiteral("gate")));
+        QVERIFY(backend.connectCable(clk, QStringLiteral("clock"), brs, QStringLiteral("gate")));
+        QVERIFY(backend.connectCable(clk, QStringLiteral("clock"), tmp, QStringLiteral("trig")));
+        QVERIFY(backend.connectCable(clk, QStringLiteral("clock"), hrp, QStringLiteral("trig")));
+        QVERIFY(backend.connectCable(str, QStringLiteral("outL"), mix, QStringLiteral("in1")));
+        QVERIFY(backend.connectCable(brs, QStringLiteral("outL"), mix, QStringLiteral("in2")));
+        QVERIFY(backend.connectCable(tmp, QStringLiteral("out"), mix, QStringLiteral("in3")));
+        QVERIFY(backend.connectCable(hrp, QStringLiteral("outL"), mix, QStringLiteral("in4")));
+        QVERIFY(backend.connectCable(mix, QStringLiteral("out"), hall, QStringLiteral("inL")));
+        QVERIFY(backend.connectCable(hall, QStringLiteral("outL"), out, QStringLiteral("L")));
+        QVERIFY(backend.connectCable(hall, QStringLiteral("outR"), out, QStringLiteral("R")));
+
+        // Patch Schema v3 must declare both core and orchestra plugins and round-trip cleanly.
+        const QByteArray json = backend.serializePatchJson();
+        const QJsonObject root = QJsonDocument::fromJson(json).object();
+        const QJsonObject stateObj = root.contains(QStringLiteral("state")) ? root.value(QStringLiteral("state")).toObject() : root;
+        const QJsonObject pluginsObj = stateObj.value(QStringLiteral("plugins")).toObject();
+        QCOMPARE(pluginsObj.value(QStringLiteral("core")).toInt(), 1);
+        QCOMPARE(pluginsObj.value(QStringLiteral("orchestra")).toInt(), 1);
+        QVERIFY(backend.loadPatchJson(json, QStringLiteral("Orchestra Ensemble")));
+
+        std::vector<float> stereo(48000 * 2, 0.0f);
+        backend.renderOfflineFrames(stereo.data(), 48000);
+        double orchPeak = 0.0;
+        for (float s : stereo) {
+            QVERIFY(std::isfinite(s));
+            orchPeak = std::max(orchPeak, std::abs(static_cast<double>(s)));
+        }
+        QVERIFY2(orchPeak > 0.05, qPrintable(QStringLiteral("Orchestra rack rendered silent: %1").arg(orchPeak)));
+
+        // Verify all 7 Orchestra panels fit strictly inside their proportional HP bounds in QML!
+        QTemporaryDir langDir;
+        QVERIFY(langDir.isValid());
+        Theme theme(langDir.path(), nullptr, QStringLiteral("/nonexistent/hyprctl"));
+        Translator translator(langDir.filePath(QStringLiteral("language")));
+        QCoreApplication::installTranslator(&translator);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [&](const QList<QQmlError> &errs) {
+            for (const QQmlError &e : errs)
+                warnings.append(e.toString());
+        });
+        engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
+        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+        window->resize(1440, 900);
+        QTest::qWait(80);
+
+        backend.newRack();
+        for (const QString &id : expectedIds)
+            QVERIFY(!backend.addModule(id, 1).isEmpty());
+        QTest::qWait(80);
+
+        QList<QQuickItem *> panels;
+        std::function<void(QQuickItem *)> collectPanels = [&](QQuickItem *n) {
+            if (!n) return;
+            if (n->objectName().startsWith(QStringLiteral("module-")))
+                panels.append(n);
+            for (QQuickItem *c : n->childItems())
+                collectPanels(c);
+        };
+        collectPanels(window->contentItem());
+        QCOMPARE(panels.size(), expectedIds.size());
+        for (QQuickItem *panel : panels) {
+            QList<QQuickItem *> jacks;
+            std::function<void(QQuickItem *)> collectJacks = [&](QQuickItem *n) {
+                if (!n) return;
+                if (n->objectName().startsWith(QStringLiteral("jack-")))
+                    jacks.append(n);
+                for (QQuickItem *c : n->childItems())
+                    collectJacks(c);
+            };
+            collectJacks(panel);
+            for (QQuickItem *j : jacks) {
+                const QPointF br = j->mapToItem(panel, QPointF(j->width(), j->height()));
+                QVERIFY2(br.x() <= panel->width() + 2.0 && br.y() <= panel->height() + 2.0,
+                         qPrintable(QStringLiteral("Cropped jack %1 in %2").arg(j->objectName(), panel->objectName())));
+            }
+        }
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 };
 
 QTEST_MAIN(EurorackTests)

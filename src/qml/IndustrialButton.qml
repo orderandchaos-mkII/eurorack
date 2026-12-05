@@ -10,7 +10,7 @@ Rectangle {
     property bool danger: false
     signal clicked()
 
-    implicitWidth: ibtnLabel.implicitWidth + 16
+    implicitWidth: ibtnLabel.implicitWidth + 14
     implicitHeight: 28
     radius: Math.min(4, theme.radius)
     color: {

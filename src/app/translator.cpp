@@ -18,8 +18,8 @@ Translator::Translator(const QString &languageFile, const QString &catalogDirect
     m_debounce.setInterval(80);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_debounce.start(); });
-    connect(&m_debounce, &QTimer::timeout, this, &Translator::reload);
-    reload();
+    connect(&m_debounce, &QTimer::timeout, this, [this] { reload(false); });
+    reload(true);
 }
 
 QString Translator::language() const {
@@ -113,7 +113,28 @@ QString Translator::translate(const char *, const char *sourceText, const char *
     return {};
 }
 
-void Translator::reload() {
+QString Translator::translateDynamic(const QString &sourceText) const {
+    if (sourceText.isEmpty())
+        return sourceText;
+    const QString translated = translate("Dynamic", sourceText.toUtf8().constData());
+    return translated.isEmpty() ? sourceText : translated;
+}
+
+void Translator::registerPluginCatalog(const QString &pluginId,
+                                       const QHash<QString, QHash<QString, QString>> &translations,
+                                       const QString &catalogDirectory) {
+    if (pluginId.isEmpty() || (translations.isEmpty() && catalogDirectory.isEmpty()))
+        return;
+    m_pluginCatalogs.insert(pluginId, {translations, catalogDirectory});
+    reload(true);
+}
+
+void Translator::unregisterPluginCatalog(const QString &pluginId) {
+    if (m_pluginCatalogs.remove(pluginId) > 0)
+        reload(true);
+}
+
+void Translator::reload(bool force) {
     const auto paths = m_watcher.files() + m_watcher.directories();
     if (!paths.isEmpty())
         m_watcher.removePaths(paths);
@@ -128,9 +149,9 @@ void Translator::reload() {
     if (QFileInfo::exists(m_languageFile))
         m_watcher.addPath(m_languageFile);
 
-    // Catalogs are compiled in, so only a different language needs a reload.
+    // Catalogs are compiled in, so only a different language (or plugin catalog change) needs a reload.
     const QString language = readLanguage(m_languageFile);
-    if (language == this->language())
+    if (!force && language == this->language())
         return;
 
     // English first (it carries the plural forms of counted strings), then
@@ -139,14 +160,51 @@ void Translator::reload() {
     QHash<QString, Entry> strings;
     QStringList codes{"en", language.section('-', 0, 0), language};
     codes.removeDuplicates();
-    for (const auto &code : codes) {
-        QFile catalog(m_catalogDirectory + "/" + code + ".json");
+    auto mergeCatalogFile = [&](const QString &filePath, const QString &code, bool overwriteExisting) {
+        QFile catalog(filePath);
         if (!catalog.open(QIODevice::ReadOnly))
-            continue;
+            return;
         const QJsonObject object = QJsonDocument::fromJson(catalog.readAll()).object();
-        for (auto it = object.begin(); it != object.end(); ++it)
+        for (auto it = object.begin(); it != object.end(); ++it) {
+            if (!overwriteExisting && strings.contains(it.key()))
+                continue;
             if ((it.value().isString() && !it.value().toString().isEmpty()) || it.value().isObject())
                 strings.insert(it.key(), {it.value(), code});
+        }
+    };
+
+    for (const auto &code : codes) {
+        mergeCatalogFile(m_catalogDirectory + "/" + code + ".json", code, true);
+    }
+
+    // Merge external plugin translation catalogs (inline + optional <pluginId>.i18n/<code>.json),
+    // preserving core app strings if a plugin collides with an existing app key.
+    for (auto pit = m_pluginCatalogs.constBegin(); pit != m_pluginCatalogs.constEnd(); ++pit) {
+        const PluginCatalogSource &src = pit.value();
+        QHash<QString, Entry> pluginStrings;
+        for (const auto &code : codes) {
+            const auto inlineIt = src.inlineTranslations.constFind(code);
+            if (inlineIt != src.inlineTranslations.constEnd()) {
+                for (auto sit = inlineIt.value().constBegin(); sit != inlineIt.value().constEnd(); ++sit) {
+                    if (!sit.value().isEmpty())
+                        pluginStrings.insert(sit.key(), {QJsonValue(sit.value()), code});
+                }
+            }
+            if (!src.catalogDirectory.isEmpty()) {
+                QFile catalog(src.catalogDirectory + "/" + code + ".json");
+                if (catalog.open(QIODevice::ReadOnly)) {
+                    const QJsonObject object = QJsonDocument::fromJson(catalog.readAll()).object();
+                    for (auto it = object.begin(); it != object.end(); ++it) {
+                        if ((it.value().isString() && !it.value().toString().isEmpty()) || it.value().isObject())
+                            pluginStrings.insert(it.key(), {it.value(), code});
+                    }
+                }
+            }
+        }
+        for (auto sit = pluginStrings.constBegin(); sit != pluginStrings.constEnd(); ++sit) {
+            if (!strings.contains(sit.key()))
+                strings.insert(sit.key(), sit.value());
+        }
     }
 
     {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QFileSystemWatcher>
 #include <QObject>
 #include <QTimer>
 #include <QVariantList>
@@ -39,6 +40,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY statusChanged)
     Q_PROPERTY(QVariantList factoryPatches READ factoryPatches CONSTANT)
+    Q_PROPERTY(QVariantList patchLibraryDirs READ patchLibraryDirs NOTIFY patchLibrariesChanged)
+    Q_PROPERTY(QVariantList allPatches READ allPatches NOTIFY patchLibrariesChanged)
     Q_PROPERTY(QString selectedModuleId READ selectedModuleId WRITE setSelectedModuleId NOTIFY selectionChanged)
     Q_PROPERTY(QStringList selectedModuleIds READ selectedModuleIds NOTIFY selectionChanged)
     Q_PROPERTY(int activePasteRow READ activePasteRow WRITE setActivePasteRow NOTIFY selectionChanged)
@@ -74,7 +77,7 @@ class Backend : public QObject {
 
 public:
     explicit Backend(FilePicker *filePicker = nullptr, bool loadUserPlugins = true,
-                     QObject *parent = nullptr);
+                     QObject *parent = nullptr, const QString &settingsPath = {});
     ~Backend() override;
 
     eurorack::PluginRegistry &pluginRegistry() { return m_registry; }
@@ -106,6 +109,8 @@ public:
     QString statusMessage() const { return m_statusMessage; }
     QString errorMessage() const { return m_errorMessage; }
     QVariantList factoryPatches() const;
+    QVariantList patchLibraryDirs() const;
+    QVariantList allPatches() const;
     QString selectedModuleId() const { return m_selectedModuleId; }
     void setSelectedModuleId(const QString &moduleId);
     QStringList selectedModuleIds() const { return m_selectedModuleIds; }
@@ -211,6 +216,10 @@ public:
     Q_INVOKABLE bool loadFactoryPatch(int index);
     Q_INVOKABLE void requestOpenPatch();
     Q_INVOKABLE void requestSavePatch();
+    Q_INVOKABLE void requestAddPatchLibraryDir();
+    Q_INVOKABLE bool addPatchLibraryDir(const QString &dirPath);
+    Q_INVOKABLE bool removePatchLibraryDir(const QString &dirPath);
+    Q_INVOKABLE void refreshPatchLibraries();
     Q_INVOKABLE bool loadPatchFromFile(const QString &path);
     Q_INVOKABLE bool savePatchToFile(const QString &path);
 
@@ -238,6 +247,7 @@ signals:
     void dirtyChanged();
     void historyChanged();
     void patchMetaChanged();
+    void patchLibrariesChanged();
     void statusChanged();
     void selectionChanged();
     void cablesDimmedChanged();
@@ -258,7 +268,22 @@ private:
         QString category = QStringLiteral("Starter");
     };
 
+    struct UserLibraryPatch {
+        QString name;
+        QString description;
+        QString category;
+        QString filePath;
+        QString libraryDir;
+        QString moduleTypes;
+        int moduleCount = 0;
+        int cableCount = 0;
+    };
+
     void initFactoryPatches();
+    void loadSettings();
+    bool saveSettings() const;
+    void scanPatchLibraries();
+    void updatePatchLibraryWatchers();
     bool parsePatchStateObject(const QJsonObject &root, eurorack::RackTopology *outTopology,
                                QString *errorOut) const;
     void pushHistorySnapshot();
@@ -282,6 +307,12 @@ private:
 
     eurorack::RackTopology m_topology;
     QList<FactoryPatch> m_factoryPatches;
+    QString m_settingsPath;
+    QStringList m_patchLibraryDirs;
+    QHash<QString, int> m_patchLibraryCounts;
+    QList<UserLibraryPatch> m_userLibraryPatches;
+    QFileSystemWatcher m_libraryWatcher;
+    QTimer m_libraryRefreshDebounce;
     QList<eurorack::RackTopology> m_history;
     int m_historyIndex = -1;
 

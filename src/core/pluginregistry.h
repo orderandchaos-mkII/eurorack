@@ -177,6 +177,12 @@ struct PluginManifest {
     int apiVersion = kPluginApiVersion;
     int patchVersion = 1;
     QList<ModuleDefinition> modules;
+    // Optional inline translation catalogs keyed by Omarchy language code (e.g. "da", "de", "pt-BR")
+    // mapping English source strings -> localized strings.
+    QHash<QString, QHash<QString, QString>> translations;
+    // Optional directory containing external <code>.json translation catalogs (auto-discovered
+    // from <pluginDir>/<pluginId>.i18n when loading shared-library plugins).
+    QString translationDirectory;
 };
 
 // External shared-library plugins export a C symbol returning a PluginManifest*:

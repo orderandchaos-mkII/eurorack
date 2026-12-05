@@ -14,9 +14,11 @@ public:
 
     virtual void openPatch() = 0;
     virtual void savePatch(const QUrl &suggestedUrl) = 0;
+    virtual void openFolder() {}
 
 signals:
     void openSelected(const QUrl &url);
     void saveSelected(const QUrl &url);
+    void folderSelected(const QUrl &url);
     void failed(const QString &message);
 };

@@ -118,7 +118,12 @@ ApplicationWindow {
     property real moduleDragGrabX: 0
     property real moduleDragGrabY: 0
 
-    onActiveChanged: backend.windowActive = active
+    function syncWindowActive() {
+        backend.windowActive = active && visible && visibility !== Window.Minimized
+    }
+    onActiveChanged: syncWindowActive()
+    onVisibleChanged: syncWindowActive()
+    onVisibilityChanged: syncWindowActive()
 
     onClosing: function(close) {
         if (backend.dirty && !forceQuit) {
@@ -672,7 +677,10 @@ ApplicationWindow {
 
                     // Inline patch name field
                     Rectangle {
-                        Layout.preferredWidth: 136
+                        Layout.minimumWidth: 96
+                        Layout.preferredWidth: 128
+                        Layout.maximumWidth: 180
+                        Layout.fillWidth: true
                         Layout.preferredHeight: 28
                         radius: Math.min(4, theme.radius)
                         color: patchNameInput.activeFocus ? theme.accent : theme.background
@@ -775,108 +783,7 @@ ApplicationWindow {
                         onClicked: backend.midiLearnActive = !backend.midiLearnActive
                     }
 
-                    Item { Layout.fillWidth: true }
-
-                    // Compact stereo master waveform + L/R meters
-                    Rectangle {
-                        Layout.preferredWidth: 112
-                        Layout.preferredHeight: 28
-                        radius: Math.min(4, theme.radius)
-                        color: theme.light ? "#151813" : "#070a07"
-                        border.width: 1.5
-                        border.color: Qt.alpha(theme.foreground, 0.55)
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.margins: 3
-                            spacing: 4
-
-                            Canvas {
-                                id: waveCanvas
-                                Layout.fillWidth: true
-                                Layout.fillHeight: true
-                                property var waveSamples: backend.masterWave
-                                property color lineColor: theme.accent
-                                property bool activeTrace: backend.playing
-                                onWaveSamplesChanged: requestPaint()
-                                onLineColorChanged: requestPaint()
-                                onActiveTraceChanged: requestPaint()
-                                onPaint: {
-                                    const ctx = getContext("2d")
-                                    ctx.clearRect(0, 0, width, height)
-                                    const midY = height * 0.5
-                                    ctx.strokeStyle = "rgba(184, 255, 155, 0.2)"
-                                    ctx.lineWidth = 1
-                                    ctx.beginPath()
-                                    ctx.moveTo(0, midY)
-                                    ctx.lineTo(width, midY)
-                                    ctx.stroke()
-
-                                    ctx.save()
-                                    ctx.globalAlpha = activeTrace ? 1.0 : 0.45
-                                    ctx.strokeStyle = "#b8ff9b"
-                                    ctx.lineWidth = 1.5
-                                    ctx.beginPath()
-                                    const count = waveSamples ? waveSamples.length : 0
-                                    if (count < 2) {
-                                        ctx.moveTo(0, midY)
-                                        ctx.lineTo(width, midY)
-                                    } else {
-                                        const amp = midY - 2
-                                        for (let i = 0; i < count; ++i) {
-                                            const x = (i / (count - 1)) * width
-                                            const s = Math.max(-1, Math.min(1, waveSamples[i]))
-                                            const y = midY - s * amp
-                                            if (i === 0)
-                                                ctx.moveTo(x, y)
-                                            else
-                                                ctx.lineTo(x, y)
-                                        }
-                                    }
-                                    ctx.stroke()
-                                    ctx.restore()
-                                }
-                            }
-
-                            Row {
-                                Layout.preferredWidth: 10
-                                Layout.fillHeight: true
-                                spacing: 2
-
-                                Rectangle {
-                                    width: 4
-                                    height: parent.height
-                                    color: "#222922"
-                                    Rectangle {
-                                        anchors.left: parent.left
-                                        anchors.right: parent.right
-                                        anchors.bottom: parent.bottom
-                                        height: Math.max(0, Math.min(parent.height, parent.height * backend.masterPeakL))
-                                        color: backend.masterPeakL > 0.9 ? theme.accent : "#b8ff9b"
-                                    }
-                                }
-
-                                Rectangle {
-                                    width: 4
-                                    height: parent.height
-                                    color: "#222922"
-                                    Rectangle {
-                                        anchors.left: parent.left
-                                        anchors.right: parent.right
-                                        anchors.bottom: parent.bottom
-                                        height: Math.max(0, Math.min(parent.height, parent.height * backend.masterPeakR))
-                                        color: backend.masterPeakR > 0.9 ? theme.accent : "#b8ff9b"
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        Layout.preferredWidth: 1
-                        Layout.preferredHeight: 22
-                        color: Qt.alpha(theme.foreground, 0.25)
-                    }
+                    Item { Layout.fillWidth: true; Layout.minimumWidth: 4 }
 
                     IndustrialButton {
                         id: codeToggleButton
@@ -1750,8 +1657,17 @@ ApplicationWindow {
         title: qsTr("Quick Add Module")
         Material.roundedScale: theme.radius
 
+        function trDyn(s) {
+            if (!s)
+                return ""
+            if (typeof translator !== "undefined" && translator)
+                return translator.translateDynamic(s)
+            return s
+        }
+
         property string query: ""
         property var filteredCatalog: {
+            const _lang = (typeof translator !== "undefined" && translator) ? translator.language : ""
             const q = query.trim().toLowerCase()
             const list = backend.catalog
             if (q === "")
@@ -1759,9 +1675,15 @@ ApplicationWindow {
             const out = []
             for (let i = 0; i < list.length; ++i) {
                 const m = list[i]
+                const tName = addDialog.trDyn(m.name)
+                const tPlug = addDialog.trDyn(m.pluginName || "")
                 if (m.name.toLowerCase().indexOf(q) !== -1
+                    || tName.toLowerCase().indexOf(q) !== -1
                     || m.id.toLowerCase().indexOf(q) !== -1
                     || m.category.toLowerCase().indexOf(q) !== -1
+                    || (m.pluginId || "").toLowerCase().indexOf(q) !== -1
+                    || (m.pluginName || "").toLowerCase().indexOf(q) !== -1
+                    || tPlug.toLowerCase().indexOf(q) !== -1
                     || (m.hp + "hp").indexOf(q) !== -1) {
                     out.push(m)
                 }
@@ -1908,7 +1830,10 @@ ApplicationWindow {
                         spacing: 10
 
                         Label {
-                            text: modelData.name
+                            text: {
+                                const _l = (typeof translator !== "undefined" && translator) ? translator.language : ""
+                                return addDialog.trDyn(modelData.name)
+                            }
                             font.family: "monospace"
                             font.pixelSize: 11
                             font.weight: Font.Black
@@ -1919,7 +1844,13 @@ ApplicationWindow {
 
                         Label {
                             Layout.fillWidth: true
-                            text: modelData.category.toUpperCase()
+                            text: {
+                                const _l = (typeof translator !== "undefined" && translator) ? translator.language : ""
+                                const base = modelData.category.toUpperCase()
+                                return (modelData.pluginId && modelData.pluginId !== "core")
+                                    ? base + " · " + addDialog.trDyn(modelData.pluginName || modelData.pluginId).toUpperCase()
+                                    : base
+                            }
                             font.family: "monospace"
                             font.pixelSize: 10
                             color: highlighted ? theme.accentForeground : (theme.colors.muted || theme.foreground)
@@ -1959,14 +1890,49 @@ ApplicationWindow {
         Overlay.modal: Rectangle { color: Qt.alpha(theme.background, 0.72) }
         modal: true
         focus: true
-        width: 540
+        width: 620
         title: qsTr("Patches")
         Material.roundedScale: theme.radius
 
         property string query: ""
+        // Scoped patch tabs keep user libraries completely separated from factory/test demos:
+        // "library" | "featured" | "demos" | "all"
+        property string activeTab: "featured"
+        property string selectedLibraryDir: ""
+
+        function isDemoPatch(p) {
+            if (p.source === "library")
+                return false
+            const cat = (p.category || "").toLowerCase()
+            const nm = (p.name || "").toLowerCase()
+            return cat === "module demo" || cat === "drums" || cat === "midi" || nm.indexOf("test -") === 0
+        }
+
+        property var scopedPatches: {
+            const list = backend.allPatches
+            const out = []
+            for (let i = 0; i < list.length; ++i) {
+                const p = list[i]
+                if (activeTab === "library") {
+                    if (p.source !== "library")
+                        continue
+                    if (selectedLibraryDir !== "" && p.libraryDir !== selectedLibraryDir)
+                        continue
+                } else if (activeTab === "featured") {
+                    if (p.source !== "factory" || isDemoPatch(p))
+                        continue
+                } else if (activeTab === "demos") {
+                    if (p.source !== "factory" || !isDemoPatch(p))
+                        continue
+                }
+                out.push(p)
+            }
+            return out
+        }
+
         property var filteredPatches: {
             const q = query.trim().toLowerCase()
-            const list = backend.factoryPatches
+            const list = scopedPatches
             if (q === "")
                 return list
             const out = []
@@ -1982,7 +1948,33 @@ ApplicationWindow {
             return out
         }
 
+        function countForTab(tabId) {
+            const list = backend.allPatches
+            let n = 0
+            for (let i = 0; i < list.length; ++i) {
+                const p = list[i]
+                if (tabId === "all") ++n
+                else if (tabId === "library" && p.source === "library") ++n
+                else if (tabId === "featured" && p.source === "factory" && !isDemoPatch(p)) ++n
+                else if (tabId === "demos" && p.source === "factory" && isDemoPatch(p)) ++n
+            }
+            return n
+        }
+
+        function activatePatchItem(item) {
+            if (!item)
+                return
+            if (item.source === "library")
+                backend.loadPatchFromFile(item.filePath)
+            else
+                backend.loadFactoryPatch(item.index)
+            patchDialog.close()
+        }
+
         onOpened: {
+            backend.refreshPatchLibraries()
+            selectedLibraryDir = ""
+            activeTab = backend.patchLibraryDirs.length > 0 ? "library" : "featured"
             query = ""
             patchSearchInput.text = ""
             patchList.currentIndex = 0
@@ -2014,7 +2006,7 @@ ApplicationWindow {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.right: parent.right
                 anchors.rightMargin: 16
-                text: qsTr("%1 / %2").arg(patchDialog.filteredPatches.length).arg(backend.factoryPatches.length)
+                text: qsTr("%1 / %2").arg(patchDialog.filteredPatches.length).arg(patchDialog.scopedPatches.length)
                 font.family: "monospace"
                 font.pixelSize: 10
                 color: Qt.alpha(theme.foreground, 0.55)
@@ -2033,6 +2025,32 @@ ApplicationWindow {
             spacing: 8
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
+
+            // Scoped source tabs keep user libraries strictly separate from featured patches and module demos
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 4
+
+                Repeater {
+                    model: [
+                        { id: "library", label: qsTr("My Libraries") },
+                        { id: "featured", label: qsTr("Featured") },
+                        { id: "demos", label: qsTr("Module Demos") },
+                        { id: "all", label: qsTr("All") }
+                    ]
+                    delegate: IndustrialButton {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        text: modelData.label + " (" + patchDialog.countForTab(modelData.id) + ")"
+                        active: patchDialog.activeTab === modelData.id
+                        onClicked: {
+                            patchDialog.activeTab = modelData.id
+                            patchDialog.selectedLibraryDir = ""
+                            patchList.currentIndex = 0
+                        }
+                    }
+                }
+            }
 
             Rectangle {
                 Layout.fillWidth: true
@@ -2068,16 +2086,12 @@ ApplicationWindow {
                             patchList.currentIndex = Math.max(0, patchList.currentIndex - 1)
                     }
                     Keys.onReturnPressed: {
-                        if (patchList.count > 0 && patchList.currentIndex >= 0 && patchList.currentIndex < patchDialog.filteredPatches.length) {
-                            backend.loadFactoryPatch(patchDialog.filteredPatches[patchList.currentIndex].index)
-                            patchDialog.close()
-                        }
+                        if (patchList.count > 0 && patchList.currentIndex >= 0 && patchList.currentIndex < patchDialog.filteredPatches.length)
+                            patchDialog.activatePatchItem(patchDialog.filteredPatches[patchList.currentIndex])
                     }
                     Keys.onEnterPressed: {
-                        if (patchList.count > 0 && patchList.currentIndex >= 0 && patchList.currentIndex < patchDialog.filteredPatches.length) {
-                            backend.loadFactoryPatch(patchDialog.filteredPatches[patchList.currentIndex].index)
-                            patchDialog.close()
-                        }
+                        if (patchList.count > 0 && patchList.currentIndex >= 0 && patchList.currentIndex < patchDialog.filteredPatches.length)
+                            patchDialog.activatePatchItem(patchDialog.filteredPatches[patchList.currentIndex])
                     }
                     Keys.onEscapePressed: patchDialog.close()
                 }
@@ -2097,10 +2111,104 @@ ApplicationWindow {
                 }
             }
 
+            Flow {
+                Layout.fillWidth: true
+                visible: patchDialog.activeTab === "library" && backend.patchLibraryDirs.length > 0
+                spacing: 6
+
+                Repeater {
+                    model: backend.patchLibraryDirs
+                    delegate: Rectangle {
+                        required property var modelData
+                        readonly property bool selected: patchDialog.selectedLibraryDir === modelData.path
+                        height: 24
+                        width: dirChipRow.implicitWidth + 14
+                        radius: Math.min(4, theme.radius)
+                        color: selected
+                            ? theme.accent
+                            : (theme.light ? Qt.darker(theme.background, 1.04) : Qt.lighter(theme.background, 1.1))
+                        border.width: 1
+                        border.color: selected ? theme.accent : Qt.alpha(theme.accent, 0.55)
+
+                        RowLayout {
+                            id: dirChipRow
+                            anchors.centerIn: parent
+                            spacing: 6
+
+                            Label {
+                                text: modelData.name + " (" + modelData.patchCount + ")"
+                                font.family: "monospace"
+                                font.pixelSize: 10
+                                font.bold: true
+                                color: selected ? theme.accentForeground : theme.foreground
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        patchDialog.selectedLibraryDir = selected ? "" : modelData.path
+                                        patchList.currentIndex = 0
+                                    }
+                                }
+                            }
+
+                            Label {
+                                text: "×"
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                                font.bold: true
+                                color: selected ? theme.accentForeground : Qt.alpha(theme.foreground, 0.65)
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -4
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (patchDialog.selectedLibraryDir === modelData.path)
+                                            patchDialog.selectedLibraryDir = ""
+                                        backend.removePatchLibraryDir(modelData.path)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 90
+                visible: patchDialog.activeTab === "library" && backend.patchLibraryDirs.length === 0
+                radius: Math.min(4, theme.radius)
+                color: theme.light ? Qt.darker(theme.background, 1.03) : Qt.lighter(theme.background, 1.05)
+                border.width: 1
+                border.color: Qt.alpha(theme.foreground, 0.22)
+
+                ColumnLayout {
+                    anchors.centerIn: parent
+                    spacing: 6
+                    Label {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: qsTr("No patch library folders added yet.")
+                        font.family: "monospace"
+                        font.pixelSize: 11
+                        font.bold: true
+                        color: theme.foreground
+                    }
+                    Label {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: qsTr("Click Add Folder below to index your .json and .js patches.")
+                        font.family: "monospace"
+                        font.pixelSize: 10
+                        color: Qt.alpha(theme.foreground, 0.65)
+                    }
+                }
+            }
+
             ListView {
                 id: patchList
+                visible: !(patchDialog.activeTab === "library" && backend.patchLibraryDirs.length === 0)
                 Layout.fillWidth: true
-                Layout.preferredHeight: 380
+                Layout.preferredHeight: 350
                 clip: true
                 spacing: 3
                 model: patchDialog.filteredPatches
@@ -2171,10 +2279,7 @@ ApplicationWindow {
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onEntered: patchList.currentIndex = index
-                        onClicked: {
-                            backend.loadFactoryPatch(modelData.index)
-                            patchDialog.close()
-                        }
+                        onClicked: patchDialog.activatePatchItem(modelData)
                     }
                 }
             }
@@ -2197,6 +2302,12 @@ ApplicationWindow {
                         patchDialog.close()
                         backend.requestSavePatch()
                     }
+                }
+
+                IndustrialButton {
+                    objectName: "addPatchLibraryButton"
+                    text: qsTr("Add Folder...")
+                    onClicked: backend.requestAddPatchLibraryDir()
                 }
 
                 Item { Layout.fillWidth: true }
