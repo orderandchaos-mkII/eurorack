@@ -11,6 +11,8 @@ void appendSourceModules(QList<ModuleDefinition> &out);
 void appendDrumModules(QList<ModuleDefinition> &out);
 void appendFilterModules(QList<ModuleDefinition> &out);
 void appendModulationModules(QList<ModuleDefinition> &out);
+void appendDynamicsModules(QList<ModuleDefinition> &out);
+void appendFxModules(QList<ModuleDefinition> &out);
 void appendUtilityModules(QList<ModuleDefinition> &out);
 
 } // namespace eurorack

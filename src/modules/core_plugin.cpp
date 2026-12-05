@@ -17,6 +17,8 @@ PluginManifest corePluginManifest() {
     appendDrumModules(manifest.modules);
     appendFilterModules(manifest.modules);
     appendModulationModules(manifest.modules);
+    appendDynamicsModules(manifest.modules);
+    appendFxModules(manifest.modules);
     appendMidiModules(manifest.modules);
     appendUtilityModules(manifest.modules);
 

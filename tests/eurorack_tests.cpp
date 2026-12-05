@@ -179,7 +179,7 @@ private slots:
         eurorack::PluginRegistry registry;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(registry, &err), qPrintable(err));
-        QCOMPARE(registry.allModuleIds().size(), 62);
+        QCOMPARE(registry.allModuleIds().size(), 79);
         QCOMPARE(registry.pluginForModule("vco"), QString("core"));
         QCOMPARE(registry.pluginForModule("midi-cv"), QString("core"));
 
@@ -906,7 +906,7 @@ private slots:
             "mix", "atten", "slew", "mult", "mutes", "sh", "logic",
             "pwm", "ring", "quant", "octo-send", "octo-receive"
         };
-        QCOMPARE(reg.allModuleDefinitions().size(), 62);
+        QCOMPARE(reg.allModuleDefinitions().size(), 79);
         for (const QString &id : wave1Ids) {
             const auto *def = reg.moduleDefinition(id);
             QVERIFY2(def != nullptr, qPrintable("Missing Wave 1 module: " + id));
@@ -1086,7 +1086,7 @@ private slots:
         eurorack::PluginRegistry reg;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
-        QCOMPARE(reg.allModuleDefinitions().size(), 62);
+        QCOMPARE(reg.allModuleDefinitions().size(), 79);
 
         const QStringList wave3Ids = {
             "div", "swing", "burst", "gate-delay", "cascade",
@@ -1159,7 +1159,7 @@ private slots:
         eurorack::PluginRegistry reg;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
-        QCOMPARE(reg.allModuleDefinitions().size(), 62);
+        QCOMPARE(reg.allModuleDefinitions().size(), 79);
 
         const QList<QPair<QString, QString>> drumTrigPorts = {
             {"kick", "trigger"}, {"bd9", "trig"}, {"snare", "trigger"}, {"snare-pro", "trig"},
@@ -1187,6 +1187,49 @@ private slots:
                 }
             }
             QVERIFY2(peak > 0.05, qPrintable("Drum voice stayed silent on trigger: " + pair.first));
+        }
+    }
+
+    void wave5EffectsAndDynamicsWork() {
+        eurorack::PluginRegistry reg;
+        QString err;
+        QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
+        QCOMPARE(reg.allModuleDefinitions().size(), 79);
+        // Third-party kaputt remains intentionally absent from core.
+        QVERIFY(reg.moduleDefinition("kaputt") == nullptr);
+
+        const QStringList wave5Ids = {
+            "fold", "sat", "warm", "crush", "strip", "tgate", "comp",
+            "dly", "tape", "chorus", "phaser", "flanger", "verb", "shimmer", "loop", "granulita", "vocoder"
+        };
+        for (const QString &id : wave5Ids) {
+            const auto *def = reg.moduleDefinition(id);
+            QVERIFY2(def != nullptr, qPrintable("Missing Wave 5 module: " + id));
+            auto dsp = def->createDsp(48000, eurorack::kBlockSize);
+            QVERIFY(dsp != nullptr);
+
+            // Feed a 440 Hz ±3V sine into audio inputs so effects process real signal.
+            for (const eurorack::PortDef &inPort : def->ui.inputs) {
+                if (inPort.signal == eurorack::SignalType::Audio) {
+                    float *buf = dsp->inputBuffer(inPort.port);
+                    for (int i = 0; i < eurorack::kBlockSize; ++i)
+                        buf[i] = static_cast<float>(3.0 * std::sin(eurorack::kTwoPi * 440.0 * i / 48000.0));
+                }
+            }
+            for (int b = 0; b < 6; ++b)
+                dsp->process();
+
+            double peak = 0.0;
+            for (const eurorack::PortDef &outPort : def->ui.outputs) {
+                const float *buf = dsp->outputBuffer(outPort.port);
+                QVERIFY(buf != nullptr);
+                for (int i = 0; i < eurorack::kBlockSize; ++i) {
+                    QVERIFY(std::isfinite(buf[i]));
+                    peak = std::max(peak, std::abs(static_cast<double>(buf[i])));
+                }
+            }
+            if (id != "loop") // LOOP outputs dry/wet when mix < 1 or after recording
+                QVERIFY2(peak > 0.01, qPrintable("Effect stayed silent: " + id));
         }
     }
 
