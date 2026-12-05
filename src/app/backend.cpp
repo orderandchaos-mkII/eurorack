@@ -323,6 +323,57 @@ void Backend::initFactoryPatches() {
                                  QStringLiteral("Blank rack with stereo output module"),
                                  topo});
     }
+
+    // 6. Studio Showcase: Euclid + Turing + Quant + Analog VCF + Shimmer + Scope + Spectrum + DB + Joystick
+    {
+        eurorack::RackTopology topo;
+        topo.modules = {
+            makePlacement(QStringLiteral("clk_1"), QStringLiteral("clk"), 1, 0,
+                          {{QStringLiteral("rate"), 0.34}}),
+            makePlacement(QStringLiteral("euclid_1"), QStringLiteral("euclid"), 1, 1,
+                          {{QStringLiteral("length"), 8.0}, {QStringLiteral("hits"), 5.0}}),
+            makePlacement(QStringLiteral("turing_1"), QStringLiteral("turing"), 1, 2,
+                          {{QStringLiteral("lock"), 0.85}, {QStringLiteral("scale"), 0.4}}),
+            makePlacement(QStringLiteral("quant_1"), QStringLiteral("quant"), 1, 3,
+                          {{QStringLiteral("scale"), 11.0}}),
+            makePlacement(QStringLiteral("vco_1"), QStringLiteral("vco"), 1, 4,
+                          {{QStringLiteral("coarse"), 0.36}}),
+            makePlacement(QStringLiteral("analog_vcf_1"), QStringLiteral("analog-vcf"), 1, 5,
+                          {{QStringLiteral("cutoff"), 0.48}, {QStringLiteral("resonance"), 0.45}, {QStringLiteral("mode"), 1.0}}),
+            makePlacement(QStringLiteral("lpg_1"), QStringLiteral("lpg"), 1, 6,
+                          {{QStringLiteral("damp"), 0.35}, {QStringLiteral("tone"), 0.72}}),
+            makePlacement(QStringLiteral("shimmer_1"), QStringLiteral("shimmer"), 1, 7,
+                          {{QStringLiteral("decay"), 0.65}, {QStringLiteral("shimmer"), 0.4}, {QStringLiteral("mix"), 0.38}}),
+            makePlacement(QStringLiteral("scope_1"), QStringLiteral("scope"), 2, 0, {}),
+            makePlacement(QStringLiteral("spectrum_1"), QStringLiteral("spectrum"), 2, 1, {}),
+            makePlacement(QStringLiteral("joystick_1"), QStringLiteral("joystick"), 2, 2,
+                          {{QStringLiteral("x"), 0.25}, {QStringLiteral("y"), 0.4}}),
+            makePlacement(QStringLiteral("db_1"), QStringLiteral("db"), 2, 3, {}),
+            makePlacement(QStringLiteral("out_1"), QStringLiteral("out"), 2, 4,
+                          {{QStringLiteral("volume"), 0.8}}),
+        };
+        topo.cables = {
+            makeCable(QStringLiteral("clk_1"), QStringLiteral("clock"), QStringLiteral("euclid_1"), QStringLiteral("clock")),
+            makeCable(QStringLiteral("clk_1"), QStringLiteral("clock"), QStringLiteral("turing_1"), QStringLiteral("clock")),
+            makeCable(QStringLiteral("turing_1"), QStringLiteral("cv"), QStringLiteral("quant_1"), QStringLiteral("cv")),
+            makeCable(QStringLiteral("quant_1"), QStringLiteral("cv"), QStringLiteral("vco_1"), QStringLiteral("vOct")),
+            makeCable(QStringLiteral("vco_1"), QStringLiteral("ramp"), QStringLiteral("analog_vcf_1"), QStringLiteral("inL")),
+            makeCable(QStringLiteral("joystick_1"), QStringLiteral("x"), QStringLiteral("analog_vcf_1"), QStringLiteral("cutoffCV")),
+            makeCable(QStringLiteral("analog_vcf_1"), QStringLiteral("outL"), QStringLiteral("lpg_1"), QStringLiteral("audio")),
+            makeCable(QStringLiteral("euclid_1"), QStringLiteral("trig"), QStringLiteral("lpg_1"), QStringLiteral("strike")),
+            makeCable(QStringLiteral("lpg_1"), QStringLiteral("out"), QStringLiteral("shimmer_1"), QStringLiteral("inL")),
+            makeCable(QStringLiteral("shimmer_1"), QStringLiteral("outL"), QStringLiteral("scope_1"), QStringLiteral("in1")),
+            makeCable(QStringLiteral("shimmer_1"), QStringLiteral("outR"), QStringLiteral("scope_1"), QStringLiteral("in2")),
+            makeCable(QStringLiteral("scope_1"), QStringLiteral("out1"), QStringLiteral("spectrum_1"), QStringLiteral("audio")),
+            makeCable(QStringLiteral("spectrum_1"), QStringLiteral("out"), QStringLiteral("db_1"), QStringLiteral("L")),
+            makeCable(QStringLiteral("scope_1"), QStringLiteral("out2"), QStringLiteral("db_1"), QStringLiteral("R")),
+            makeCable(QStringLiteral("db_1"), QStringLiteral("outL"), QStringLiteral("out_1"), QStringLiteral("L")),
+            makeCable(QStringLiteral("db_1"), QStringLiteral("outR"), QStringLiteral("out_1"), QStringLiteral("R")),
+        };
+        m_factoryPatches.append({QStringLiteral("Studio Showcase"),
+                                 QStringLiteral("Euclid + Turing + Quant + Analog VCF + LPG + Shimmer + Scope + Spectrum + Joystick + DB"),
+                                 topo});
+    }
 }
 
 QVariantList Backend::catalog() const {

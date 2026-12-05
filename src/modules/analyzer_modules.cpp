@@ -140,7 +140,9 @@ public:
     void process() override {
         const double timeKnob = clampVal(param(QStringLiteral("time")), 0.0, 1.0);
         const double gain1 = expMap(clampVal(param(QStringLiteral("gain1")), 0.0, 1.0), 0.2, 5.0);
+        const double gain2 = expMap(clampVal(param(QStringLiteral("gain2")), 0.0, 1.0), 0.2, 5.0);
         const double off1 = (clampVal(param(QStringLiteral("offset1")), 0.0, 1.0) - 0.5) * 2.0;
+        const double off2 = (clampVal(param(QStringLiteral("offset2")), 0.0, 1.0) - 0.5) * 2.0;
         const double trigLevel = (clampVal(param(QStringLiteral("trigger")), 0.0, 1.0) - 0.5) * 10.0;
 
         const float *in1 = m_inputs[QStringLiteral("in1")].data();
@@ -162,9 +164,10 @@ public:
             pk2 = std::max(pk2, std::abs(static_cast<double>(s2)));
         }
 
-        // Triggered 64-point trace capture for GUI panel display
-        const int stride = std::max(1, static_cast<int>(std::round(expMap(timeKnob, 1.0, 20.0))));
-        const int span = stride * kTraceSize;
+        // Triggered dual-channel trace (32 Ch1 + 32 Ch2 packed into 64 floats for Y-T, X-Y, and Split modes).
+        constexpr int kHalf = kTraceSize / 2;
+        const int stride = std::max(1, static_cast<int>(std::round(expMap(timeKnob, 1.0, 24.0))));
+        const int span = stride * kHalf;
         int start = (m_write - span - 256 + rLen * 2) % rLen;
         for (int s = 0; s < 256; ++s) {
             const int prevIdx = (start + s - 1 + rLen) % rLen;
@@ -175,10 +178,12 @@ public:
                 break;
             }
         }
-        for (int k = 0; k < kTraceSize; ++k) {
-            const float v = m_ring1[static_cast<size_t>((start + k * stride) % rLen)];
-            const float norm = static_cast<float>(clampVal((v / 5.0) * gain1 + off1, -1.0, 1.0));
-            m_trace[static_cast<size_t>(k)].store(norm, std::memory_order_relaxed);
+        for (int k = 0; k < kHalf; ++k) {
+            const size_t rIdx = static_cast<size_t>((start + k * stride) % rLen);
+            const float n1 = static_cast<float>(clampVal((m_ring1[rIdx] / 5.0) * gain1 + off1, -1.0, 1.0));
+            const float n2 = static_cast<float>(clampVal((m_ring2[rIdx] / 5.0) * gain2 + off2, -1.0, 1.0));
+            m_trace[static_cast<size_t>(k)].store(n1, std::memory_order_relaxed);
+            m_trace[static_cast<size_t>(kHalf + k)].store(n2, std::memory_order_relaxed);
         }
 
         m_leds[QStringLiteral("ch1")] = clampVal(pk1 / 5.0, 0.0, 1.0);

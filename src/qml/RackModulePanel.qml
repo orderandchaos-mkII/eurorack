@@ -310,10 +310,10 @@ Rectangle {
             }
         }
 
-        // Live Analyzer CRT display (SCOPE, SPECTRUM, SPECTRO, PLOT)
+        // Live Analyzer CRT display (SCOPE dual/XY, SPECTRUM bars, SPECTRO waterfall, PLOT)
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 80
+            Layout.preferredHeight: 68
             visible: panel.hasAnalyzerDisplay
             color: "#0e1211"
             border.width: 1
@@ -324,13 +324,20 @@ Rectangle {
                 anchors.fill: parent
                 anchors.margins: 2
                 property var traceRef: panel.moduleTrace
-                onTraceRefChanged: requestPaint()
+                property var spectroHistory: []
+                onTraceRefChanged: {
+                    if (panel.moduleData.type === "spectrogram" && traceRef && traceRef.length > 0) {
+                        const next = spectroHistory.slice(-27)
+                        next.push(traceRef.slice())
+                        spectroHistory = next
+                    }
+                    requestPaint()
+                }
                 onPaint: {
                     const ctx = getContext("2d")
                     const w = width
                     const h = height
                     ctx.clearRect(0, 0, w, h)
-                    // Subtle graticule grid
                     ctx.strokeStyle = Qt.alpha(theme.foreground, 0.16)
                     ctx.lineWidth = 1
                     ctx.beginPath()
@@ -342,13 +349,66 @@ Rectangle {
                     if (!tr || tr.length < 2)
                         return
 
-                    if (panel.moduleData.type === "spectrum" || panel.moduleData.type === "spectrogram") {
+                    if (panel.moduleData.type === "spectrogram") {
+                        const cols = spectroHistory.length
+                        if (cols === 0) return
+                        const colW = Math.max(2, w / 28)
+                        for (let c = 0; c < cols; ++c) {
+                            const bins = spectroHistory[c]
+                            const binH = h / Math.max(1, bins.length)
+                            for (let b = 0; b < bins.length; ++b) {
+                                const mag = Math.max(0.0, Math.min(1.0, bins[b]))
+                                if (mag < 0.04) continue
+                                ctx.fillStyle = Qt.alpha(theme.accent, 0.15 + mag * 0.85)
+                                ctx.fillRect(c * colW, h - (b + 1) * binH, colW, Math.ceil(binH))
+                            }
+                        }
+                    } else if (panel.moduleData.type === "spectrum") {
                         const barW = Math.max(2, w / tr.length - 1)
                         ctx.fillStyle = theme.accent
                         for (let i = 0; i < tr.length; ++i) {
                             const mag = Math.max(0.0, Math.min(1.0, tr[i]))
                             const bh = mag * (h - 2)
                             ctx.fillRect(i * (w / tr.length), h - bh, barW, bh)
+                        }
+                    } else if (panel.moduleData.type === "scope" && tr.length >= 64) {
+                        const half = 32
+                        const scopeMode = Math.round(panel.paramValue("mode", 0))
+                        if (scopeMode === 1) {
+                            ctx.strokeStyle = theme.accent
+                            ctx.lineWidth = 1.5
+                            ctx.beginPath()
+                            for (let i = 0; i < half; ++i) {
+                                const px = (0.5 + Math.max(-1.0, Math.min(1.0, tr[i])) * 0.45) * w
+                                const py = (0.5 - Math.max(-1.0, Math.min(1.0, tr[half + i])) * 0.45) * h
+                                if (i === 0) ctx.moveTo(px, py)
+                                else ctx.lineTo(px, py)
+                            }
+                            ctx.stroke()
+                        } else {
+                            const split = (scopeMode === 2)
+                            ctx.strokeStyle = theme.accent
+                            ctx.lineWidth = 1.5
+                            ctx.beginPath()
+                            for (let i = 0; i < half; ++i) {
+                                const px = (i / (half - 1)) * w
+                                const v1 = Math.max(-1.0, Math.min(1.0, tr[i]))
+                                const py = split ? (0.25 - v1 * 0.22) * h : (0.5 - v1 * 0.44) * h
+                                if (i === 0) ctx.moveTo(px, py)
+                                else ctx.lineTo(px, py)
+                            }
+                            ctx.stroke()
+                            ctx.strokeStyle = theme.colors.yellow || "#e9c46a"
+                            ctx.lineWidth = 1.2
+                            ctx.beginPath()
+                            for (let i = 0; i < half; ++i) {
+                                const px = (i / (half - 1)) * w
+                                const v2 = Math.max(-1.0, Math.min(1.0, tr[half + i]))
+                                const py = split ? (0.75 - v2 * 0.22) * h : (0.5 - v2 * 0.44) * h
+                                if (i === 0) ctx.moveTo(px, py)
+                                else ctx.lineTo(px, py)
+                            }
+                            ctx.stroke()
                         }
                     } else {
                         ctx.strokeStyle = theme.accent
@@ -360,6 +420,93 @@ Rectangle {
                             if (i === 0) ctx.moveTo(px, py)
                             else ctx.lineTo(px, py)
                         }
+                        ctx.stroke()
+                    }
+                }
+            }
+        }
+
+        // Interactive 4x16 clickable step grid for GATE SEQ
+        Column {
+            id: gateSeqGrid
+            Layout.alignment: Qt.AlignHCenter
+            spacing: 3
+            visible: panel.moduleData.type === "gate-seq"
+            property var cellState: [
+                [1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0],
+                [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
+                [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0],
+                [0,0,0,1, 0,0,0,0, 0,0,1,0, 0,0,1,0]
+            ]
+
+            Repeater {
+                model: panel.moduleData.type === "gate-seq" ? 4 : 0
+                delegate: Row {
+                    required property int index
+                    readonly property int trackIdx: index
+                    spacing: 2
+                    Label {
+                        width: 12
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: ["A", "B", "C", "D"][trackIdx]
+                        font.family: "monospace"
+                        font.pixelSize: 8
+                        font.weight: Font.Black
+                        color: theme.foreground
+                    }
+                    Repeater {
+                        model: 16
+                        delegate: Rectangle {
+                            required property int index
+                            readonly property int stepIdx: index
+                            readonly property bool active: !!(gateSeqGrid.cellState[trackIdx] && gateSeqGrid.cellState[trackIdx][stepIdx])
+                            width: 18
+                            height: 18
+                            color: active ? theme.accent : (stepIdx % 4 === 0 ? Qt.alpha(theme.foreground, 0.14) : theme.background)
+                            border.width: 1
+                            border.color: theme.foreground
+                            MouseArea {
+                                anchors.fill: parent
+                                preventStealing: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    const next = gateSeqGrid.cellState.map(r => r.slice())
+                                    const nv = next[trackIdx][stepIdx] ? 0 : 1
+                                    next[trackIdx][stepIdx] = nv
+                                    gateSeqGrid.cellState = next
+                                    backend.editGateVelocity(panel.moduleData.id, trackIdx, stepIdx, nv ? 10.0 : 0.0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Contour / Grid / Flat decorative panel art for Spacer module
+        Canvas {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: panel.moduleData.type === "spacer"
+            property int styleMode: Math.round(panel.paramValue("style", 0))
+            onStyleModeChanged: requestPaint()
+            onWidthChanged: requestPaint()
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.clearRect(0, 0, width, height)
+                ctx.strokeStyle = Qt.alpha(theme.foreground, 0.22)
+                ctx.lineWidth = 1
+                if (styleMode === 1) {
+                    for (let x = 8; x < width; x += 12) {
+                        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke()
+                    }
+                    for (let y = 8; y < height; y += 12) {
+                        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke()
+                    }
+                } else if (styleMode === 0) {
+                    for (let r = 10; r < Math.max(width, height); r += 14) {
+                        ctx.beginPath()
+                        ctx.arc(width * 0.5, height * 0.5, r, 0, Math.PI * 2)
                         ctx.stroke()
                     }
                 }
@@ -403,8 +550,8 @@ Rectangle {
         Rectangle {
             id: joyPad
             Layout.alignment: Qt.AlignHCenter
-            Layout.preferredWidth: 84
-            Layout.preferredHeight: 84
+            Layout.preferredWidth: 64
+            Layout.preferredHeight: 64
             visible: panel.moduleData.type === "joystick"
             color: theme.background
             border.width: 2
@@ -569,13 +716,16 @@ Rectangle {
 
             Grid {
                 Layout.alignment: Qt.AlignHCenter
-                columns: panel.moduleData.hp >= 10 && panel.moduleData.knobs.length >= 9
-                    ? 4
-                    : (panel.moduleData.hp >= 6 && panel.moduleData.knobs.length >= 6
-                        ? 3
-                        : (panel.moduleData.knobs.length >= 3 && panel.moduleData.hp >= 4 ? 2 : 1))
-                columnSpacing: 4
-                rowSpacing: panel.moduleData.staggeredSockets ? 2 : 3
+                columns: {
+                    const n = panel.moduleData.knobs.length
+                    if (n <= 1) return 1
+                    const maxFit = Math.max(1, Math.floor((panel.panelWidth - 8) / 36))
+                    if (panel.moduleData.hp >= 6)
+                        return Math.min(n, Math.max(2, maxFit))
+                    return n >= 3 && panel.moduleData.hp >= 4 ? 2 : 1
+                }
+                columnSpacing: 3
+                rowSpacing: panel.moduleData.staggeredSockets ? 2 : 2
                 horizontalItemAlignment: Grid.AlignHCenter
                 visible: panel.moduleData.knobs.length > 0
 
@@ -683,9 +833,13 @@ Rectangle {
             // Generic toggle and momentary action buttons
             Grid {
                 Layout.alignment: Qt.AlignHCenter
-                columns: panel.moduleData.buttons.length >= 4 && panel.moduleData.hp >= 6 ? 4 : Math.min(2, Math.max(1, panel.moduleData.buttons.length))
-                columnSpacing: 4
-                rowSpacing: 3
+                columns: panel.moduleData.buttons.length >= 5 && panel.moduleData.hp >= 10
+                    ? 5
+                    : (panel.moduleData.buttons.length >= 4 && panel.moduleData.hp >= 6
+                        ? 4
+                        : Math.min(2, Math.max(1, panel.moduleData.buttons.length)))
+                columnSpacing: 3
+                rowSpacing: 2
                 visible: panel.moduleData.type !== "seq" && panel.moduleData.buttons.length > 0
 
                 Repeater {
@@ -787,8 +941,8 @@ Rectangle {
                     Layout.bottomMargin: panel.moduleData.staggeredSockets && panel.moduleData.outputs.length >= 2 ? 8 : 0
                     columns: panel.moduleData.staggeredSockets
                         ? 2
-                        : (panel.moduleData.hp >= 6 && panel.moduleData.outputs.length >= 4
-                            ? 4
+                        : (panel.moduleData.hp >= 6
+                            ? Math.min(panel.moduleData.outputs.length, Math.max(2, Math.floor((panel.panelWidth - 8) / 28)))
                             : (panel.moduleData.hp >= 4 && panel.moduleData.outputs.length >= 3 && panel.moduleData.outputs.length !== 8
                                 ? 3
                                 : (panel.moduleData.outputs.length >= 2 ? 2 : 1)))
@@ -852,8 +1006,8 @@ Rectangle {
                     Layout.bottomMargin: panel.moduleData.staggeredSockets && panel.moduleData.inputs.length >= 2 ? 8 : 0
                     columns: panel.moduleData.staggeredSockets
                         ? 2
-                        : (panel.moduleData.hp >= 6 && panel.moduleData.inputs.length >= 4
-                            ? 4
+                        : (panel.moduleData.hp >= 6
+                            ? Math.min(panel.moduleData.inputs.length, Math.max(2, Math.floor((panel.panelWidth - 8) / 28)))
                             : (panel.moduleData.hp >= 4 && panel.moduleData.inputs.length === 3
                                 ? 3
                                 : (panel.moduleData.inputs.length >= 2 ? 2 : 1)))

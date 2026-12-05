@@ -378,42 +378,51 @@ private:
     double m_nextTarget = 0.0;
 };
 
-// 6. ENVF - Audio Envelope Follower (0..10V Env, -10..0V Inv, 0/10V Gate)
+// 6. ENVF - Audio Envelope Follower (Plankton Electronics ENVF contract)
 class EnvfModule : public CoreModuleBase {
 public:
     EnvfModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("envf"), ui, false, sr, bs) {}
 
     void process() override {
-        const double thresh = clampVal(param(QStringLiteral("threshold")), 0.0, 1.0) * 5.0;
-        const double gain = 0.5 + clampVal(param(QStringLiteral("gain")), 0.0, 1.0) * 4.5;
-        const double atkMs = expMap(param(QStringLiteral("attack")), 0.5, 100.0);
-        const double relMs = expMap(param(QStringLiteral("release")), 5.0, 1000.0);
-        const double atkCoeff = 1.0 - std::exp(-1000.0 / (m_sampleRate * atkMs));
-        const double relCoeff = 1.0 - std::exp(-1000.0 / (m_sampleRate * relMs));
+        const double thresholdV = clampVal(param(QStringLiteral("threshold")), 0.0, 1.0) * 5.0;
+        const double gain = clampVal(param(QStringLiteral("gain")), 0.0, 1.0);
+        const bool slow = param(QStringLiteral("slope")) >= 0.5;
+        const double atkMs = slow ? 10.0 : 1.0;
+        const double relMs = slow ? 100.0 : 10.0;
+        const double atkCoef = std::pow(0.01, 1.0 / (atkMs * m_sampleRate * 0.001));
+        const double relCoef = std::pow(0.01, 1.0 / (relMs * m_sampleRate * 0.001));
 
-        const float *in = m_inputs[QStringLiteral("in")].data();
+        const float *audio = m_inputs[QStringLiteral("audio")].data();
         float *envOut = m_outputs[QStringLiteral("env")].data();
         float *invOut = m_outputs[QStringLiteral("inv")].data();
-        float *gateOut = m_outputs[QStringLiteral("gate")].data();
 
+        bool thresholdExceeded = false;
         for (int i = 0; i < m_blockSize; ++i) {
-            const double rect = std::abs(finiteOr(in[i])) * gain;
-            const double coeff = rect > m_env ? atkCoeff : relCoeff;
-            m_env += coeff * (rect - m_env);
+            const double rectified = std::abs(finiteOr(audio[i]));
+            if (rectified >= thresholdV) {
+                thresholdExceeded = true;
+                if (rectified > m_env)
+                    m_env = atkCoef * (m_env - rectified) + rectified;
+                else
+                    m_env = relCoef * (m_env - rectified) + rectified;
+            } else {
+                m_env *= relCoef;
+            }
             if (m_env < 1e-12)
                 m_env = 0.0;
-            const double outV = clampVal(m_env, 0.0, 10.0);
-            envOut[i] = static_cast<float>(outV);
-            invOut[i] = static_cast<float>(-outV);
-            gateOut[i] = outV >= thresh ? 10.0f : 0.0f;
+            const double scaledEnv = clampVal(m_env * 2.0 * gain, 0.0, 10.0);
+            envOut[i] = static_cast<float>(scaledEnv);
+            invOut[i] = static_cast<float>(10.0 - scaledEnv);
         }
-        m_leds[QStringLiteral("active")] = clampVal(m_env / 10.0);
+        m_leds[QStringLiteral("active")] = thresholdExceeded ? 1.0 : 0.0;
     }
 
     void reset() override {
         resetBaseBuffers();
         m_env = 0.0;
+        auto &invBuf = m_outputs[QStringLiteral("inv")];
+        std::fill(invBuf.begin(), invBuf.end(), 10.0f);
     }
 
 private:
@@ -735,7 +744,7 @@ void appendModulationModules(QList<ModuleDefinition> &out) {
         ModuleDefinition def;
         def.id = QStringLiteral("quad-lfo");
         def.name = QStringLiteral("Quad LFO");
-        def.hp = 3;
+        def.hp = 4;
         def.colorToken = QStringLiteral("module-color-four");
         def.category = QStringLiteral("modulation");
         def.ui = ui;
@@ -803,18 +812,19 @@ void appendModulationModules(QList<ModuleDefinition> &out) {
         UiContract ui;
         ui.leds = {QStringLiteral("active")};
         ui.knobs = {
-            makeKnob(QStringLiteral("threshold"), QStringLiteral("Thresh"), 0.0, 1.0, 0.1, 0.0, true),
-            makeKnob(QStringLiteral("gain"), QStringLiteral("Gain"), 0.0, 1.0, 0.5, 0.0, true),
-            makeKnob(QStringLiteral("attack"), QStringLiteral("Atk"), 0.0, 1.0, 0.1, 0.0, true),
-            makeKnob(QStringLiteral("release"), QStringLiteral("Rel"), 0.0, 1.0, 0.3, 0.0, true),
+            makeKnob(QStringLiteral("threshold"), QStringLiteral("Thresh"), 0.0, 1.0, 0.1),
+            makeKnob(QStringLiteral("gain"), QStringLiteral("Gain"), 0.0, 1.0, 0.5),
+        };
+        ui.switches = {
+            makeSwitch(QStringLiteral("slope"), QStringLiteral("Slope"), 0.0, {0.0, 1.0},
+                       {QStringLiteral("Fast"), QStringLiteral("Slow")}),
         };
         ui.inputs = {
-            makePort(QStringLiteral("in"), QStringLiteral("In"), SignalType::Audio, true, -5.0, 5.0, 0.0),
+            makePort(QStringLiteral("audio"), QStringLiteral("In"), SignalType::Audio, true, -5.0, 5.0, 0.0),
         };
         ui.outputs = {
             makePort(QStringLiteral("env"), QStringLiteral("Env"), SignalType::Cv, false, 0.0, 10.0),
-            makePort(QStringLiteral("inv"), QStringLiteral("Inv"), SignalType::Cv, false, -10.0, 0.0),
-            makePort(QStringLiteral("gate"), QStringLiteral("Gate"), SignalType::Gate, false, 0.0, 10.0),
+            makePort(QStringLiteral("inv"), QStringLiteral("Inv"), SignalType::Cv, false, 0.0, 10.0),
         };
 
         ModuleDefinition def;
