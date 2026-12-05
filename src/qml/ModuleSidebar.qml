@@ -2,8 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Left 184px module sidebar with signature 18px accent stripe, live search filter,
-// and categorized module catalog (scales cleanly to 95+ modules).
+// Left 172px module sidebar with sleek Omarchy accent edge, live search filter,
+// and categorized 94-module catalog.
 Rectangle {
     id: root
 
@@ -59,44 +59,44 @@ Rectangle {
         return rows
     }
 
-    color: theme.background
+    color: theme.light ? Qt.darker(theme.background, 1.02) : Qt.lighter(theme.background, 1.04)
 
-    // Signature 18px vertical accent stripe on the left edge
+    // Sleek 4px vertical Omarchy accent bar on left edge
     Rectangle {
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        width: 18
+        width: 4
         color: theme.accent
     }
 
-    // 3px solid ink right border
+    // Crisp 1px right separator
     Rectangle {
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        width: 3
-        color: theme.foreground
+        width: 1
+        color: Qt.alpha(theme.foreground, 0.35)
     }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.leftMargin: 18
-        anchors.rightMargin: 3
+        anchors.leftMargin: 4
+        anchors.rightMargin: 1
         spacing: 0
 
-        // Compact search filter for 95-module navigation
+        // Search filter input
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 30
+            Layout.preferredHeight: 32
             color: theme.background
 
             TextInput {
                 id: searchInput
                 objectName: "sidebarSearchInput"
                 anchors.fill: parent
-                anchors.leftMargin: 8
-                anchors.rightMargin: 22
+                anchors.leftMargin: 10
+                anchors.rightMargin: 24
                 verticalAlignment: TextInput.AlignVCenter
                 font.family: "monospace"
                 font.pixelSize: 10
@@ -119,7 +119,7 @@ Rectangle {
 
             Label {
                 anchors.right: parent.right
-                anchors.rightMargin: 6
+                anchors.rightMargin: 8
                 anchors.verticalCenter: parent.verticalCenter
                 visible: searchInput.text !== ""
                 text: "×"
@@ -140,8 +140,8 @@ Rectangle {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                height: 2
-                color: theme.foreground
+                height: 1
+                color: Qt.alpha(theme.foreground, 0.35)
             }
         }
 
@@ -156,25 +156,24 @@ Rectangle {
             delegate: Item {
                 required property var modelData
                 width: ListView.view.width
-                height: modelData.kind === "header" ? 26 : 32
+                height: modelData.kind === "header" ? 24 : 29
 
                 // Category header
                 Rectangle {
                     anchors.fill: parent
                     visible: modelData.kind === "header"
-                    color: theme.background
+                    color: theme.light ? Qt.darker(theme.background, 1.04) : Qt.lighter(theme.background, 1.08)
 
                     Label {
                         anchors.left: parent.left
                         anchors.leftMargin: 10
-                        anchors.bottom: parent.bottom
-                        anchors.bottomMargin: 4
+                        anchors.verticalCenter: parent.verticalCenter
                         text: modelData.kind === "header" ? modelData.title : ""
                         font.family: "monospace"
-                        font.pixelSize: 10
+                        font.pixelSize: 9
                         font.weight: Font.Black
                         font.letterSpacing: 1.0
-                        color: theme.foreground
+                        color: theme.accent
                     }
 
                     Rectangle {
@@ -182,7 +181,7 @@ Rectangle {
                         anchors.right: parent.right
                         anchors.bottom: parent.bottom
                         height: 1
-                        color: theme.foreground
+                        color: Qt.alpha(theme.foreground, 0.18)
                     }
                 }
 
@@ -190,20 +189,21 @@ Rectangle {
                 Rectangle {
                     anchors.fill: parent
                     visible: modelData.kind === "module"
-                    color: sideMouse.containsMouse ? theme.accent : theme.background
+                    color: sideMouse.containsMouse ? theme.accent : "transparent"
 
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 10
                         anchors.rightMargin: 10
-                        spacing: 8
+                        spacing: 7
 
                         Rectangle {
-                            Layout.preferredWidth: 12
-                            Layout.preferredHeight: 12
+                            Layout.preferredWidth: 10
+                            Layout.preferredHeight: 10
+                            radius: Math.min(2, theme.radius)
                             color: modelData.kind === "module" ? root.swatchColor(modelData.data.colorToken) : "transparent"
-                            border.width: 2
-                            border.color: theme.foreground
+                            border.width: 1
+                            border.color: sideMouse.containsMouse ? theme.accentForeground : Qt.alpha(theme.foreground, 0.65)
                         }
 
                         Label {
@@ -211,7 +211,7 @@ Rectangle {
                             text: modelData.kind === "module" ? modelData.data.name : ""
                             font.family: "monospace"
                             font.pixelSize: 11
-                            font.weight: Font.Black
+                            font.weight: Font.Bold
                             color: sideMouse.containsMouse ? theme.accentForeground : theme.foreground
                             elide: Text.ElideRight
                         }
@@ -220,8 +220,8 @@ Rectangle {
                             text: modelData.kind === "module" ? (modelData.data.hp + "HP") : ""
                             font.family: "monospace"
                             font.pixelSize: 9
-                            font.weight: Font.Black
-                            color: sideMouse.containsMouse ? theme.accentForeground : theme.foreground
+                            font.weight: Font.Bold
+                            color: sideMouse.containsMouse ? theme.accentForeground : Qt.alpha(theme.foreground, 0.65)
                         }
                     }
 
@@ -230,7 +230,7 @@ Rectangle {
                         anchors.right: parent.right
                         anchors.bottom: parent.bottom
                         height: 1
-                        color: theme.foreground
+                        color: Qt.alpha(theme.foreground, 0.1)
                     }
 
                     MouseArea {

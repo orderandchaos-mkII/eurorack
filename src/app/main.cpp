@@ -9,6 +9,7 @@
 #include <QQmlEngine>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSurfaceFormat>
 #include <QTimer>
 #include <QUrl>
 
@@ -27,6 +28,10 @@ int main(int argc, char *argv[]) {
             return McpServer::runStdioBridge();
         }
     }
+
+    QSurfaceFormat surfaceFormat = QSurfaceFormat::defaultFormat();
+    surfaceFormat.setSamples(4);
+    QSurfaceFormat::setDefaultFormat(surfaceFormat);
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("eurorack");

@@ -179,6 +179,7 @@ public:
     Q_INVOKABLE bool disconnectCable(const QString &toModule, const QString &toPort);
     Q_INVOKABLE bool disconnectPort(const QString &moduleId, const QString &portId, bool isOutput);
     Q_INVOKABLE void clearCables();
+    Q_INVOKABLE void newRack();
 
     Q_INVOKABLE void refreshMidiPorts();
     Q_INVOKABLE bool connectMidiPort(const QString &portId);

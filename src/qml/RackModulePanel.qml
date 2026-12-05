@@ -18,7 +18,8 @@ Rectangle {
     property bool midiLearnActive: false
     property string midiLearnTarget: ""
     property var midiMappedParams: ({})
-    property int hpUnit: 24
+    property int hpUnit: 20
+    property int panelHeight: 380
     property bool isGhost: false
     property bool isPreview: false
 
@@ -42,20 +43,78 @@ Rectangle {
     signal jackRegistered(string key, Item jackItem)
     signal jackUnregistered(string key, Item jackItem)
 
-    // Matches eurorack-js HP widths cleanly scaled so 2HP..16HP panels stay crisp & flush
-    readonly property int panelWidth: moduleData.type === "spacer"
-        ? Math.max(hpUnit, Math.round(paramValue("hp", moduleData.hp)) * hpUnit)
-        : (moduleData.type === "seq"
-            ? Math.max(108, moduleData.hp * hpUnit)
-            : Math.max(52, moduleData.hp * hpUnit))
+    // True proportional Eurorack HP widths (1 HP = hpUnit, 3U height = panelHeight)
+    readonly property int effectiveHp: moduleData.type === "spacer"
+        ? Math.max(1, Math.round(paramValue("hp", moduleData.hp)))
+        : Math.max(2, moduleData.hp)
+    readonly property int panelWidth: effectiveHp * hpUnit
+    readonly property int innerWidth: Math.max(24, panelWidth - 6)
+
     readonly property bool hasAnalyzerDisplay: moduleData.type === "scope"
         || moduleData.type === "spectrum"
         || moduleData.type === "spectrogram"
         || moduleData.type === "plot"
 
+    // Adaptive density rules guaranteeing zero cropping or overflow across all 94 modules
+    readonly property bool compactKnobs: (effectiveHp <= 4 && moduleData.knobs.length >= 4)
+        || (effectiveHp === 3 && moduleData.knobs.length >= 3)
+        || (effectiveHp <= 6 && moduleData.knobs.length >= 7)
+        || moduleData.knobs.length >= 10
+        || (moduleData.type === "slice-sampler")
+    readonly property bool smallKnobs: compactKnobs || effectiveHp <= 3
+        || (effectiveHp === 4 && moduleData.knobs.length >= 3)
+        || moduleData.knobs.length >= 6
+    readonly property int knobStepWidth: compactKnobs ? 25 : (smallKnobs ? 29 : 38)
+    readonly property int knobColumns: {
+        const n = moduleData.knobs.length
+        if (n <= 1) return 1
+        if (moduleData.type === "matrix") return 4
+        const maxFit = Math.max(1, Math.floor((innerWidth + 2) / knobStepWidth))
+        return Math.min(n, maxFit)
+    }
+
+    readonly property bool compactSockets: (effectiveHp <= 4 && (moduleData.inputs.length >= 3 || moduleData.outputs.length >= 3))
+        || (effectiveHp <= 3 && (moduleData.inputs.length >= 2 || moduleData.outputs.length >= 2))
+        || (moduleData.inputs.length + moduleData.outputs.length >= 10)
+    readonly property int jackStepWidth: compactSockets ? 24 : 28
+    readonly property int outputColumns: {
+        const n = moduleData.outputs.length
+        if (n <= 1) return 1
+        const maxFit = Math.max(1, Math.floor((innerWidth + 2) / jackStepWidth))
+        return Math.min(n, maxFit)
+    }
+    readonly property int inputColumns: {
+        const n = moduleData.inputs.length
+        if (n <= 1) return 1
+        const maxFit = Math.max(1, Math.floor((innerWidth + 2) / jackStepWidth))
+        return Math.min(n, maxFit)
+    }
+
+    readonly property int switchColumns: {
+        const n = moduleData.switches.length
+        if (n <= 1) return 1
+        const maxFit = Math.max(1, Math.floor((innerWidth + 4) / 26))
+        return Math.min(n, maxFit)
+    }
+
+    readonly property int buttonItemWidth: {
+        const n = moduleData.buttons.length
+        if (effectiveHp <= 2) return Math.min(30, innerWidth - 2)
+        if (n >= 10 && effectiveHp >= 10) return 30
+        if (effectiveHp <= 4) return Math.min(32, Math.floor((innerWidth - 2) / Math.min(n, 2)))
+        return 34
+    }
+    readonly property int buttonColumns: {
+        const n = moduleData.buttons.length
+        if (n <= 1) return 1
+        const maxFit = Math.max(1, Math.floor((innerWidth + 2) / (buttonItemWidth + 2)))
+        return Math.min(n, maxFit)
+    }
+
     width: panelWidth
-    height: 364
+    height: panelHeight
     radius: 0
+    clip: true
     color: panelSurfaceColor()
     border.width: 0
 
@@ -79,14 +138,14 @@ Rectangle {
     function panelSurfaceColor() {
         const s = toneStep()
         if (theme.light)
-            return Qt.darker(theme.background, 1.0 + s * 0.022)
-        return Qt.lighter(theme.background, 1.06 + s * 0.045)
+            return Qt.darker(theme.background, 1.0 + s * 0.018)
+        return Qt.lighter(theme.background, 1.05 + s * 0.036)
     }
 
     function headerSurfaceColor() {
         if (theme.light)
-            return Qt.lighter(panelSurfaceColor(), 1.04)
-        return Qt.lighter(panelSurfaceColor(), 1.28)
+            return Qt.darker(panelSurfaceColor(), 1.05)
+        return Qt.lighter(panelSurfaceColor(), 1.22)
     }
 
     function ledLevel(ledId) {
@@ -195,26 +254,25 @@ Rectangle {
         }
     }
 
-    // Left 1px solid ink seam (panels sit flush side-by-side in eurorack-js)
+    // Crisp hairline panel seams (flush side-by-side in a hardware Eurorack skiff)
     Rectangle {
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: 1
-        color: theme.foreground
+        color: Qt.alpha(theme.foreground, 0.55)
+        z: 10
     }
-
-    // Right 1px subtle seam
     Rectangle {
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: 1
-        color: theme.foreground
-        opacity: 0.25
+        color: Qt.alpha(theme.foreground, 0.18)
+        z: 10
     }
 
-    // Top 18px printed header bar with bottom ink border
+    // Top 20px printed aluminum faceplate header bar
     Rectangle {
         id: headerStrip
         anchors.top: parent.top
@@ -228,35 +286,66 @@ Rectangle {
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             height: 1
-            color: theme.foreground
+            color: Qt.alpha(theme.foreground, 0.45)
+        }
+
+        // Subtle left & right Eurorack mounting screws on wider faceplates (>= 4HP)
+        Rectangle {
+            visible: panel.effectiveHp >= 4
+            width: 5
+            height: 5
+            radius: 2.5
+            anchors.left: parent.left
+            anchors.leftMargin: 4
+            anchors.verticalCenter: parent.verticalCenter
+            color: "transparent"
+            border.width: 1
+            border.color: Qt.alpha(theme.foreground, 0.35)
+        }
+        Rectangle {
+            visible: panel.effectiveHp >= 4 && !closeBadge.visible
+            width: 5
+            height: 5
+            radius: 2.5
+            anchors.right: parent.right
+            anchors.rightMargin: 4
+            anchors.verticalCenter: parent.verticalCenter
+            color: "transparent"
+            border.width: 1
+            border.color: Qt.alpha(theme.foreground, 0.35)
         }
 
         Label {
-            anchors.centerIn: parent
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.horizontalCenterOffset: (panel.effectiveHp <= 2 && closeBadge.visible) ? -5 : 0
+            width: Math.max(16, parent.width - (panel.effectiveHp >= 4 ? 24 : (closeBadge.visible ? 16 : 6)))
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
             text: panel.moduleData.name.toUpperCase()
             font.family: "monospace"
-            font.pixelSize: 9
+            font.pixelSize: panel.effectiveHp <= 2 ? 8 : 9
             font.weight: Font.Black
-            font.letterSpacing: 1.0
+            font.letterSpacing: panel.effectiveHp <= 2 ? 0.2 : 0.8
             color: theme.foreground
         }
 
-        // Hover / selected close badge (matches eurorack-js .remove-btn)
+        // Hover / selected close badge
         Rectangle {
-            width: 12
-            height: 12
-            radius: 6
+            id: closeBadge
+            width: panel.effectiveHp <= 2 ? 10 : 12
+            height: panel.effectiveHp <= 2 ? 10 : 12
+            radius: width * 0.5
             anchors.right: parent.right
-            anchors.rightMargin: 2
-            anchors.top: parent.top
-            anchors.topMargin: 2
+            anchors.rightMargin: panel.effectiveHp <= 2 ? 2 : 3
+            anchors.verticalCenter: parent.verticalCenter
             visible: !panel.isGhost && !panel.isPreview && (panel.selected || panelHoverArea.containsMouse || removeArea.containsMouse)
             color: theme.colors.red || "#c44"
 
             Label {
                 anchors.centerIn: parent
                 text: "×"
-                font.pixelSize: 9
+                font.pixelSize: panel.effectiveHp <= 2 ? 8 : 9
                 font.bold: true
                 color: "white"
             }
@@ -271,41 +360,67 @@ Rectangle {
         }
     }
 
-    // 3px accent selection ring / ghost outline over the whole panel (non-intercepting)
+    // 2px accent selection ring / ghost outline over the whole panel (non-intercepting)
     Rectangle {
         anchors.fill: parent
         z: 20
         color: panel.isGhost ? Qt.alpha(theme.accent, 0.14) : "transparent"
-        border.width: (panel.selected || panel.isGhost || panel.isPreview) ? 3 : 0
+        border.width: (panel.selected || panel.isGhost || panel.isPreview) ? 2 : 0
         border.color: theme.accent
     }
 
     ColumnLayout {
         anchors.fill: parent
         anchors.topMargin: 24
-        anchors.bottomMargin: 6
-        anchors.leftMargin: 4
-        anchors.rightMargin: 4
-        spacing: 4
+        anchors.bottomMargin: 5
+        anchors.leftMargin: 3
+        anchors.rightMargin: 3
+        spacing: 3
 
-        // LED strip (for non-SEQ, non-DB modules)
-        Flow {
-            Layout.fillWidth: true
+        // Centered LED indicator strip (for non-SEQ, non-DB modules)
+        Grid {
+            id: ledStrip
             Layout.alignment: Qt.AlignHCenter
-            spacing: 4
+            columns: {
+                const n = panel.moduleData.leds.length
+                if (n <= 1) return 1
+                const maxFit = Math.max(1, Math.floor((panel.innerWidth + 4) / 10))
+                return Math.min(n, maxFit)
+            }
+            columnSpacing: 4
+            rowSpacing: 3
+            horizontalItemAlignment: Grid.AlignHCenter
             visible: panel.moduleData.type !== "seq" && panel.moduleData.type !== "db" && panel.moduleData.leds.length > 0
 
             Repeater {
                 model: (panel.moduleData.type === "seq" || panel.moduleData.type === "db") ? [] : panel.moduleData.leds
-                delegate: Rectangle {
+                delegate: Item {
                     required property string modelData
                     readonly property real level: panel.ledLevel(modelData)
-                    width: 6
-                    height: 6
-                    radius: 3
-                    color: level > 0.08 ? theme.accent : theme.background
-                    border.width: 1
-                    border.color: theme.foreground
+                    readonly property bool lit: level > 0.08
+                    width: 8
+                    height: 8
+
+                    // Subtle halo when lit
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 10
+                        height: 10
+                        radius: 5
+                        visible: parent.lit
+                        color: Qt.alpha(theme.accent, 0.32 * parent.level)
+                    }
+
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 6
+                        height: 6
+                        radius: 3
+                        antialiasing: true
+                        color: parent.lit ? theme.accent : Qt.alpha(theme.background, 0.9)
+                        border.width: 1
+                        border.color: parent.lit ? theme.accent : Qt.alpha(theme.foreground, 0.75)
+                    }
                 }
             }
         }
@@ -315,14 +430,16 @@ Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 68
             visible: panel.hasAnalyzerDisplay
-            color: "#0e1211"
+            color: "#0b0f0e"
             border.width: 1
-            border.color: theme.foreground
+            border.color: Qt.alpha(theme.foreground, 0.65)
+            radius: Math.min(2, theme.radius)
 
             Canvas {
                 id: analyzerCanvas
                 anchors.fill: parent
                 anchors.margins: 2
+                antialiasing: true
                 property var traceRef: panel.moduleTrace
                 property var spectroHistory: []
                 onTraceRefChanged: {
@@ -426,7 +543,7 @@ Rectangle {
             }
         }
 
-        // Interactive 4x16 clickable step grid for GATE SEQ
+        // Interactive 4x16 clickable step grid for GATE SEQ (sized cleanly to fit true 16HP)
         Column {
             id: gateSeqGrid
             Layout.alignment: Qt.AlignHCenter
@@ -446,7 +563,7 @@ Rectangle {
                     readonly property int trackIdx: index
                     spacing: 2
                     Label {
-                        width: 12
+                        width: 11
                         anchors.verticalCenter: parent.verticalCenter
                         text: ["A", "B", "C", "D"][trackIdx]
                         font.family: "monospace"
@@ -460,11 +577,12 @@ Rectangle {
                             required property int index
                             readonly property int stepIdx: index
                             readonly property bool active: !!(gateSeqGrid.cellState[trackIdx] && gateSeqGrid.cellState[trackIdx][stepIdx])
-                            width: 18
-                            height: 18
+                            width: 16
+                            height: 16
+                            radius: Math.min(2, theme.radius)
                             color: active ? theme.accent : (stepIdx % 4 === 0 ? Qt.alpha(theme.foreground, 0.14) : theme.background)
                             border.width: 1
-                            border.color: theme.foreground
+                            border.color: Qt.alpha(theme.foreground, 0.7)
                             MouseArea {
                                 anchors.fill: parent
                                 preventStealing: true
@@ -488,6 +606,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             visible: panel.moduleData.type === "spacer"
+            antialiasing: true
             property int styleMode: Math.round(panel.paramValue("style", 0))
             onStyleModeChanged: requestPaint()
             onWidthChanged: requestPaint()
@@ -539,7 +658,7 @@ Rectangle {
                                 : (segIdx >= 10 ? (theme.colors.red || "#e55")
                                     : (segIdx >= 8 ? (theme.colors.yellow || "#e9c46a") : theme.accent))
                             border.width: 1
-                            border.color: theme.foreground
+                            border.color: Qt.alpha(theme.foreground, 0.7)
                         }
                     }
                 }
@@ -554,8 +673,9 @@ Rectangle {
             Layout.preferredHeight: 64
             visible: panel.moduleData.type === "joystick"
             color: theme.background
-            border.width: 2
-            border.color: theme.foreground
+            border.width: 1.5
+            border.color: Qt.alpha(theme.foreground, 0.8)
+            radius: Math.min(2, theme.radius)
 
             readonly property real joyX: panel.paramValue("x", 0.0)
             readonly property real joyY: panel.paramValue("y", 0.0)
@@ -566,7 +686,7 @@ Rectangle {
                 anchors.right: parent.right
                 height: 1
                 color: theme.foreground
-                opacity: 0.25
+                opacity: 0.22
             }
             Rectangle {
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -574,16 +694,17 @@ Rectangle {
                 anchors.bottom: parent.bottom
                 width: 1
                 color: theme.foreground
-                opacity: 0.25
+                opacity: 0.22
             }
             Rectangle {
                 width: 12
                 height: 12
                 radius: 6
+                antialiasing: true
                 x: Math.round(((joyPad.joyX + 1.0) * 0.5) * (joyPad.width - 12))
                 y: Math.round(((1.0 - (joyPad.joyY + 1.0) * 0.5)) * (joyPad.height - 12))
                 color: theme.accent
-                border.width: 2
+                border.width: 1.5
                 border.color: theme.foreground
             }
             MouseArea {
@@ -602,17 +723,17 @@ Rectangle {
             }
         }
 
-        // Exact 2x4 SEQ step grid matching eurorack-js (LED + knob + square gate toggle)
+        // Exact 2x4 SEQ step grid fitting cleanly inside true 4HP (80px)
         ColumnLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: 2
             visible: panel.moduleData.type === "seq"
 
             GridLayout {
                 Layout.alignment: Qt.AlignHCenter
                 columns: 2
-                columnSpacing: 8
-                rowSpacing: 3
+                columnSpacing: 6
+                rowSpacing: 2
 
                 Repeater {
                     model: panel.moduleData.type === "seq" ? 8 : 0
@@ -629,7 +750,7 @@ Rectangle {
                             objectName: "knob-" + panel.moduleData.id + "-" + stepKey
                             anchors.horizontalCenter: parent.horizontalCenter
                             label: stepNum.toString()
-                            small: true
+                            compact: true
                             minValue: 0.0
                             maxValue: 1.0
                             defaultValue: 0.0
@@ -650,23 +771,25 @@ Rectangle {
                                 width: 6
                                 height: 6
                                 radius: 3
+                                antialiasing: true
                                 anchors.verticalCenter: parent.verticalCenter
                                 color: stepActive ? theme.accent : theme.background
                                 border.width: 1
-                                border.color: theme.foreground
+                                border.color: stepActive ? theme.accent : Qt.alpha(theme.foreground, 0.75)
                             }
 
                             Rectangle {
                                 objectName: "button-" + panel.moduleData.id + "-" + gateKey
-                                width: 12
-                                height: 12
+                                width: 11
+                                height: 11
+                                radius: Math.min(2, theme.radius)
                                 color: gateOn ? theme.accent : theme.background
                                 border.width: 1
-                                border.color: theme.foreground
+                                border.color: Qt.alpha(theme.foreground, 0.8)
 
                                 MouseArea {
                                     anchors.fill: parent
-                                    anchors.margins: -4
+                                    anchors.margins: -3
                                     preventStealing: true
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: panel.paramEdited(panel.moduleData.id, gateKey, gateOn ? 0.0 : 1.0, true)
@@ -677,10 +800,10 @@ Rectangle {
                 }
             }
 
-            // Len, Rng, Dir small trimmers
+            // Len, Rng, Dir compact trimmers (3 * 24 + 2 = 74px fits true 4HP)
             Row {
                 Layout.alignment: Qt.AlignHCenter
-                spacing: 4
+                spacing: 1
 
                 Repeater {
                     model: panel.moduleData.type === "seq" ? panel.moduleData.knobs.slice(8) : []
@@ -688,7 +811,7 @@ Rectangle {
                         required property var modelData
                         objectName: "knob-" + panel.moduleData.id + "-" + modelData.param
                         label: modelData.label
-                        small: true
+                        compact: true
                         minValue: modelData.min
                         maxValue: modelData.max
                         defaultValue: modelData.defaultValue
@@ -710,22 +833,14 @@ Rectangle {
         ColumnLayout {
             Layout.fillWidth: true
             Layout.alignment: Qt.AlignHCenter
-            Layout.maximumWidth: Infinity
-            spacing: panel.moduleData.staggeredSockets ? 2 : 4
+            spacing: panel.compactKnobs ? 2 : 3
             visible: panel.moduleData.type !== "seq"
 
             Grid {
                 Layout.alignment: Qt.AlignHCenter
-                columns: {
-                    const n = panel.moduleData.knobs.length
-                    if (n <= 1) return 1
-                    const maxFit = Math.max(1, Math.floor((panel.panelWidth - 8) / 36))
-                    if (panel.moduleData.hp >= 6)
-                        return Math.min(n, Math.max(2, maxFit))
-                    return n >= 3 && panel.moduleData.hp >= 4 ? 2 : 1
-                }
-                columnSpacing: 3
-                rowSpacing: panel.moduleData.staggeredSockets ? 2 : 2
+                columns: panel.knobColumns
+                columnSpacing: panel.compactKnobs ? 1 : 2
+                rowSpacing: panel.compactKnobs ? 1 : 2
                 horizontalItemAlignment: Grid.AlignHCenter
                 visible: panel.moduleData.knobs.length > 0
 
@@ -736,7 +851,8 @@ Rectangle {
                         required property int index
                         objectName: "knob-" + panel.moduleData.id + "-" + modelData.param
                         label: modelData.label
-                        small: modelData.small || panel.moduleData.hp <= 2
+                        compact: panel.compactKnobs
+                        small: panel.smallKnobs || modelData.small
                         minValue: modelData.min
                         maxValue: modelData.max
                         defaultValue: modelData.defaultValue
@@ -746,9 +862,6 @@ Rectangle {
                         midiLearnMode: panel.midiLearnActive
                         midiLearning: panel.isMidiLearning(modelData.param)
                         midiMapped: panel.isMidiMapped(modelData.param)
-                        transform: Translate {
-                            y: (panel.moduleData.staggeredKnobs && (index % 2 === 1)) ? 14 : 0
-                        }
                         onValueEdited: function(v, c) { panel.paramEdited(panel.moduleData.id, modelData.param, v, c) }
                         onDragFinished: panel.paramDragFinished()
                         onLearnSelected: panel.midiLearnSelected(panel.moduleData.id, modelData.param)
@@ -756,10 +869,13 @@ Rectangle {
                 }
             }
 
-            // Hardware rocker switches matching eurorack-js (.switch)
-            Row {
+            // Hardware rocker switches (wrapped cleanly inside panel width)
+            Grid {
                 Layout.alignment: Qt.AlignHCenter
-                spacing: 6
+                columns: panel.switchColumns
+                columnSpacing: 4
+                rowSpacing: 2
+                horizontalItemAlignment: Grid.AlignHCenter
                 visible: panel.moduleData.switches.length > 0
 
                 Repeater {
@@ -781,33 +897,38 @@ Rectangle {
                         readonly property bool isOn: valIndex > 0
 
                         objectName: "switch-" + panel.moduleData.id + "-" + modelData.param
-                        implicitWidth: Math.max(24, swCol.implicitWidth)
+                        implicitWidth: Math.min(panel.innerWidth, Math.max(22, swCol.implicitWidth))
                         implicitHeight: swCol.implicitHeight
 
                         Column {
                             id: swCol
                             anchors.centerIn: parent
-                            spacing: 2
+                            spacing: 1
 
                             Rectangle {
-                                width: 14
-                                height: 22
+                                width: 12
+                                height: 20
+                                radius: Math.min(2, theme.radius)
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 color: swRoot.isOn ? theme.accent : theme.background
                                 border.width: 1
-                                border.color: theme.foreground
+                                border.color: Qt.alpha(theme.foreground, 0.85)
 
                                 Rectangle {
-                                    width: 10
-                                    height: 8
+                                    width: 8
+                                    height: 7
+                                    radius: 1
                                     x: 2
-                                    y: swRoot.vals.length <= 1 ? 2 : Math.round(2 + (swRoot.valIndex / (swRoot.vals.length - 1)) * 10)
+                                    y: swRoot.vals.length <= 1 ? 2 : Math.round(2 + (swRoot.valIndex / (swRoot.vals.length - 1)) * 9)
                                     color: swRoot.isOn ? theme.accentForeground : theme.foreground
                                 }
                             }
 
                             Label {
+                                width: Math.min(panel.innerWidth, 26)
                                 anchors.horizontalCenter: parent.horizontalCenter
+                                horizontalAlignment: Text.AlignHCenter
+                                elide: Text.ElideRight
                                 text: swRoot.modelData.label.toUpperCase()
                                 font.family: "monospace"
                                 font.pixelSize: 7
@@ -818,7 +939,7 @@ Rectangle {
 
                         MouseArea {
                             anchors.fill: parent
-                            anchors.margins: -4
+                            anchors.margins: -3
                             preventStealing: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
@@ -833,13 +954,10 @@ Rectangle {
             // Generic toggle and momentary action buttons
             Grid {
                 Layout.alignment: Qt.AlignHCenter
-                columns: panel.moduleData.buttons.length >= 5 && panel.moduleData.hp >= 10
-                    ? 5
-                    : (panel.moduleData.buttons.length >= 4 && panel.moduleData.hp >= 6
-                        ? 4
-                        : Math.min(2, Math.max(1, panel.moduleData.buttons.length)))
-                columnSpacing: 3
+                columns: panel.buttonColumns
+                columnSpacing: 2
                 rowSpacing: 2
+                horizontalItemAlignment: Grid.AlignHCenter
                 visible: panel.moduleData.type !== "seq" && panel.moduleData.buttons.length > 0
 
                 Repeater {
@@ -864,14 +982,18 @@ Rectangle {
                             ? modelData.positions[valIdx]
                             : modelData.label
                         objectName: "button-" + panel.moduleData.id + "-" + modelData.param
-                        width: modelData.small ? 36 : 30
-                        height: 16
+                        width: panel.buttonItemWidth
+                        height: 15
+                        radius: Math.min(2, theme.radius)
                         color: activeBtn ? theme.accent : theme.background
                         border.width: 1
-                        border.color: theme.foreground
+                        border.color: Qt.alpha(theme.foreground, 0.85)
 
                         Label {
                             anchors.centerIn: parent
+                            width: parent.width - 2
+                            horizontalAlignment: Text.AlignHCenter
+                            elide: Text.ElideRight
                             text: btnRect.displayLabel.toUpperCase()
                             font.family: "monospace"
                             font.pixelSize: 7
@@ -881,7 +1003,7 @@ Rectangle {
 
                         MouseArea {
                             anchors.fill: parent
-                            anchors.margins: -3
+                            anchors.margins: -2
                             preventStealing: true
                             cursorShape: Qt.PointingHandCursor
                             onPressed: {
@@ -910,7 +1032,7 @@ Rectangle {
 
         Item { Layout.fillHeight: true }
 
-        // Patchbay section matching eurorack-js (1px ink rule + OUT / IN groups)
+        // Patchbay section (clean hairline rules + mathematically fitted OUT / IN socket grids)
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 2
@@ -918,13 +1040,13 @@ Rectangle {
             // OUT section
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: 1
                 visible: panel.moduleData.outputs.length > 0
 
                 Rectangle {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 1
-                    color: theme.foreground
+                    color: Qt.alpha(theme.foreground, 0.35)
                 }
 
                 Label {
@@ -933,21 +1055,14 @@ Rectangle {
                     font.family: "monospace"
                     font.pixelSize: 7
                     font.weight: Font.Black
-                    color: theme.foreground
+                    color: Qt.alpha(theme.foreground, 0.78)
                 }
 
                 Grid {
                     Layout.alignment: Qt.AlignHCenter
-                    Layout.bottomMargin: panel.moduleData.staggeredSockets && panel.moduleData.outputs.length >= 2 ? 8 : 0
-                    columns: panel.moduleData.staggeredSockets
-                        ? 2
-                        : (panel.moduleData.hp >= 6
-                            ? Math.min(panel.moduleData.outputs.length, Math.max(2, Math.floor((panel.panelWidth - 8) / 28)))
-                            : (panel.moduleData.hp >= 4 && panel.moduleData.outputs.length >= 3 && panel.moduleData.outputs.length !== 8
-                                ? 3
-                                : (panel.moduleData.outputs.length >= 2 ? 2 : 1)))
-                    columnSpacing: 2
-                    rowSpacing: panel.moduleData.staggeredSockets ? 2 : 1
+                    columns: panel.outputColumns
+                    columnSpacing: panel.compactSockets ? 1 : 2
+                    rowSpacing: 1
                     horizontalItemAlignment: Grid.AlignHCenter
 
                     Repeater {
@@ -960,13 +1075,11 @@ Rectangle {
                             label: modelData.label
                             signalType: modelData.signal
                             isOutput: true
+                            compact: panel.compactSockets
                             connected: panel.isConnected(modelData.port, true)
                             activeSource: panel.isActiveSource(modelData.port, true)
                             compatibleTarget: panel.isCompatibleTarget(modelData.port, true)
                             dropTarget: panel.isDropTarget(modelData.port, true)
-                            transform: Translate {
-                                y: (panel.moduleData.staggeredSockets && (index % 2 === 1)) ? 10 : 0
-                            }
                             onClickedJack: function(m, p, o) { panel.clickedJack(m, p, o) }
                             onDragStarted: function(m, p, o, sh, ct, item, lx, ly) { panel.jackDragStarted(m, p, o, sh, ct, item, lx, ly) }
                             onDragMoved: function(item, lx, ly) { panel.jackDragMoved(item, lx, ly) }
@@ -983,13 +1096,13 @@ Rectangle {
             // IN section
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 2
+                spacing: 1
                 visible: panel.moduleData.inputs.length > 0
 
                 Rectangle {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 1
-                    color: theme.foreground
+                    color: Qt.alpha(theme.foreground, 0.35)
                 }
 
                 Label {
@@ -998,21 +1111,14 @@ Rectangle {
                     font.family: "monospace"
                     font.pixelSize: 7
                     font.weight: Font.Black
-                    color: theme.foreground
+                    color: Qt.alpha(theme.foreground, 0.78)
                 }
 
                 Grid {
                     Layout.alignment: Qt.AlignHCenter
-                    Layout.bottomMargin: panel.moduleData.staggeredSockets && panel.moduleData.inputs.length >= 2 ? 8 : 0
-                    columns: panel.moduleData.staggeredSockets
-                        ? 2
-                        : (panel.moduleData.hp >= 6
-                            ? Math.min(panel.moduleData.inputs.length, Math.max(2, Math.floor((panel.panelWidth - 8) / 28)))
-                            : (panel.moduleData.hp >= 4 && panel.moduleData.inputs.length === 3
-                                ? 3
-                                : (panel.moduleData.inputs.length >= 2 ? 2 : 1)))
-                    columnSpacing: 2
-                    rowSpacing: panel.moduleData.staggeredSockets ? 2 : 1
+                    columns: panel.inputColumns
+                    columnSpacing: panel.compactSockets ? 1 : 2
+                    rowSpacing: 1
                     horizontalItemAlignment: Grid.AlignHCenter
 
                     Repeater {
@@ -1025,13 +1131,11 @@ Rectangle {
                             label: modelData.label
                             signalType: modelData.signal
                             isOutput: false
+                            compact: panel.compactSockets
                             connected: panel.isConnected(modelData.port, false)
                             activeSource: panel.isActiveSource(modelData.port, false)
                             compatibleTarget: panel.isCompatibleTarget(modelData.port, false)
                             dropTarget: panel.isDropTarget(modelData.port, false)
-                            transform: Translate {
-                                y: (panel.moduleData.staggeredSockets && (index % 2 === 1)) ? 10 : 0
-                            }
                             onClickedJack: function(m, p, o) { panel.clickedJack(m, p, o) }
                             onDragStarted: function(m, p, o, sh, ct, item, lx, ly) { panel.jackDragStarted(m, p, o, sh, ct, item, lx, ly) }
                             onDragMoved: function(item, lx, ly) { panel.jackDragMoved(item, lx, ly) }

@@ -2,6 +2,8 @@ import QtQuick
 
 Canvas {
     id: canvas
+    antialiasing: true
+    smooth: true
 
     property var cables: []
     property var jackItems: ({})
@@ -54,31 +56,41 @@ Canvas {
     }
 
     function drawCatenary(ctx, x1, y1, x2, y2, color, isPreview) {
-        const sag = Math.min(100.0, Math.abs(x2 - x1) * 0.3 + 30.0)
+        const sag = Math.min(96.0, Math.abs(x2 - x1) * 0.28 + 28.0)
         const cp1y = y1 + sag
         const cp2y = y2 + sag
 
         ctx.save()
         ctx.lineCap = "round"
 
+        if (!isPreview) {
+            // Subtle drop shadow for hardware depth
+            ctx.beginPath()
+            ctx.moveTo(x1, y1 + 2)
+            ctx.bezierCurveTo(x1, cp1y + 3, x2, cp2y + 3, x2, y2 + 2)
+            ctx.strokeStyle = "rgba(0, 0, 0, 0.28)"
+            ctx.lineWidth = 5.5
+            ctx.stroke()
+        }
+
         ctx.beginPath()
         ctx.moveTo(x1, y1)
         ctx.bezierCurveTo(x1, cp1y, x2, cp2y, x2, y2)
         if (isPreview)
-            ctx.setLineDash([8, 4])
+            ctx.setLineDash([7, 4])
         ctx.strokeStyle = color
-        ctx.lineWidth = isPreview ? 3.5 : 4.5
+        ctx.lineWidth = isPreview ? 3.2 : 4.2
         ctx.stroke()
         ctx.setLineDash([])
 
-        // Subtle plug collars at the jack ends
+        // Subtle plug collars at jack ends
         ctx.fillStyle = color
         ctx.beginPath()
-        ctx.arc(x1, y1, 4.0, 0, Math.PI * 2)
+        ctx.arc(x1, y1, 3.8, 0, Math.PI * 2)
         ctx.fill()
         if (!isPreview) {
             ctx.beginPath()
-            ctx.arc(x2, y2, 4.0, 0, Math.PI * 2)
+            ctx.arc(x2, y2, 3.8, 0, Math.PI * 2)
             ctx.fill()
         }
         ctx.restore()
@@ -88,7 +100,7 @@ Canvas {
         const ctx = getContext("2d")
         ctx.clearRect(0, 0, width, height)
 
-        const baseAlpha = (dimmed || pendingKey !== "") ? 0.25 : 0.94
+        const baseAlpha = (dimmed || pendingKey !== "") ? 0.22 : 0.92
         ctx.save()
         ctx.globalAlpha = baseAlpha
         for (let i = 0; i < cables.length; ++i) {

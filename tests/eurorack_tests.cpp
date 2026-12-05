@@ -1835,6 +1835,127 @@ private slots:
             QVERIFY2(gPk > 0.05, "GRANULITA 32-grain + Freeverb must produce granular cloud");
         }
     }
+
+    void allModulesFitWithinProportionalHpBounds() {
+        QTemporaryDir empty;
+        Theme theme(empty.path(), nullptr, QStringLiteral("/nonexistent/hyprctl"));
+        Backend backend(nullptr, false);
+
+        Translator translator(empty.path(), QStringLiteral("en"));
+        QCoreApplication::installTranslator(&translator);
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QStringList warnings;
+        connect(&engine, &QQmlApplicationEngine::warnings, this, [&](const QList<QQmlError> &errs) {
+            for (const QQmlError &e : errs)
+                warnings << e.toString();
+        });
+        engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+        window->resize(1440, 900);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        // 1. Verify Quick Add dialog opens on 'A' and closes on Escape.
+        auto *addDialog = window->findChild<QObject *>(QStringLiteral("addDialog"));
+        QVERIFY(addDialog);
+        QTest::keyClick(window, 'a');
+        QTRY_VERIFY(addDialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!addDialog->property("visible").toBool());
+
+        // 2. Verify New Rack clears the rack cleanly.
+        backend.newRack();
+        QCOMPARE(backend.moduleCount(), 0);
+        QCOMPARE(backend.cableCount(), 0);
+        QCOMPARE(backend.rowCount(), 2);
+        QCOMPARE(backend.patchName(), QStringLiteral("Untitled"));
+        QVERIFY(!backend.dirty());
+
+        // 3. Audit EVERY registered module's rendered RackModulePanel geometry:
+        //    - True proportional HP width == hp * 20
+        //    - Every jack, knob, switch, and button fits strictly within [0, panelW] x [20, 380]
+        const QVariantList catalog = backend.catalog();
+        QVERIFY(catalog.size() >= 90);
+
+        QStringList violations;
+        int checkedControls = 0;
+        std::function<void(QQuickItem *, QQuickItem *, const QString &, double, double)> checkControls;
+        checkControls = [&](QQuickItem *node, QQuickItem *panel, const QString &modType, double pw, double ph) {
+            if (!node || !node->isVisible())
+                return;
+            const QString nm = node->objectName();
+            if (nm.startsWith(QLatin1String("jack-"))
+                || nm.startsWith(QLatin1String("knob-"))
+                || nm.startsWith(QLatin1String("switch-"))
+                || nm.startsWith(QLatin1String("button-"))) {
+                ++checkedControls;
+                const QPointF tl = node->mapToItem(panel, QPointF(0, 0));
+                const QPointF br = node->mapToItem(panel, QPointF(node->width(), node->height()));
+                if (tl.x() < -1.5 || br.x() > pw + 1.5 || tl.y() < 18.0 || br.y() > ph + 1.5) {
+                    violations << QStringLiteral("%1 (%2): x=[%3..%4] (pw=%5) y=[%6..%7] (ph=%8)")
+                                      .arg(modType, nm)
+                                      .arg(tl.x(), 0, 'f', 1)
+                                      .arg(br.x(), 0, 'f', 1)
+                                      .arg(pw, 0, 'f', 0)
+                                      .arg(tl.y(), 0, 'f', 1)
+                                      .arg(br.y(), 0, 'f', 1)
+                                      .arg(ph, 0, 'f', 0);
+                }
+                return;
+            }
+            for (QQuickItem *c : node->childItems())
+                checkControls(c, panel, modType, pw, ph);
+        };
+
+        int idx = 0;
+        while (idx < catalog.size()) {
+            backend.newRack();
+            int usedHp = 0;
+            QList<QPair<QString, int>> batch;
+            while (idx < catalog.size()) {
+                const QVariantMap entry = catalog.at(idx).toMap();
+                const QString type = entry.value(QStringLiteral("id")).toString();
+                const int hp = entry.value(QStringLiteral("hp")).toInt();
+                if (!batch.isEmpty() && usedHp + hp > 84)
+                    break;
+                const QString modId = backend.addModule(type, 1);
+                QVERIFY2(!modId.isEmpty(), qPrintable(QStringLiteral("Failed to add %1: %2").arg(type, backend.errorMessage())));
+                batch.append({modId + QLatin1Char('|') + type, hp});
+                usedHp += hp;
+                ++idx;
+            }
+            QTest::qWait(40);
+            for (const auto &pair : batch) {
+                const QStringList parts = pair.first.split(QLatin1Char('|'));
+                const QString modId = parts.at(0);
+                const QString modType = parts.at(1);
+                const int hp = pair.second;
+                QQuickItem *panel = item(window->contentItem(), QStringLiteral("module-") + modId);
+                QVERIFY2(panel != nullptr, qPrintable(QStringLiteral("Panel missing for %1 (%2)").arg(modType, modId)));
+                const double expectedW = std::max(2, hp) * 20.0;
+                if (modType != QLatin1String("spacer")) {
+                    QCOMPARE(panel->width(), expectedW);
+                }
+                QCOMPARE(panel->height(), 380.0);
+                checkControls(panel, panel, modType, panel->width(), panel->height());
+            }
+        }
+
+        QVERIFY2(checkedControls > 800, qPrintable(QStringLiteral("Expected >800 controls audited, got %1").arg(checkedControls)));
+        if (!violations.isEmpty()) {
+            qWarning().noquote() << "Layout violations (" << violations.size() << "):\n" << violations.join(QLatin1Char('\n'));
+        }
+        QVERIFY2(violations.isEmpty(), qPrintable(QStringLiteral("%1 layout violations found (first: %2)")
+                                                      .arg(violations.size())
+                                                      .arg(violations.isEmpty() ? QString() : violations.first())));
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 };
 
 QTEST_MAIN(EurorackTests)

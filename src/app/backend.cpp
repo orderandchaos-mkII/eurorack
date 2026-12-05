@@ -1728,6 +1728,31 @@ void Backend::clearCables() {
     updateDirtyState();
 }
 
+void Backend::newRack() {
+    eurorack::RackTopology empty;
+    QString err;
+    if (!m_engine.applyTopology(empty, &err)) {
+        setError(err);
+        return;
+    }
+    m_rowCount = 2;
+    m_topology = empty;
+    rebuildModuleParamsCache();
+    m_patchName = tr("Untitled");
+    m_currentFilePath.clear();
+    m_history.clear();
+    m_history.append(m_topology);
+    m_historyIndex = 0;
+    m_savedCanonicalJson = serializePatchJson();
+    clearError();
+    clearSelection(1);
+    emit rackChanged();
+    emit paramsChanged();
+    emit historyChanged();
+    emit patchMetaChanged();
+    updateDirtyState();
+}
+
 bool Backend::loadFactoryPatch(int index) {
     if (index < 0 || index >= m_factoryPatches.size())
         return false;

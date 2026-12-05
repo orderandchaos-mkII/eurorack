@@ -19,13 +19,23 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
-    readonly property bool modalOpen: addDialog.opened || patchDialog.opened || pluginsDialog.opened || midiDialog.opened || quitDialog.opened || help.opened
+    readonly property bool modalOpen: addDialog.opened || patchDialog.opened || pluginsDialog.opened || midiDialog.opened || newRackDialog.opened || quitDialog.opened || help.opened
     readonly property bool typing: modalOpen || patchNameInput.activeFocus || codeEditor.activeFocus || sidebar.searchFocused
+
+    // Authentic 3U Eurorack proportions (1 HP = 20px, 3U height = 380px -> 19:1 ratio)
+    // Scaled proportionally to fit full 84HP rack width on any laptop screen; scrolls on tiny windows.
+    readonly property int hpUnit: 20
+    readonly property int rackMaxHp: 84
+    readonly property int panelHeight: 380
+    readonly property int rackRowHeight: panelHeight + 12
+    readonly property int rackRowWidth: rackMaxHp * hpUnit + 10
+    readonly property real rackScale: Math.max(0.58, Math.min(1.08, Math.max(100, rackFlick.width - 8) / rackRowWidth))
 
     property bool codeDrawerOpen: false
     property bool debugDrawerOpen: false
     property bool analysisDrawerOpen: false
     property bool codeDirtyFromRack: false
+    property bool pendingNewAfterSave: false
     property string pendingModuleId: ""
     property string pendingPortId: ""
     property bool pendingIsOutput: false
@@ -78,6 +88,15 @@ ApplicationWindow {
         }
     }
 
+    function requestNewRack() {
+        if (backend.dirty) {
+            newRackDialog.open()
+        } else {
+            cancelPendingCable()
+            backend.newRack()
+        }
+    }
+
     function cancelPendingCable() {
         pendingModuleId = ""
         pendingPortId = ""
@@ -92,13 +111,13 @@ ApplicationWindow {
 
     function modulePanelWidth(mod) {
         if (!mod)
-            return 72
+            return hpUnit * 3
         if (mod.type === "spacer") {
             const p = backend.moduleParams[mod.id]
-            const hpVal = (p && p.hp !== undefined) ? Math.round(p.hp) : mod.hp
-            return Math.max(24, hpVal * 24)
+            const hpVal = (p && p.hp !== undefined) ? Math.max(1, Math.round(p.hp)) : Math.max(1, mod.hp)
+            return hpVal * hpUnit
         }
-        return mod.type === "seq" ? Math.max(108, mod.hp * 24) : Math.max(52, mod.hp * 24)
+        return Math.max(2, mod.hp) * hpUnit
     }
 
     function rowDisplayWidth(rowNum) {
@@ -151,12 +170,11 @@ ApplicationWindow {
     }
 
     function computeGhostDropSlot(stageX, stageY) {
-        // Each rack row is 376px tall with 14px vertical spacing.
-        const rawRow = Math.floor(stageY / (376 + 14)) + 1
+        const rawRow = Math.floor(stageY / (rackRowHeight + 14)) + 1
         const candidateRow = Math.max(1, Math.min(backend.rowCount, rawRow))
         const modHp = draggedModuleData ? draggedModuleData.hp : 0
         let targetRow = dragGhostRow
-        if (backend.rowUsedHp(candidateRow, draggedModuleId) + modHp <= 84)
+        if (backend.rowUsedHp(candidateRow, draggedModuleId) + modHp <= rackMaxHp)
             targetRow = candidateRow
 
         const list = modulesInRow(targetRow)
@@ -489,6 +507,29 @@ ApplicationWindow {
             else
                 win.codeDirtyFromRack = true
         }
+        function onDirtyChanged() {
+            if (!backend.dirty && win.pendingNewAfterSave) {
+                win.pendingNewAfterSave = false
+                win.cancelPendingCable()
+                backend.newRack()
+            }
+        }
+        function onStatusChanged() {
+            if (backend.errorMessage !== "")
+                errorToastTimer.restart()
+            else
+                errorToastTimer.stop()
+        }
+    }
+
+    Timer {
+        id: errorToastTimer
+        interval: 7000
+        repeat: false
+        onTriggered: {
+            if (!errorToastHover.hovered)
+                backend.clearError()
+        }
     }
 
     Timer {
@@ -510,7 +551,7 @@ ApplicationWindow {
     Shortcut { sequence: "M"; enabled: !win.typing; onActivated: { backend.refreshMidiPorts(); midiDialog.open() } }
     Shortcut { sequence: "G"; enabled: !win.typing; onActivated: pluginsDialog.open() }
     Shortcut { sequence: "C"; enabled: !win.typing; onActivated: backend.cablesDimmed = !backend.cablesDimmed }
-    Shortcut { sequence: "V"; enabled: !win.typing; onActivated: backend.socketTooltipsEnabled = !backend.socketTooltipsEnabled }
+    Shortcut { sequences: [StandardKey.New]; enabled: !win.modalOpen; onActivated: win.requestNewRack() }
     Shortcut { sequence: "D"; enabled: !win.typing; onActivated: { win.debugDrawerOpen = !win.debugDrawerOpen; if (win.debugDrawerOpen) win.analysisDrawerOpen = false } }
     Shortcut { sequence: "I"; enabled: !win.typing; onActivated: { win.analysisDrawerOpen = !win.analysisDrawerOpen; if (win.analysisDrawerOpen) win.debugDrawerOpen = false } }
     Shortcut { sequence: "Ctrl+`"; onActivated: win.toggleCodeDrawer() }
@@ -551,17 +592,17 @@ ApplicationWindow {
             anchors.fill: parent
             spacing: 0
 
-            // Top industrial toolbar (52px, 3px solid ink bottom border — matches eurorack-js #toolbar)
+            // Top industrial toolbar harmonized with Omarchy OS theme
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 52
-                color: theme.background
+                Layout.preferredHeight: 46
+                color: theme.light ? Qt.darker(theme.background, 1.02) : Qt.lighter(theme.background, 1.05)
 
                 RowLayout {
                     anchors.fill: parent
                     anchors.leftMargin: 10
                     anchors.rightMargin: 10
-                    spacing: 6
+                    spacing: 5
 
                     IndustrialButton {
                         id: playButton
@@ -578,37 +619,44 @@ ApplicationWindow {
                     }
 
                     Rectangle {
-                        Layout.preferredWidth: 2
-                        Layout.preferredHeight: 30
-                        color: theme.foreground
+                        Layout.preferredWidth: 1
+                        Layout.preferredHeight: 22
+                        color: Qt.alpha(theme.foreground, 0.25)
                     }
 
-                    // Inline patch name field (matches eurorack-js #patchName)
+                    // Inline patch name field
                     Rectangle {
-                        Layout.preferredWidth: 148
-                        Layout.preferredHeight: 30
+                        Layout.preferredWidth: 136
+                        Layout.preferredHeight: 28
+                        radius: Math.min(4, theme.radius)
                         color: patchNameInput.activeFocus ? theme.accent : theme.background
-                        border.width: 2
-                        border.color: theme.foreground
+                        border.width: 1.5
+                        border.color: patchNameInput.activeFocus ? theme.accent : Qt.alpha(theme.foreground, 0.55)
 
                         TextInput {
                             id: patchNameInput
                             anchors.fill: parent
-                            anchors.leftMargin: 6
-                            anchors.rightMargin: 6
+                            anchors.leftMargin: 8
+                            anchors.rightMargin: 8
                             verticalAlignment: TextInput.AlignVCenter
                             clip: true
                             selectByMouse: true
                             text: backend.patchName
                             font.family: "monospace"
                             font.pixelSize: 11
-                            font.weight: Font.Black
+                            font.weight: Font.Bold
                             color: activeFocus ? theme.accentForeground : theme.foreground
                             onEditingFinished: {
                                 backend.patchName = text
                                 focus = false
                             }
                         }
+                    }
+
+                    IndustrialButton {
+                        objectName: "newRackButton"
+                        text: qsTr("New")
+                        onClicked: win.requestNewRack()
                     }
 
                     IndustrialButton {
@@ -625,9 +673,9 @@ ApplicationWindow {
                     }
 
                     Rectangle {
-                        Layout.preferredWidth: 2
-                        Layout.preferredHeight: 30
-                        color: theme.foreground
+                        Layout.preferredWidth: 1
+                        Layout.preferredHeight: 22
+                        color: Qt.alpha(theme.foreground, 0.25)
                     }
 
                     IndustrialButton {
@@ -656,17 +704,10 @@ ApplicationWindow {
                         onClicked: backend.cablesDimmed = !backend.cablesDimmed
                     }
 
-                    IndustrialButton {
-                        objectName: "voltagesToggleButton"
-                        text: backend.socketTooltipsEnabled ? qsTr("Volts: On") : qsTr("Volts: Off")
-                        active: backend.socketTooltipsEnabled
-                        onClicked: backend.socketTooltipsEnabled = !backend.socketTooltipsEnabled
-                    }
-
                     Rectangle {
-                        Layout.preferredWidth: 2
-                        Layout.preferredHeight: 30
-                        color: theme.foreground
+                        Layout.preferredWidth: 1
+                        Layout.preferredHeight: 22
+                        color: Qt.alpha(theme.foreground, 0.25)
                     }
 
                     IndustrialButton {
@@ -690,11 +731,12 @@ ApplicationWindow {
 
                     // Compact stereo master waveform + L/R meters
                     Rectangle {
-                        Layout.preferredWidth: 118
-                        Layout.preferredHeight: 30
+                        Layout.preferredWidth: 112
+                        Layout.preferredHeight: 28
+                        radius: Math.min(4, theme.radius)
                         color: theme.light ? "#151813" : "#070a07"
-                        border.width: 2
-                        border.color: theme.foreground
+                        border.width: 1.5
+                        border.color: Qt.alpha(theme.foreground, 0.55)
 
                         RowLayout {
                             anchors.fill: parent
@@ -783,9 +825,9 @@ ApplicationWindow {
                     }
 
                     Rectangle {
-                        Layout.preferredWidth: 2
-                        Layout.preferredHeight: 30
-                        color: theme.foreground
+                        Layout.preferredWidth: 1
+                        Layout.preferredHeight: 22
+                        color: Qt.alpha(theme.foreground, 0.25)
                     }
 
                     IndustrialButton {
@@ -831,76 +873,33 @@ ApplicationWindow {
                     }
                 }
 
-                // 3px solid ink bottom toolbar border
+                // Crisp bottom toolbar divider
                 Rectangle {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
-                    height: 3
-                    color: theme.foreground
+                    height: 1
+                    color: Qt.alpha(theme.foreground, 0.35)
                 }
             }
 
-            // Dismissible error strip
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: backend.errorMessage !== "" ? 32 : 0
-                visible: backend.errorMessage !== ""
-                color: theme.colors.red || theme.accent
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 8
-                    spacing: 8
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: backend.errorMessage
-                        color: "white"
-                        font.family: "monospace"
-                        font.pixelSize: 11
-                        font.bold: true
-                        elide: Text.ElideRight
-                    }
-
-                    Button {
-                        id: dismissErrorButton
-                        text: qsTr("Dismiss")
-                        flat: true
-                        Material.roundedScale: theme.radius
-                        focusPolicy: Qt.NoFocus
-                        onClicked: backend.clearError()
-                        contentItem: Label {
-                            text: dismissErrorButton.text
-                            color: "white"
-                            font.family: "monospace"
-                            font.pixelSize: 10
-                            font.bold: true
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                    }
-                }
-            }
-
-            // Main app container: left 180px sidebar + multi-row rack area (matches eurorack-js .app-container)
+            // Main app container: left 172px sidebar + proportionally scaled 84HP rack area
             RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 spacing: 0
 
-                // Left module sidebar with signature 18px accent stripe + live search filter
+                // Left module sidebar with sleek Omarchy accent edge + live search filter
                 ModuleSidebar {
                     id: sidebar
                     objectName: "sidebar"
-                    Layout.preferredWidth: 184
+                    Layout.preferredWidth: 172
                     Layout.fillHeight: true
                     catalog: backend.catalog
                     onModuleAddRequested: function(typeId) { backend.addModule(typeId, 0) }
                 }
 
-                // Right rack container (paper background, stacked 84HP rack rows + cables)
+                // Right rack container (stacked 84HP Eurorack skiff rows scaled to fit viewport width)
                 Rectangle {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
@@ -909,273 +908,288 @@ ApplicationWindow {
                     Flickable {
                         id: rackFlick
                         anchors.fill: parent
-                        anchors.margins: 14
+                        anchors.margins: 12
                         clip: true
-                        contentWidth: Math.max(width, rackRowsColumn.implicitWidth + 8)
-                        contentHeight: Math.max(height, rackRowsColumn.implicitHeight + 48)
+                        contentWidth: Math.max(width, rackScaledHost.width)
+                        contentHeight: Math.max(height, rackScaledHost.height)
                         boundsBehavior: Flickable.StopAtBounds
 
                         ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
                         Item {
-                            id: rackStage
-                            width: rackFlick.contentWidth
-                            height: rackFlick.contentHeight
+                            id: rackScaledHost
+                            width: Math.ceil(rackStage.width * win.rackScale)
+                            height: Math.ceil(rackStage.height * win.rackScale)
 
-                            // Clicking outside all modules deselects any active selection & cancels pending cable
-                            MouseArea {
-                                objectName: "rackStageBackground"
-                                anchors.fill: parent
-                                z: -5
-                                onClicked: {
-                                    backend.clearSelection()
-                                    if (win.pendingModuleId !== "")
-                                        win.cancelPendingCable()
+                            Item {
+                                id: rackStage
+                                width: Math.max(win.rackRowWidth + 4, rackRowsColumn.implicitWidth + 4)
+                                height: Math.max(Math.ceil(rackFlick.height / win.rackScale), rackRowsColumn.implicitHeight + 36)
+                                scale: win.rackScale
+                                transformOrigin: Item.TopLeft
+
+                                // Clicking outside all modules deselects any active selection & cancels pending cable
+                                MouseArea {
+                                    objectName: "rackStageBackground"
+                                    anchors.fill: parent
+                                    z: -5
+                                    onClicked: {
+                                        backend.clearSelection()
+                                        if (win.pendingModuleId !== "")
+                                            win.cancelPendingCable()
+                                    }
                                 }
-                            }
 
-                            Column {
-                                id: rackRowsColumn
-                                anchors.top: parent.top
-                                anchors.left: parent.left
-                                spacing: 14
-                                // Keep hardware skiff rows left-to-right across all languages.
-                                LayoutMirroring.enabled: false
-                                LayoutMirroring.childrenInherit: true
+                                Column {
+                                    id: rackRowsColumn
+                                    anchors.top: parent.top
+                                    anchors.left: parent.left
+                                    spacing: 14
+                                    // Keep hardware skiff rows left-to-right across all languages.
+                                    LayoutMirroring.enabled: false
+                                    LayoutMirroring.childrenInherit: true
 
-                                Repeater {
-                                    model: backend.rowCount
-                                    delegate: Rectangle {
-                                        id: rackRowFrame
-                                        objectName: "rack-row-" + rowNumber
-                                        required property int index
-                                        readonly property int rowNumber: index + 1
-                                        readonly property var rowModules: win.modulesInRow(rowNumber)
+                                    Repeater {
+                                        model: backend.rowCount
+                                        delegate: Rectangle {
+                                            id: rackRowFrame
+                                            objectName: "rack-row-" + rowNumber
+                                            required property int index
+                                            readonly property int rowNumber: index + 1
+                                            readonly property var rowModules: win.modulesInRow(rowNumber)
 
-                                        width: Math.max(rackFlick.width - 12, rowPanels.width + 48, 860)
-                                        height: 376
-                                        color: theme.light
-                                            ? Qt.darker(theme.background, 1.03)
-                                            : Qt.lighter(theme.background, 1.08)
-                                        border.width: 3
-                                        border.color: theme.foreground
+                                            width: Math.max(win.rackRowWidth, rowPanels.width + 10)
+                                            height: win.rackRowHeight
+                                            radius: Math.min(3, theme.radius)
+                                            color: theme.light
+                                                ? Qt.darker(theme.background, 1.05)
+                                                : Qt.darker(theme.background, 1.18)
+                                            border.width: 2
+                                            border.color: Qt.alpha(theme.foreground, 0.7)
 
-                                        // Clicking empty space in a row deselects modules and targets this row for Ctrl+V paste
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            z: -2
-                                            onClicked: {
-                                                backend.clearSelection(rackRowFrame.rowNumber)
-                                                if (win.pendingModuleId !== "")
-                                                    win.cancelPendingCable()
+                                            // Clicking empty space in a row deselects modules and targets this row for Ctrl+V paste
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                z: -2
+                                                onClicked: {
+                                                    backend.clearSelection(rackRowFrame.rowNumber)
+                                                    if (win.pendingModuleId !== "")
+                                                        win.cancelPendingCable()
+                                                }
                                             }
-                                        }
 
-                                        // Top 6px solid ink rack rail
-                                        Rectangle {
-                                            anchors.top: parent.top
-                                            anchors.left: parent.left
-                                            anchors.right: parent.right
-                                            height: 6
-                                            color: theme.foreground
-                                        }
+                                            // Top 6px anodized rack rail
+                                            Rectangle {
+                                                anchors.top: parent.top
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                height: 6
+                                                color: Qt.alpha(theme.foreground, 0.82)
+                                                Rectangle {
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.bottom: parent.bottom
+                                                    height: 1
+                                                    color: Qt.alpha(theme.background, 0.3)
+                                                }
+                                            }
 
-                                        // Bottom 6px solid ink rack rail
-                                        Rectangle {
-                                            anchors.bottom: parent.bottom
-                                            anchors.left: parent.left
-                                            anchors.right: parent.right
-                                            height: 6
-                                            color: theme.foreground
-                                        }
+                                            // Bottom 6px anodized rack rail
+                                            Rectangle {
+                                                anchors.bottom: parent.bottom
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                height: 6
+                                                color: Qt.alpha(theme.foreground, 0.82)
+                                                Rectangle {
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.top: parent.top
+                                                    height: 1
+                                                    color: Qt.alpha(theme.background, 0.3)
+                                                }
+                                            }
 
-                                        Item {
-                                            id: rowPanels
-                                            anchors.left: parent.left
-                                            anchors.leftMargin: 2
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: win.rowDisplayWidth(rackRowFrame.rowNumber)
-                                            height: 364
+                                            // Subtle HP capacity readout on right edge of empty skiff space
+                                            Label {
+                                                anchors.right: parent.right
+                                                anchors.rightMargin: 10
+                                                anchors.bottom: parent.bottom
+                                                anchors.bottomMargin: 10
+                                                visible: rowPanels.width < parent.width - 72
+                                                font.family: "monospace"
+                                                font.pixelSize: 10
+                                                font.bold: true
+                                                color: Qt.alpha(theme.foreground, 0.35)
+                                                text: backend.rowUsedHp(rackRowFrame.rowNumber) + " / " + win.rackMaxHp + " HP"
+                                            }
 
-                                            Repeater {
-                                                model: rackRowFrame.rowModules
-                                                delegate: RackModulePanel {
-                                                    required property var modelData
-                                                    readonly property bool isBeingDragged: win.moduleDragActive && win.draggedModuleId === modelData.id
-                                                    moduleData: modelData
-                                                    x: isBeingDragged ? 0 : win.moduleSlotX(rackRowFrame.rowNumber, modelData.id)
+                                            Item {
+                                                id: rowPanels
+                                                anchors.left: parent.left
+                                                anchors.leftMargin: 2
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: win.rowDisplayWidth(rackRowFrame.rowNumber)
+                                                height: win.panelHeight
+
+                                                Repeater {
+                                                    model: rackRowFrame.rowModules
+                                                    delegate: RackModulePanel {
+                                                        required property var modelData
+                                                        readonly property bool isBeingDragged: win.moduleDragActive && win.draggedModuleId === modelData.id
+                                                        moduleData: modelData
+                                                        hpUnit: win.hpUnit
+                                                        panelHeight: win.panelHeight
+                                                        x: isBeingDragged ? 0 : win.moduleSlotX(rackRowFrame.rowNumber, modelData.id)
+                                                        y: 0
+                                                        opacity: isBeingDragged ? 0.0 : 1.0
+                                                        z: isBeingDragged ? -2 : 1
+                                                        Behavior on x {
+                                                            enabled: win.moduleDragActive && !isBeingDragged
+                                                            NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
+                                                        }
+                                                        onXChanged: win.jackLayoutRevision += 1
+                                                        liveParams: backend.moduleParams[modelData.id] || ({})
+                                                        moduleLeds: backend.leds[modelData.id] || ({})
+                                                        moduleTrace: backend.moduleTraces[modelData.id] || []
+                                                        connectedPorts: win.connectedPortMap()
+                                                        selected: backend.selectedModuleIds.indexOf(modelData.id) !== -1
+                                                        pendingKey: win.pendingKey
+                                                        dropTargetKey: win.dropTargetKey
+                                                        pendingIsOutput: win.pendingIsOutput
+                                                        midiLearnActive: backend.midiLearnActive
+                                                        midiLearnTarget: backend.midiLearnTarget
+                                                        midiMappedParams: win.midiMappedParamSet()
+
+                                                        onSelectRequested: function(id, sh, ct) { backend.selectModule(id, sh, ct) }
+                                                        onRemoveRequested: function(id) { backend.removeModule(id) }
+                                                        onModuleDragStarted: function(md, item, gx, gy, cx, cy) { win.beginModuleDrag(md, item, gx, gy, cx, cy) }
+                                                        onModuleDragMoved: function(item, cx, cy) { win.updateModuleDrag(item, cx, cy) }
+                                                        onModuleDragEnded: function() { win.finishModuleDrag() }
+                                                        onModuleDragCanceled: win.cancelModuleDrag()
+                                                        onParamEdited: function(id, param, value, commit) { backend.setModuleParam(id, param, value, commit) }
+                                                        onParamDragFinished: backend.commitHistory()
+                                                        onMidiLearnSelected: function(id, param) { backend.midiLearnTarget = id + "." + param }
+                                                        onClickedJack: function(id, port, isOut) { win.handleJackClick(id, port, isOut) }
+                                                        onJackDragStarted: function(id, port, isOut, sh, ct, item, lx, ly) { win.beginJackDrag(id, port, isOut, sh, ct, item, lx, ly) }
+                                                        onJackDragMoved: function(item, lx, ly) { win.updateJackDrag(item, lx, ly) }
+                                                        onJackDragEnded: function(item, lx, ly) { win.finishJackDrag(item, lx, ly) }
+                                                        onDisconnectRequested: function(id, port, isOut) { backend.disconnectPort(id, port, isOut) }
+                                                        onHoveredJack: function(id, port, label, sig, isOut, entered) {
+                                                            if (entered) {
+                                                                win.hoveredJackInfo = id + "." + port + " (" + sig + (isOut ? " out" : " in") + ")"
+                                                                backend.setHoveredJack(id, port, isOut)
+                                                            } else {
+                                                                win.hoveredJackInfo = ""
+                                                                backend.clearHoveredJack()
+                                                            }
+                                                        }
+                                                        onJackRegistered: function(k, item) { win.registerJackItem(k, item) }
+                                                        onJackUnregistered: function(k, item) { win.unregisterJackItem(k, item) }
+                                                    }
+                                                }
+
+                                                // Rack-aligned module ghost placeholder that shifts neighbors over
+                                                Loader {
+                                                    active: win.moduleDragActive && win.dragGhostRow === rackRowFrame.rowNumber && win.draggedModuleData !== null
+                                                    x: win.ghostSlotX(rackRowFrame.rowNumber)
                                                     y: 0
-                                                    opacity: isBeingDragged ? 0.0 : 1.0
-                                                    z: isBeingDragged ? -2 : 1
+                                                    z: 5
                                                     Behavior on x {
-                                                        enabled: win.moduleDragActive && !isBeingDragged
-                                                        NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
+                                                        enabled: win.moduleDragActive
+                                                        NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
                                                     }
                                                     onXChanged: win.jackLayoutRevision += 1
-                                                    liveParams: backend.moduleParams[modelData.id] || ({})
-                                                    moduleLeds: backend.leds[modelData.id] || ({})
-                                                    moduleTrace: backend.moduleTraces[modelData.id] || []
-                                                    connectedPorts: win.connectedPortMap()
-                                                    selected: backend.selectedModuleIds.indexOf(modelData.id) !== -1
-                                                    pendingKey: win.pendingKey
-                                                    dropTargetKey: win.dropTargetKey
-                                                    pendingIsOutput: win.pendingIsOutput
-                                                    midiLearnActive: backend.midiLearnActive
-                                                    midiLearnTarget: backend.midiLearnTarget
-                                                    midiMappedParams: win.midiMappedParamSet()
-
-                                                    onSelectRequested: function(id, sh, ct) { backend.selectModule(id, sh, ct) }
-                                                    onRemoveRequested: function(id) { backend.removeModule(id) }
-                                                    onModuleDragStarted: function(md, item, gx, gy, cx, cy) { win.beginModuleDrag(md, item, gx, gy, cx, cy) }
-                                                    onModuleDragMoved: function(item, cx, cy) { win.updateModuleDrag(item, cx, cy) }
-                                                    onModuleDragEnded: function() { win.finishModuleDrag() }
-                                                    onModuleDragCanceled: win.cancelModuleDrag()
-                                                    onParamEdited: function(id, param, value, commit) { backend.setModuleParam(id, param, value, commit) }
-                                                    onParamDragFinished: backend.commitHistory()
-                                                    onMidiLearnSelected: function(id, param) { backend.midiLearnTarget = id + "." + param }
-                                                    onClickedJack: function(id, port, isOut) { win.handleJackClick(id, port, isOut) }
-                                                    onJackDragStarted: function(id, port, isOut, sh, ct, item, lx, ly) { win.beginJackDrag(id, port, isOut, sh, ct, item, lx, ly) }
-                                                    onJackDragMoved: function(item, lx, ly) { win.updateJackDrag(item, lx, ly) }
-                                                    onJackDragEnded: function(item, lx, ly) { win.finishJackDrag(item, lx, ly) }
-                                                    onDisconnectRequested: function(id, port, isOut) { backend.disconnectPort(id, port, isOut) }
-                                                    onHoveredJack: function(id, port, label, sig, isOut, entered) {
-                                                        if (entered) {
-                                                            win.hoveredJackInfo = id + "." + port + " (" + sig + (isOut ? " out" : " in") + ")"
-                                                            backend.setHoveredJack(id, port, isOut)
-                                                        } else {
-                                                            win.hoveredJackInfo = ""
-                                                            backend.clearHoveredJack()
-                                                        }
+                                                    sourceComponent: RackModulePanel {
+                                                        moduleData: win.draggedModuleData
+                                                        hpUnit: win.hpUnit
+                                                        panelHeight: win.panelHeight
+                                                        isGhost: true
+                                                        opacity: 0.55
+                                                        liveParams: win.draggedModuleData ? (backend.moduleParams[win.draggedModuleData.id] || ({})) : ({})
+                                                        moduleLeds: win.draggedModuleData ? (backend.leds[win.draggedModuleData.id] || ({})) : ({})
+                                                        connectedPorts: win.connectedPortMap()
+                                                        onJackRegistered: function(k, item) { win.registerGhostJackItem(k, item) }
+                                                        onJackUnregistered: function(k, item) { win.unregisterGhostJackItem(k, item) }
                                                     }
-                                                    onJackRegistered: function(k, item) { win.registerJackItem(k, item) }
-                                                    onJackUnregistered: function(k, item) { win.unregisterJackItem(k, item) }
                                                 }
                                             }
 
-                                            // Rack-aligned module ghost placeholder that shifts neighbors over
-                                            Loader {
-                                                active: win.moduleDragActive && win.dragGhostRow === rackRowFrame.rowNumber && win.draggedModuleData !== null
-                                                x: win.ghostSlotX(rackRowFrame.rowNumber)
-                                                y: 0
-                                                z: 5
-                                                Behavior on x {
-                                                    enabled: win.moduleDragActive
-                                                    NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
-                                                }
-                                                onXChanged: win.jackLayoutRevision += 1
-                                                sourceComponent: RackModulePanel {
-                                                    moduleData: win.draggedModuleData
-                                                    isGhost: true
-                                                    opacity: 0.55
-                                                    liveParams: win.draggedModuleData ? (backend.moduleParams[win.draggedModuleData.id] || ({})) : ({})
-                                                    moduleLeds: win.draggedModuleData ? (backend.leds[win.draggedModuleData.id] || ({})) : ({})
-                                                    connectedPorts: win.connectedPortMap()
-                                                    onJackRegistered: function(k, item) { win.registerGhostJackItem(k, item) }
-                                                    onJackUnregistered: function(k, item) { win.unregisterGhostJackItem(k, item) }
-                                                }
+                                            Label {
+                                                anchors.left: parent.left
+                                                anchors.leftMargin: 18
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                visible: rackRowFrame.rowModules.length === 0 && !(win.moduleDragActive && win.dragGhostRow === rackRowFrame.rowNumber)
+                                                font.family: "monospace"
+                                                font.pixelSize: 12
+                                                color: theme.colors.muted || theme.foreground
+                                                opacity: 0.65
+                                                text: qsTr("Row %1 — click a module in the sidebar or press A to quick-add").arg(rackRowFrame.rowNumber)
                                             }
                                         }
+                                    }
+
+                                    // Concise hardware hints below the racks
+                                    Column {
+                                        objectName: "cableHintsBlock"
+                                        spacing: 3
+                                        topPadding: 4
+                                        leftPadding: 2
 
                                         Label {
-                                            anchors.left: parent.left
-                                            anchors.leftMargin: 18
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            visible: rackRowFrame.rowModules.length === 0 && !(win.moduleDragActive && win.dragGhostRow === rackRowFrame.rowNumber)
                                             font.family: "monospace"
                                             font.pixelSize: 11
                                             color: theme.colors.muted || theme.foreground
-                                            opacity: 0.75
-                                            text: qsTr("Row %1 — click a module in the sidebar or press A").arg(rackRowFrame.rowNumber)
+                                            opacity: 0.72
+                                            text: qsTr("Drag panels to reorder · Drag jacks to patch (Shift: stack · Ctrl: cycle · Right-click: unplug) · Click outside to deselect")
+                                        }
+                                        Label {
+                                            font.family: "monospace"
+                                            font.pixelSize: 11
+                                            color: theme.colors.muted || theme.foreground
+                                            opacity: 0.72
+                                            text: qsTr("Shift-click / Ctrl-click multi-select · Ctrl+C / V copy & paste · C dim cables · Ctrl+` Patch Code · A quick-add · ? shortcuts")
                                         }
                                     }
                                 }
 
-                                // Helper text instructions below the racks to the left (matches eurorack-js .cable-hints)
-                                Column {
-                                    objectName: "cableHintsBlock"
-                                    spacing: 3
-                                    topPadding: 4
-                                    leftPadding: 2
+                                HoverHandler { id: stageHover }
 
-                                    Label {
-                                        font.family: "monospace"
-                                        font.pixelSize: 10
-                                        color: theme.colors.muted || theme.foreground
-                                        opacity: 0.85
-                                        text: qsTr("Drag a panel to reorder it or move it between rows. Drag sockets to add or move cable ends.")
-                                    }
-                                    Label {
-                                        font.family: "monospace"
-                                        font.pixelSize: 10
-                                        color: theme.colors.muted || theme.foreground
-                                        opacity: 0.85
-                                        text: qsTr("Shift-drag to add another cable. Ctrl-drag to cycle cables on a busy jack.")
-                                    }
-                                    Label {
-                                        font.family: "monospace"
-                                        font.pixelSize: 10
-                                        color: theme.colors.muted || theme.foreground
-                                        opacity: 0.85
-                                        text: qsTr("Right-click a socket or drop a cable on empty space to remove it.")
-                                    }
-                                    Label {
-                                        font.family: "monospace"
-                                        font.pixelSize: 10
-                                        color: theme.colors.muted || theme.foreground
-                                        opacity: 0.85
-                                        text: qsTr("Click a panel to select it. Shift-click for a range or Ctrl-click to toggle individual panels.")
-                                    }
-                                    Label {
-                                        font.family: "monospace"
-                                        font.pixelSize: 10
-                                        color: theme.colors.muted || theme.foreground
-                                        opacity: 0.85
-                                        text: qsTr("Ctrl+C copies modules with their internal cables. Ctrl+V pastes them. Click an empty row to paste there.")
-                                    }
-                                    Label {
-                                        font.family: "monospace"
-                                        font.pixelSize: 10
-                                        color: theme.colors.muted || theme.foreground
-                                        opacity: 0.85
-                                        text: qsTr("Press C to dim cables · Ctrl+` for Patch Code · M for MIDI Setup · ? for shortcuts.")
-                                    }
+                                CableOverlay {
+                                    id: cableOverlay
+                                    anchors.fill: parent
+                                    z: 50
+                                    cables: backend.cables
+                                    jackItems: win.jackItems
+                                    ghostJackItems: win.ghostJackItems
+                                    moduleDragActive: win.moduleDragActive
+                                    layoutRevision: win.jackLayoutRevision
+                                    dimmed: backend.cablesDimmed
+                                    pendingKey: win.pendingKey
+                                    detachedCableId: win.detachedCableId
+                                    detachedColorIndex: win.detachedColorIndex
+                                    pointerX: win.cableDragActive ? win.dragPointerX : stageHover.point.position.x
+                                    pointerY: win.cableDragActive ? win.dragPointerY : stageHover.point.position.y
+                                    pointerActive: win.cableDragActive || stageHover.hovered
                                 }
-                            }
 
-                            HoverHandler { id: stageHover }
-
-                            CableOverlay {
-                                id: cableOverlay
-                                anchors.fill: parent
-                                z: 50
-                                cables: backend.cables
-                                jackItems: win.jackItems
-                                ghostJackItems: win.ghostJackItems
-                                moduleDragActive: win.moduleDragActive
-                                layoutRevision: win.jackLayoutRevision
-                                dimmed: backend.cablesDimmed
-                                pendingKey: win.pendingKey
-                                detachedCableId: win.detachedCableId
-                                detachedColorIndex: win.detachedColorIndex
-                                pointerX: win.cableDragActive ? win.dragPointerX : stageHover.point.position.x
-                                pointerY: win.cableDragActive ? win.dragPointerY : stageHover.point.position.y
-                                pointerActive: win.cableDragActive || stageHover.hovered
-                            }
-
-                            // Floating lifted module preview following the cursor during module drag
-                            Loader {
-                                active: win.moduleDragActive && win.draggedModuleData !== null
-                                x: win.moduleDragPointerX - win.moduleDragGrabX
-                                y: win.moduleDragPointerY - win.moduleDragGrabY
-                                z: 90
-                                sourceComponent: RackModulePanel {
-                                    moduleData: win.draggedModuleData
-                                    isPreview: true
-                                    opacity: 0.86
-                                    liveParams: win.draggedModuleData ? (backend.moduleParams[win.draggedModuleData.id] || ({})) : ({})
-                                    moduleLeds: win.draggedModuleData ? (backend.leds[win.draggedModuleData.id] || ({})) : ({})
-                                    connectedPorts: win.connectedPortMap()
+                                // Floating lifted module preview following the cursor during module drag
+                                Loader {
+                                    active: win.moduleDragActive && win.draggedModuleData !== null
+                                    x: win.moduleDragPointerX - win.moduleDragGrabX
+                                    y: win.moduleDragPointerY - win.moduleDragGrabY
+                                    z: 90
+                                    sourceComponent: RackModulePanel {
+                                        moduleData: win.draggedModuleData
+                                        hpUnit: win.hpUnit
+                                        panelHeight: win.panelHeight
+                                        isPreview: true
+                                        opacity: 0.86
+                                        liveParams: win.draggedModuleData ? (backend.moduleParams[win.draggedModuleData.id] || ({})) : ({})
+                                        moduleLeds: win.draggedModuleData ? (backend.leds[win.draggedModuleData.id] || ({})) : ({})
+                                        connectedPorts: win.connectedPortMap()
+                                    }
                                 }
                             }
                         }
@@ -1447,15 +1461,15 @@ ApplicationWindow {
             // Bottom status & hints bar
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 28
-                color: theme.background
+                Layout.preferredHeight: 26
+                color: theme.light ? Qt.darker(theme.background, 1.02) : Qt.lighter(theme.background, 1.04)
 
                 Rectangle {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
-                    height: 2
-                    color: theme.foreground
+                    height: 1
+                    color: Qt.alpha(theme.foreground, 0.35)
                 }
 
                 RowLayout {
@@ -1547,60 +1561,262 @@ ApplicationWindow {
                 }
             }
         }
+
+        // Floating dismissible error toast (generous padding, bottom-right above footer)
+        Rectangle {
+            id: errorToast
+            objectName: "errorToast"
+            readonly property bool shown: backend.errorMessage !== ""
+            visible: opacity > 0.01
+            opacity: shown ? 1.0 : 0.0
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.rightMargin: 16
+            anchors.bottomMargin: shown ? 38 : 26
+            width: Math.min(parent.width - 32, Math.max(260, toastRow.implicitWidth + 28))
+            implicitHeight: Math.max(44, toastRow.implicitHeight + 22)
+            radius: Math.min(6, theme.radius)
+            color: theme.light ? Qt.darker(theme.background, 1.04) : Qt.lighter(theme.background, 1.12)
+            border.width: 1.5
+            border.color: theme.colors.red || theme.accent
+            z: 220
+
+            Behavior on opacity { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+            Behavior on anchors.bottomMargin { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+
+            HoverHandler {
+                id: errorToastHover
+                onHoveredChanged: {
+                    if (!hovered && backend.errorMessage !== "")
+                        errorToastTimer.restart()
+                }
+            }
+
+            // Left status stripe
+            Rectangle {
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: 4
+                radius: Math.min(3, theme.radius)
+                color: theme.colors.red || theme.accent
+            }
+
+            RowLayout {
+                id: toastRow
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 12
+                anchors.topMargin: 10
+                anchors.bottomMargin: 10
+                spacing: 12
+
+                Label {
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: 380
+                    text: backend.errorMessage
+                    color: theme.foreground
+                    font.family: "monospace"
+                    font.pixelSize: 11
+                    font.weight: Font.Bold
+                    wrapMode: Text.Wrap
+                    lineHeight: 1.25
+                }
+
+                Rectangle {
+                    id: dismissToastBtn
+                    objectName: "dismissErrorButton"
+                    Layout.preferredWidth: 22
+                    Layout.preferredHeight: 22
+                    Layout.alignment: Qt.AlignTop
+                    radius: Math.min(4, theme.radius)
+                    color: dismissToastMouse.containsMouse ? (theme.colors.red || theme.accent) : "transparent"
+                    border.width: 1
+                    border.color: Qt.alpha(theme.foreground, 0.35)
+
+                    Label {
+                        anchors.centerIn: parent
+                        text: "×"
+                        font.family: "monospace"
+                        font.pixelSize: 12
+                        font.bold: true
+                        color: dismissToastMouse.containsMouse ? "white" : theme.foreground
+                    }
+
+                    MouseArea {
+                        id: dismissToastMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: backend.clearError()
+                    }
+                }
+            }
+        }
     }
 
-    // Add Module Dialog (keyboard quick-add from PluginRegistry)
+    // Quick Add Module Dialog (keyboard A — searchable, keyboard-navigable, zero clipping)
     Dialog {
         id: addDialog
         objectName: "addDialog"
         anchors.centerIn: Overlay.overlay
+        Overlay.modal: Rectangle { color: Qt.alpha(theme.background, 0.72) }
         modal: true
         focus: true
-        title: qsTr("Add Module")
+        width: 440
+        title: qsTr("Quick Add Module")
         Material.roundedScale: theme.radius
+
+        property string query: ""
+        property var filteredCatalog: {
+            const q = query.trim().toLowerCase()
+            const list = backend.catalog
+            if (q === "")
+                return list
+            const out = []
+            for (let i = 0; i < list.length; ++i) {
+                const m = list[i]
+                if (m.name.toLowerCase().indexOf(q) !== -1
+                    || m.id.toLowerCase().indexOf(q) !== -1
+                    || m.category.toLowerCase().indexOf(q) !== -1
+                    || (m.hp + "hp").indexOf(q) !== -1) {
+                    out.push(m)
+                }
+            }
+            return out
+        }
+
+        onOpened: {
+            query = ""
+            addSearchInput.text = ""
+            addListView.currentIndex = 0
+            addSearchInput.forceActiveFocus()
+        }
+
+        function acceptCurrent() {
+            if (filteredCatalog.length === 0)
+                return
+            const idx = Math.max(0, Math.min(filteredCatalog.length - 1, addListView.currentIndex))
+            backend.addModule(filteredCatalog[idx].id, 0)
+            addDialog.close()
+        }
+
         background: Rectangle {
             color: theme.background
             border.width: 2
-            border.color: theme.foreground
-            radius: theme.radius
+            border.color: Qt.alpha(theme.foreground, 0.85)
+            radius: Math.min(6, theme.radius)
         }
         header: Rectangle {
-            implicitHeight: 42
-            color: theme.background
-            border.width: 2
-            border.color: theme.foreground
+            implicitHeight: 40
+            color: theme.light ? Qt.darker(theme.background, 1.03) : Qt.lighter(theme.background, 1.06)
+            radius: Math.min(6, theme.radius)
             Label {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.left: parent.left
                 anchors.leftMargin: 16
                 text: addDialog.title.toUpperCase()
                 font.family: "monospace"
-                font.pixelSize: 12
+                font.pixelSize: 11
                 font.weight: Font.Black
+                font.letterSpacing: 0.8
                 color: theme.foreground
+            }
+            Label {
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.right: parent.right
+                anchors.rightMargin: 16
+                text: qsTr("%1 / %2").arg(addDialog.filteredCatalog.length).arg(backend.catalog.length)
+                font.family: "monospace"
+                font.pixelSize: 10
+                color: Qt.alpha(theme.foreground, 0.55)
+            }
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: Qt.alpha(theme.foreground, 0.35)
             }
         }
 
         ColumnLayout {
-            implicitWidth: 380
-            spacing: 8
+            anchors.fill: parent
+            spacing: 10
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            ListView {
+            Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 300
+                Layout.preferredHeight: 34
+                radius: Math.min(4, theme.radius)
+                color: theme.light ? Qt.darker(theme.background, 1.03) : Qt.lighter(theme.background, 1.08)
+                border.width: 1.5
+                border.color: addSearchInput.activeFocus ? theme.accent : Qt.alpha(theme.foreground, 0.45)
+
+                TextInput {
+                    id: addSearchInput
+                    objectName: "addDialogSearchInput"
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    verticalAlignment: TextInput.AlignVCenter
+                    font.family: "monospace"
+                    font.pixelSize: 12
+                    color: theme.foreground
+                    selectionColor: theme.accent
+                    selectedTextColor: theme.accentForeground
+                    clip: true
+                    onTextChanged: {
+                        addDialog.query = text
+                        addListView.currentIndex = 0
+                    }
+                    Keys.onDownPressed: {
+                        if (addListView.count > 0)
+                            addListView.currentIndex = Math.min(addListView.count - 1, addListView.currentIndex + 1)
+                    }
+                    Keys.onUpPressed: {
+                        if (addListView.count > 0)
+                            addListView.currentIndex = Math.max(0, addListView.currentIndex - 1)
+                    }
+                    Keys.onReturnPressed: addDialog.acceptCurrent()
+                    Keys.onEnterPressed: addDialog.acceptCurrent()
+                    Keys.onEscapePressed: addDialog.close()
+
+                    Label {
+                        anchors.fill: parent
+                        verticalAlignment: Text.AlignVCenter
+                        visible: addSearchInput.text === ""
+                        text: qsTr("Type to filter modules (Enter to add, Esc to close)...")
+                        font.family: "monospace"
+                        font.pixelSize: 11
+                        color: theme.colors.muted || theme.foreground
+                        opacity: 0.65
+                    }
+                }
+            }
+
+            ListView {
+                id: addListView
+                Layout.fillWidth: true
+                Layout.preferredHeight: 320
                 clip: true
-                model: backend.catalog
+                model: addDialog.filteredCatalog
                 spacing: 4
+                highlightFollowsCurrentItem: true
+
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
                 delegate: Rectangle {
                     required property var modelData
+                    required property int index
+                    readonly property bool highlighted: rowArea.containsMouse || addListView.currentIndex === index
                     width: ListView.view.width
-                    height: 44
-                    color: rowArea.containsMouse ? theme.accent : "transparent"
+                    height: 36
+                    radius: Math.min(4, theme.radius)
+                    color: highlighted ? theme.accent : "transparent"
                     border.width: 1
-                    border.color: theme.foreground
+                    border.color: highlighted ? theme.accent : Qt.alpha(theme.foreground, 0.25)
 
                     RowLayout {
                         anchors.fill: parent
@@ -1611,27 +1827,28 @@ ApplicationWindow {
                         Label {
                             text: modelData.name
                             font.family: "monospace"
-                            font.pixelSize: 12
-                            font.weight: Font.Black
-                            color: rowArea.containsMouse ? theme.accentForeground : theme.foreground
-                            Layout.preferredWidth: 56
-                        }
-
-                        Label {
-                            Layout.fillWidth: true
-                            text: modelData.category.toUpperCase() + " · " + modelData.hp + "HP"
-                            font.family: "monospace"
                             font.pixelSize: 11
-                            color: rowArea.containsMouse ? theme.accentForeground : (theme.colors.muted || theme.foreground)
+                            font.weight: Font.Black
+                            color: highlighted ? theme.accentForeground : theme.foreground
+                            Layout.preferredWidth: 148
                             elide: Text.ElideRight
                         }
 
                         Label {
-                            text: modelData.pluginId
+                            Layout.fillWidth: true
+                            text: modelData.category.toUpperCase()
+                            font.family: "monospace"
+                            font.pixelSize: 10
+                            color: highlighted ? theme.accentForeground : (theme.colors.muted || theme.foreground)
+                            elide: Text.ElideRight
+                        }
+
+                        Label {
+                            text: modelData.hp + " HP"
                             font.family: "monospace"
                             font.pixelSize: 10
                             font.bold: true
-                            color: rowArea.containsMouse ? theme.accentForeground : theme.accent
+                            color: highlighted ? theme.accentForeground : theme.accent
                         }
                     }
 
@@ -1640,6 +1857,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
+                        onEntered: addListView.currentIndex = index
                         onClicked: {
                             backend.addModule(modelData.id, 0)
                             addDialog.close()
@@ -1655,6 +1873,7 @@ ApplicationWindow {
         id: patchDialog
         objectName: "patchDialog"
         anchors.centerIn: Overlay.overlay
+        Overlay.modal: Rectangle { color: Qt.alpha(theme.background, 0.72) }
         modal: true
         focus: true
         title: qsTr("Patches")
@@ -1777,6 +1996,7 @@ ApplicationWindow {
         id: midiDialog
         objectName: "midiDialog"
         anchors.centerIn: Overlay.overlay
+        Overlay.modal: Rectangle { color: Qt.alpha(theme.background, 0.72) }
         modal: true
         focus: true
         title: qsTr("MIDI Setup")
@@ -1959,6 +2179,7 @@ ApplicationWindow {
         id: pluginsDialog
         objectName: "pluginsDialog"
         anchors.centerIn: Overlay.overlay
+        Overlay.modal: Rectangle { color: Qt.alpha(theme.background, 0.72) }
         modal: true
         focus: true
         title: qsTr("Loaded Plugins")
@@ -2054,11 +2275,103 @@ ApplicationWindow {
         }
     }
 
+    // Unsaved Changes Dialog on New Rack
+    Dialog {
+        id: newRackDialog
+        objectName: "newRackDialog"
+        anchors.centerIn: Overlay.overlay
+        Overlay.modal: Rectangle { color: Qt.alpha(theme.background, 0.72) }
+        modal: true
+        focus: true
+        title: qsTr("Save Changes?")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.width: 2
+            border.color: Qt.alpha(theme.foreground, 0.85)
+            radius: Math.min(6, theme.radius)
+        }
+        header: Rectangle {
+            implicitHeight: 40
+            color: theme.light ? Qt.darker(theme.background, 1.03) : Qt.lighter(theme.background, 1.06)
+            radius: Math.min(6, theme.radius)
+            Label {
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.left: parent.left
+                anchors.leftMargin: 16
+                text: newRackDialog.title.toUpperCase()
+                font.family: "monospace"
+                font.pixelSize: 11
+                font.weight: Font.Black
+                color: theme.foreground
+            }
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: Qt.alpha(theme.foreground, 0.35)
+            }
+        }
+
+        ColumnLayout {
+            implicitWidth: 380
+            spacing: 16
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                font.family: "monospace"
+                font.pixelSize: 11
+                text: qsTr("This rack has unsaved changes. Save before clearing into a new rack?")
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+
+                IndustrialButton {
+                    text: qsTr("Cancel")
+                    onClicked: {
+                        win.pendingNewAfterSave = false
+                        newRackDialog.close()
+                    }
+                }
+
+                IndustrialButton {
+                    text: qsTr("Discard & New")
+                    danger: true
+                    onClicked: {
+                        win.pendingNewAfterSave = false
+                        newRackDialog.close()
+                        win.cancelPendingCable()
+                        backend.newRack()
+                    }
+                }
+
+                IndustrialButton {
+                    text: qsTr("Save & New")
+                    primary: true
+                    onClicked: {
+                        win.pendingNewAfterSave = true
+                        newRackDialog.close()
+                        backend.requestSavePatch()
+                    }
+                }
+            }
+        }
+    }
+
     // Unsaved Changes Dialog on Quit
     Dialog {
         id: quitDialog
         objectName: "quitDialog"
         anchors.centerIn: Overlay.overlay
+        Overlay.modal: Rectangle { color: Qt.alpha(theme.background, 0.72) }
         modal: true
         focus: true
         title: qsTr("Unsaved Patch Changes")
@@ -2127,6 +2440,7 @@ ApplicationWindow {
         id: help
         objectName: "help"
         anchors.centerIn: Overlay.overlay
+        Overlay.modal: Rectangle { color: Qt.alpha(theme.background, 0.72) }
         modal: true
         focus: true
         padding: 24
@@ -2151,7 +2465,7 @@ ApplicationWindow {
                     { keys: "M", action: qsTr("Open MIDI setup") },
                     { keys: "G", action: qsTr("Show loaded plugins") },
                     { keys: "C", action: qsTr("Dim or show patch cables") },
-                    { keys: "V", action: qsTr("Toggle live socket voltage probe") },
+                    { keys: "Ctrl+N", action: qsTr("Create a new empty rack") },
                     { keys: "D", action: qsTr("Toggle connection debugger") },
                     { keys: "I", action: qsTr("Toggle audio analysis panel") },
                     { keys: "Shift+Drag", action: qsTr("Stack a new cable on a connected jack") },
