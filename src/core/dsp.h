@@ -171,6 +171,8 @@ private:
         std::vector<Step> steps;
         std::vector<OutputStep> outputSteps;
         std::vector<FeedbackCommit> feedbackCommits;
+        std::vector<FeedbackCommit> octoMirrors; // Mirrors resolved OCTO lanes into octo-receive out1..out8 for hover probing.
+        std::vector<float> zeroSilence;
 
         // Wait-free LED snapshot table (audio writes atomics, GUI reads atomics).
         std::vector<LedSlot> ledSlots;

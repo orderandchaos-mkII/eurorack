@@ -23,7 +23,7 @@ bool isValidColorToken(const QString &token) {
         QStringLiteral("module-color-five"),  QStringLiteral("module-color-six"),
         QStringLiteral("module-color-seven"), QStringLiteral("module-color-eight"),
         QStringLiteral("module-color-nine"),  QStringLiteral("module-color-ten"),
-        QStringLiteral("module-color-eleven"),
+        QStringLiteral("module-color-eleven"), QStringLiteral("module-color-twelve"),
     };
     return tokens.contains(token);
 }
@@ -63,10 +63,10 @@ PluginRegistry::PluginRegistry(int sampleRate, int blockSize, QObject *parent)
 
 const QStringList &PluginRegistry::categoryOrder() {
     static const QStringList order{
-        QStringLiteral("midi"),       QStringLiteral("source"),    QStringLiteral("voice"),
-        QStringLiteral("filter"),     QStringLiteral("modulation"), QStringLiteral("sequencer"),
-        QStringLiteral("clock"),      QStringLiteral("effect"),    QStringLiteral("utility"),
-        QStringLiteral("output"),
+        QStringLiteral("midi"),       QStringLiteral("clock"),      QStringLiteral("sequencer"),
+        QStringLiteral("quantizer"),  QStringLiteral("source"),     QStringLiteral("voice"),
+        QStringLiteral("filter"),     QStringLiteral("modulation"), QStringLiteral("effect"),
+        QStringLiteral("utility"),    QStringLiteral("output"),     QStringLiteral("other"),
     };
     return order;
 }
@@ -92,6 +92,11 @@ PortDef PluginRegistry::normalizePort(const PortDef &port, bool isInput) {
         case SignalType::Trigger:
             out.minVoltage = 0.0;
             out.maxVoltage = 10.0;
+            out.normalVoltage = 0.0;
+            break;
+        case SignalType::OctoLink:
+            out.minVoltage = 0.0;
+            out.maxVoltage = 0.0;
             out.normalVoltage = 0.0;
             break;
         case SignalType::Any:
@@ -470,9 +475,12 @@ bool PluginRegistry::validateCablePorts(const QString &fromType, const QString &
         return false;
     }
     bool foundOut = false;
+    SignalType srcSig = SignalType::Any;
     for (const PortDef &raw : srcDef->ui.outputs) {
-        if (normalizePort(raw, false).port == fromPort) {
+        const PortDef norm = normalizePort(raw, false);
+        if (norm.port == fromPort) {
             foundOut = true;
+            srcSig = norm.signal;
             break;
         }
     }
@@ -484,6 +492,11 @@ bool PluginRegistry::validateCablePorts(const QString &fromType, const QString &
     for (const PortDef &raw : dstDef->ui.inputs) {
         PortDef normalized = normalizePort(raw, true);
         if (normalized.port == toPort) {
+            if ((srcSig == SignalType::OctoLink) != (normalized.signal == SignalType::OctoLink)) {
+                if (error)
+                    *error = QStringLiteral("OCTO LINK jacks can only connect to other OCTO LINK jacks.");
+                return false;
+            }
             if (outDestinationPort)
                 *outDestinationPort = normalized;
             return true;

@@ -216,22 +216,95 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error, boo
     for (const QString &id : moduleIds)
         adjacency.insert(id, {});
 
+    nextGraph->zeroSilence.assign(static_cast<size_t>(m_blockSize), 0.0f);
+
+    // Resolve OCTO 8-lane trunks (octo-send -> octo-receive via `link`) so consumers read directly
+    // from the true upstream producer with zero added latency, matching eurorack-js octo-routing.js.
+    QHash<QString, CableConnection> physicalInputMap;
     for (const CableConnection &cable : topology.cables) {
-        auto srcIt = nextGraph->instances.find(cable.fromModule);
-        auto dstIt = nextGraph->instances.find(cable.toModule);
-        const float *srcBuf = srcIt->second->outputBuffer(cable.fromPort);
-        float *dstBuf = dstIt->second->inputBuffer(cable.toPort);
+        physicalInputMap.insert(cable.toModule + QChar('\0') + cable.toPort, cable);
         connectedInputs[cable.toModule].insert(cable.toPort);
+    }
+
+    auto resolveOctoSource = [&](const QString &modId, const QString &portId) -> std::pair<QString, QString> {
+        QString curMod = modId;
+        QString curPort = portId;
+        QSet<QString> visited;
+        while (moduleTypes.value(curMod) == QStringLiteral("octo-receive")
+               && curPort.startsWith(QStringLiteral("out"))) {
+            const QString visitKey = curMod + QChar('\0') + curPort;
+            if (visited.contains(visitKey))
+                return {{}, {}}; // Driverless OCTO loop -> silence.
+            visited.insert(visitKey);
+            const QString laneNum = curPort.mid(3);
+            const QString linkKey = curMod + QChar('\0') + QStringLiteral("link");
+            if (!physicalInputMap.contains(linkKey))
+                return {{}, {}};
+            const QString sendMod = physicalInputMap.value(linkKey).fromModule;
+            const QString sendInKey = sendMod + QChar('\0') + QStringLiteral("in") + laneNum;
+            if (!physicalInputMap.contains(sendInKey))
+                return {{}, {}};
+            const CableConnection upstream = physicalInputMap.value(sendInKey);
+            curMod = upstream.fromModule;
+            curPort = upstream.fromPort;
+        }
+        return {curMod, curPort};
+    };
+
+    // Populate block-end mirrors for octo-receive out1..out8 so socket voltage probing sees live lane voltages.
+    for (const ModulePlacement &spec : sortedModules) {
+        if (spec.type != QStringLiteral("octo-receive"))
+            continue;
+        auto rxIt = nextGraph->instances.find(spec.id);
+        if (rxIt == nextGraph->instances.end() || !rxIt->second)
+            continue;
+        for (int lane = 1; lane <= 8; ++lane) {
+            const QString outPort = QStringLiteral("out%1").arg(lane);
+            const auto resolved = resolveOctoSource(spec.id, outPort);
+            const float *srcPtr = nextGraph->zeroSilence.data();
+            if (!resolved.first.isEmpty()) {
+                auto sIt = nextGraph->instances.find(resolved.first);
+                if (sIt != nextGraph->instances.end() && sIt->second) {
+                    if (const float *ob = sIt->second->outputBuffer(resolved.second))
+                        srcPtr = ob;
+                }
+            }
+            if (const float *rxOutConst = rxIt->second->outputBuffer(outPort)) {
+                nextGraph->octoMirrors.push_back({srcPtr, const_cast<float *>(rxOutConst)});
+            }
+        }
+    }
+
+    for (const CableConnection &cable : topology.cables) {
+        // Physical LINK trunk cables carry no scalar audio directly.
+        if (moduleTypes.value(cable.toModule) == QStringLiteral("octo-receive")
+            && cable.toPort == QStringLiteral("link")) {
+            continue;
+        }
+
+        const auto resolved = resolveOctoSource(cable.fromModule, cable.fromPort);
+        auto dstIt = nextGraph->instances.find(cable.toModule);
+        float *dstBuf = dstIt->second->inputBuffer(cable.toPort);
+
+        if (resolved.first.isEmpty()) {
+            // Unconnected or looped OCTO lane feeds zero silence.
+            if (dstBuf)
+                std::fill(dstBuf, dstBuf + m_blockSize, 0.0f);
+            continue;
+        }
+
+        auto srcIt = nextGraph->instances.find(resolved.first);
+        const float *srcBuf = srcIt->second->outputBuffer(resolved.second);
 
         Route route;
-        route.fromModule = cable.fromModule;
-        route.fromPort = cable.fromPort;
+        route.fromModule = resolved.first;
+        route.fromPort = resolved.second;
         route.toModule = cable.toModule;
         route.toPort = cable.toPort;
         route.source = srcBuf;
         route.destination = dstBuf;
         nextGraph->routes.push_back(std::move(route));
-        adjacency[cable.fromModule].insert(cable.toModule);
+        adjacency[resolved.first].insert(cable.toModule);
     }
 
     // Notify modules of connection state and restore normals on disconnected inputs.
@@ -559,9 +632,11 @@ void RackEngine::processBlock(Graph *graph) {
         out.lastVolume = targetVol;
     }
 
-    // Commit 1-block feedback delay buffers.
+    // Commit 1-block feedback delay buffers and OCTO lane probe mirrors.
     for (const FeedbackCommit &fc : graph->feedbackCommits)
         std::memcpy(fc.dst, fc.src, blockBytes);
+    for (const FeedbackCommit &om : graph->octoMirrors)
+        std::memcpy(om.dst, om.src, blockBytes);
 
     if (m_midi)
         m_midi->endBlock();

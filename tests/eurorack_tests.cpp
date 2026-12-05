@@ -179,7 +179,7 @@ private slots:
         eurorack::PluginRegistry registry;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(registry, &err), qPrintable(err));
-        QCOMPARE(registry.allModuleIds().size(), 8);
+        QCOMPARE(registry.allModuleIds().size(), 25);
         QCOMPARE(registry.pluginForModule("vco"), QString("core"));
         QCOMPARE(registry.pluginForModule("midi-cv"), QString("core"));
 
@@ -893,6 +893,121 @@ private slots:
             }
         }
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void wave1ModulesAndOctoTrunkRoutingWork() {
+        eurorack::PluginRegistry reg;
+        QString err;
+        QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
+
+        // 8 foundational + 17 Wave 1 modules = 25 built-in core modules (skipping kaputt).
+        const QStringList wave1Ids = {
+            "lfo", "quad-lfo", "ochd", "rnd", "envf",
+            "mix", "atten", "slew", "mult", "mutes", "sh", "logic",
+            "pwm", "ring", "quant", "octo-send", "octo-receive"
+        };
+        QCOMPARE(reg.allModuleDefinitions().size(), 25);
+        for (const QString &id : wave1Ids) {
+            const auto *def = reg.moduleDefinition(id);
+            QVERIFY2(def != nullptr, qPrintable("Missing Wave 1 module: " + id));
+            auto dsp = def->createDsp(48000, eurorack::kBlockSize);
+            QVERIFY(dsp != nullptr);
+            dsp->process();
+            for (const eurorack::PortDef &outPort : def->ui.outputs) {
+                const float *buf = dsp->outputBuffer(outPort.port);
+                QVERIFY(buf != nullptr);
+                for (int i = 0; i < eurorack::kBlockSize; ++i)
+                    QVERIFY(std::isfinite(buf[i]));
+            }
+        }
+
+        // Strict octo-link port validation: only octo-link <-> octo-link is legal.
+        QString cableErr;
+        QVERIFY(reg.validateCablePorts("octo-send", "link", "octo-receive", "link", nullptr, &cableErr));
+        QVERIFY(!reg.validateCablePorts("octo-send", "link", "vca", "ch1In", nullptr, &cableErr));
+        QVERIFY(!reg.validateCablePorts("vco", "ramp", "octo-receive", "link", nullptr, &cableErr));
+
+        // Verify QUANT quantizes continuous 1V/Oct CV to C Major (scale=1) + fires 5V change trigger.
+        {
+            const auto *qDef = reg.moduleDefinition("quant");
+            auto quant = qDef->createDsp(48000, eurorack::kBlockSize);
+            quant->setParam("scale", 1.0); // major: {0,2,4,5,7,9,11}
+            float *inCv = quant->inputBuffer("cv");
+            // 1.1 semitones -> snaps to 2 semitones (D = 2/12 V)
+            std::fill(inCv, inCv + eurorack::kBlockSize, static_cast<float>(1.1 / 12.0));
+            quant->process();
+            const float *outCv = quant->outputBuffer("cv");
+            const float *outTrig = quant->outputBuffer("trigger");
+            QVERIFY(std::abs(outCv[0] - static_cast<float>(2.0 / 12.0)) < 1e-4f);
+            QCOMPARE(outTrig[0], 5.0f);
+        }
+
+        // Verify MULT normaling (in1 -> out2a when in2 unconnected) and LOGIC normaling (andA -> orA).
+        {
+            const auto *mDef = reg.moduleDefinition("mult");
+            auto mult = mDef->createDsp(48000, eurorack::kBlockSize);
+            float *in1 = mult->inputBuffer("in1");
+            std::fill(in1, in1 + eurorack::kBlockSize, 3.25f);
+            mult->process();
+            QCOMPARE(mult->outputBuffer("out1a")[0], 3.25f);
+            QCOMPARE(mult->outputBuffer("out2c")[0], 3.25f);
+
+            const auto *lDef = reg.moduleDefinition("logic");
+            auto logic = lDef->createDsp(48000, eurorack::kBlockSize);
+            std::fill(logic->inputBuffer("andA"), logic->inputBuffer("andA") + eurorack::kBlockSize, 5.0f);
+            std::fill(logic->inputBuffer("andB"), logic->inputBuffer("andB") + eurorack::kBlockSize, 0.0f);
+            logic->process();
+            QCOMPARE(logic->outputBuffer("and")[0], 0.0f);
+            QCOMPARE(logic->outputBuffer("or")[0], 5.0f);
+        }
+
+        // Verify OCTO SEND -> OCTO RECEIVE zero-latency 8-lane trunk routing in RackEngine.
+        {
+            eurorack::RackEngine engine(&reg, nullptr, 48000, eurorack::kBlockSize);
+            eurorack::RackTopology topo;
+            eurorack::ModulePlacement lfo;
+            lfo.id = "lfo_1";
+            lfo.type = "lfo";
+            lfo.row = 1;
+            lfo.index = 0;
+            lfo.params.insert("rateKnob", 0.9);
+            lfo.params.insert("range", 1.0);
+            eurorack::ModulePlacement tx;
+            tx.id = "tx_1";
+            tx.type = "octo-send";
+            tx.row = 1;
+            tx.index = 1;
+            eurorack::ModulePlacement rx;
+            rx.id = "rx_1";
+            rx.type = "octo-receive";
+            rx.row = 2;
+            rx.index = 0;
+            eurorack::ModulePlacement out;
+            out.id = "out_1";
+            out.type = "out";
+            out.row = 2;
+            out.index = 1;
+            out.params.insert("volume", 1.0);
+            topo.modules = {lfo, tx, rx, out};
+            topo.cables = {
+                {"lfo_1", "primary", "tx_1", "in3"},
+                {"tx_1", "link", "rx_1", "link"},
+                {"rx_1", "out3", "out_1", "L"},
+                {"rx_1", "out3", "out_1", "R"},
+            };
+            QVERIFY2(engine.applyTopology(topo, &err), qPrintable(err));
+
+            std::vector<float> buf(eurorack::kBlockSize * 2, 0.0f);
+            double maxAbs = 0.0;
+            for (int b = 0; b < 8; ++b) {
+                engine.renderInterleaved(buf.data(), eurorack::kBlockSize);
+                for (float s : buf) {
+                    QVERIFY(std::isfinite(s));
+                    maxAbs = std::max(maxAbs, static_cast<double>(std::abs(s)));
+                }
+            }
+            QVERIFY2(maxAbs > 0.05, "Expected LFO signal routed across OCTO lane 3 to reach OUT");
+        }
     }
 
     void windowLoadsAndAnswersTheKeyboard() {

@@ -60,8 +60,12 @@ Rectangle {
         if (tok === "module-color-four") return 3
         if (tok === "module-color-five") return 4
         if (tok === "module-color-six") return 5
+        if (tok === "module-color-seven") return 5
         if (tok === "module-color-eight") return 6
+        if (tok === "module-color-nine") return 3
+        if (tok === "module-color-ten") return 4
         if (tok === "module-color-eleven") return 7
+        if (tok === "module-color-twelve") return 6
         return 2
     }
 
@@ -519,10 +523,12 @@ Rectangle {
                 }
             }
 
-            // Generic toggle buttons for external plugin modules
-            Flow {
-                Layout.fillWidth: true
-                spacing: 3
+            // Generic toggle and momentary action buttons
+            Grid {
+                Layout.alignment: Qt.AlignHCenter
+                columns: panel.moduleData.buttons.length >= 4 && panel.moduleData.hp >= 6 ? 4 : Math.min(2, Math.max(1, panel.moduleData.buttons.length))
+                columnSpacing: 4
+                rowSpacing: 3
                 visible: panel.moduleData.type !== "seq" && panel.moduleData.buttons.length > 0
 
                 Repeater {
@@ -530,8 +536,9 @@ Rectangle {
                     delegate: Rectangle {
                         required property var modelData
                         readonly property bool activeBtn: panel.paramValue(modelData.param, modelData.defaultValue) >= 0.5
+                        readonly property bool isMomentary: !!modelData.momentary
                         objectName: "button-" + panel.moduleData.id + "-" + modelData.param
-                        width: 24
+                        width: modelData.small ? 32 : 28
                         height: 16
                         color: activeBtn ? theme.accent : theme.background
                         border.width: 1
@@ -551,7 +558,22 @@ Rectangle {
                             anchors.margins: -3
                             preventStealing: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: panel.paramEdited(panel.moduleData.id, modelData.param, activeBtn ? 0.0 : 1.0, true)
+                            onPressed: {
+                                if (isMomentary)
+                                    panel.paramEdited(panel.moduleData.id, modelData.param, 1.0, false)
+                            }
+                            onReleased: {
+                                if (isMomentary)
+                                    panel.paramEdited(panel.moduleData.id, modelData.param, 0.0, true)
+                            }
+                            onCanceled: {
+                                if (isMomentary)
+                                    panel.paramEdited(panel.moduleData.id, modelData.param, 0.0, false)
+                            }
+                            onClicked: {
+                                if (!isMomentary)
+                                    panel.paramEdited(panel.moduleData.id, modelData.param, activeBtn ? 0.0 : 1.0, true)
+                            }
                         }
                     }
                 }
@@ -591,7 +613,11 @@ Rectangle {
                     Layout.bottomMargin: panel.moduleData.staggeredSockets && panel.moduleData.outputs.length >= 2 ? 8 : 0
                     columns: panel.moduleData.staggeredSockets
                         ? 2
-                        : (panel.moduleData.hp >= 4 && panel.moduleData.outputs.length >= 3 ? 3 : (panel.moduleData.outputs.length >= 2 ? 2 : 1))
+                        : (panel.moduleData.hp >= 6 && panel.moduleData.outputs.length >= 4
+                            ? 4
+                            : (panel.moduleData.hp >= 4 && panel.moduleData.outputs.length >= 3 && panel.moduleData.outputs.length !== 8
+                                ? 3
+                                : (panel.moduleData.outputs.length >= 2 ? 2 : 1)))
                     columnSpacing: 2
                     rowSpacing: panel.moduleData.staggeredSockets ? 2 : 1
                     horizontalItemAlignment: Grid.AlignHCenter
@@ -652,7 +678,11 @@ Rectangle {
                     Layout.bottomMargin: panel.moduleData.staggeredSockets && panel.moduleData.inputs.length >= 2 ? 8 : 0
                     columns: panel.moduleData.staggeredSockets
                         ? 2
-                        : (panel.moduleData.hp >= 4 && panel.moduleData.inputs.length === 3 ? 3 : (panel.moduleData.inputs.length >= 2 && panel.moduleData.hp >= 3 ? 2 : 1))
+                        : (panel.moduleData.hp >= 6 && panel.moduleData.inputs.length >= 4
+                            ? 4
+                            : (panel.moduleData.hp >= 4 && panel.moduleData.inputs.length === 3
+                                ? 3
+                                : (panel.moduleData.inputs.length >= 2 ? 2 : 1)))
                     columnSpacing: 2
                     rowSpacing: panel.moduleData.staggeredSockets ? 2 : 1
                     horizontalItemAlignment: Grid.AlignHCenter

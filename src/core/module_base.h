@@ -119,19 +119,19 @@ inline PortDef makePort(const QString &id, const QString &label, SignalType sign
 inline ControlDef makeKnob(const QString &param, const QString &label, double minV, double maxV,
                            double defaultV, double stepV = 0.0, bool small = false,
                            const QStringList &positions = {}) {
-    return {param, label, param, ControlKind::Knob, minV, maxV, defaultV, stepV, {}, positions, small};
+    return {param, label, param, ControlKind::Knob, minV, maxV, defaultV, stepV, {}, positions, small, false};
 }
 
 inline ControlDef makeSwitch(const QString &param, const QString &label, double defaultV,
                              const QList<double> &values, const QStringList &positions = {}) {
     const double lo = values.isEmpty() ? 0.0 : *std::min_element(values.begin(), values.end());
     const double hi = values.isEmpty() ? 1.0 : *std::max_element(values.begin(), values.end());
-    return {param, label, param, ControlKind::Switch, lo, hi, defaultV, 1.0, values, positions, false};
+    return {param, label, param, ControlKind::Switch, lo, hi, defaultV, 1.0, values, positions, false, false};
 }
 
 inline ControlDef makeButton(const QString &param, const QString &label, double defaultV = 0.0,
-                             bool small = false) {
-    return {param, label, param, ControlKind::Button, 0.0, 1.0, defaultV, 1.0, {0.0, 1.0}, {}, small};
+                             bool small = false, bool momentary = false) {
+    return {param, label, param, ControlKind::Button, 0.0, 1.0, defaultV, 1.0, {0.0, 1.0}, {}, small, momentary};
 }
 
 } // namespace eurorack

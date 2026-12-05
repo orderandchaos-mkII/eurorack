@@ -31,6 +31,7 @@ QVariantMap controlToVariant(const eurorack::ControlDef &ctrl) {
     map.insert(QStringLiteral("defaultValue"), ctrl.defaultValue);
     map.insert(QStringLiteral("step"), ctrl.step);
     map.insert(QStringLiteral("small"), ctrl.small);
+    map.insert(QStringLiteral("momentary"), ctrl.momentary);
     map.insert(QStringLiteral("positions"), ctrl.positions);
     QVariantList vals;
     for (double v : ctrl.values)

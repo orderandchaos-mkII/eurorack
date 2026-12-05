@@ -22,7 +22,8 @@ enum class SignalType {
     Cv,
     Gate,
     Trigger,
-    Any
+    Any,
+    OctoLink
 };
 
 inline QString signalTypeName(SignalType type) {
@@ -31,6 +32,7 @@ inline QString signalTypeName(SignalType type) {
     case SignalType::Cv: return QStringLiteral("cv");
     case SignalType::Gate: return QStringLiteral("gate");
     case SignalType::Trigger: return QStringLiteral("trigger");
+    case SignalType::OctoLink: return QStringLiteral("octo-link");
     case SignalType::Any: return QStringLiteral("any");
     }
     return QStringLiteral("any");
@@ -65,6 +67,7 @@ struct ControlDef {
     QList<double> values;
     QStringList positions;
     bool small = false;
+    bool momentary = false;
 };
 
 struct SocketColumn {

@@ -15,11 +15,17 @@ Rectangle {
     function swatchColor(token) {
         let s = 2
         if (token === "module-color-one") s = 0
+        else if (token === "module-color-two") s = 1
         else if (token === "module-color-three") s = 2
+        else if (token === "module-color-four") s = 3
         else if (token === "module-color-five") s = 4
         else if (token === "module-color-six") s = 5
+        else if (token === "module-color-seven") s = 5
         else if (token === "module-color-eight") s = 6
+        else if (token === "module-color-nine") s = 3
+        else if (token === "module-color-ten") s = 4
         else if (token === "module-color-eleven") s = 7
+        else if (token === "module-color-twelve") s = 6
         return theme.light
             ? Qt.darker(theme.background, 1.04 + s * 0.03)
             : Qt.lighter(theme.background, 1.15 + s * 0.06)
