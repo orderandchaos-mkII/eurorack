@@ -18,6 +18,7 @@
 #include "mcpserver.h"
 #include "mprisservice.h"
 #include "patchscript.h"
+#include "rackgraphics.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -173,7 +174,10 @@ class EurorackTests : public QObject {
     Q_OBJECT
 
 private slots:
-    void initTestCase() { QQuickStyle::setStyle("Material"); }
+    void initTestCase() {
+        QQuickStyle::setStyle("Material");
+        eurorack::registerRackQmlTypes();
+    }
 
     void pluginRegistryValidatesContractsAtomically() {
         eurorack::PluginRegistry registry;
@@ -1389,6 +1393,14 @@ private slots:
         Backend backend(nullptr, false);
 
         QQmlApplicationEngine engine;
+        QTimer postSwitchGcTimer;
+        postSwitchGcTimer.setSingleShot(true);
+        postSwitchGcTimer.setInterval(20);
+        QObject::connect(&postSwitchGcTimer, &QTimer::timeout, &engine, [&engine]() {
+            engine.collectGarbage();
+        });
+        QObject::connect(&backend, &Backend::patchLoaded, &postSwitchGcTimer,
+                         qOverload<>(&QTimer::start));
         QStringList warnings;
         connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
             for (const auto &error : errors)
@@ -2044,10 +2056,15 @@ private slots:
         QCOMPARE(backend.moduleCount(), 7);
         QCOMPARE(backend.cableCount(), 9);
 
-        QQuickItem *vcaOutCable = item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"));
-        QVERIFY(vcaOutCable);
-        const double x1Before = vcaOutCable->property("x1").toDouble();
-        const double x2Before = vcaOutCable->property("x2").toDouble();
+        auto *cableOverlay = qobject_cast<eurorack::CableOverlayItem *>(
+            item(window->contentItem(), QStringLiteral("cableOverlay")));
+        QVERIFY(cableOverlay);
+
+        QVariantMap ep = cableOverlay->cableEndpoints(QStringLiteral("vca_1"), QStringLiteral("ch1Out"),
+                                                      QStringLiteral("out_1"), QStringLiteral("L"));
+        QVERIFY(ep.value(QStringLiteral("valid")).toBool());
+        const double x1Before = ep.value(QStringLiteral("x1")).toDouble();
+        const double x2Before = ep.value(QStringLiteral("x2")).toDouble();
         QVERIFY(x1Before > 100.0);
         QVERIFY(x2Before > x1Before);
 
@@ -2058,13 +2075,16 @@ private slots:
         QTest::qWait(160);
 
         // Attached cable to clk_1 must be gone from CableOverlay.
-        QVERIFY(item(window->contentItem(), QStringLiteral("cable-clk_1-clock-seq_1-clock")) == nullptr);
+        QVERIFY(!cableOverlay->cableEndpoints(QStringLiteral("clk_1"), QStringLiteral("clock"),
+                                              QStringLiteral("seq_1"), QStringLiteral("clock"))
+                     .value(QStringLiteral("valid")).toBool());
 
         // Surviving cable vca_1.ch1Out -> out_1.L must have shifted left by clk_1's width (40px)!
-        vcaOutCable = item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"));
-        QVERIFY(vcaOutCable);
-        const double x1AfterClk = vcaOutCable->property("x1").toDouble();
-        const double x2AfterClk = vcaOutCable->property("x2").toDouble();
+        ep = cableOverlay->cableEndpoints(QStringLiteral("vca_1"), QStringLiteral("ch1Out"),
+                                          QStringLiteral("out_1"), QStringLiteral("L"));
+        QVERIFY(ep.value(QStringLiteral("valid")).toBool());
+        const double x1AfterClk = ep.value(QStringLiteral("x1")).toDouble();
+        const double x2AfterClk = ep.value(QStringLiteral("x2")).toDouble();
         QVERIFY2(std::abs((x1Before - x1AfterClk) - 40.0) < 2.0,
                  qPrintable(QStringLiteral("Expected x1 shift -40px, got %1 -> %2").arg(x1Before).arg(x1AfterClk)));
         QVERIFY2(std::abs((x2Before - x2AfterClk) - 40.0) < 2.0,
@@ -2076,13 +2096,18 @@ private slots:
         QCOMPARE(backend.cableCount(), 6);
         QTest::qWait(160);
 
-        QVERIFY(item(window->contentItem(), QStringLiteral("cable-seq_1-cv-vco_1-vOct")) == nullptr);
-        QVERIFY(item(window->contentItem(), QStringLiteral("cable-vco_1-ramp-vcf_1-audio")) == nullptr);
+        QVERIFY(!cableOverlay->cableEndpoints(QStringLiteral("seq_1"), QStringLiteral("cv"),
+                                              QStringLiteral("vco_1"), QStringLiteral("vOct"))
+                     .value(QStringLiteral("valid")).toBool());
+        QVERIFY(!cableOverlay->cableEndpoints(QStringLiteral("vco_1"), QStringLiteral("ramp"),
+                                              QStringLiteral("vcf_1"), QStringLiteral("audio"))
+                     .value(QStringLiteral("valid")).toBool());
 
-        vcaOutCable = item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"));
-        QVERIFY(vcaOutCable);
-        const double x1AfterVco = vcaOutCable->property("x1").toDouble();
-        const double x2AfterVco = vcaOutCable->property("x2").toDouble();
+        ep = cableOverlay->cableEndpoints(QStringLiteral("vca_1"), QStringLiteral("ch1Out"),
+                                          QStringLiteral("out_1"), QStringLiteral("L"));
+        QVERIFY(ep.value(QStringLiteral("valid")).toBool());
+        const double x1AfterVco = ep.value(QStringLiteral("x1")).toDouble();
+        const double x2AfterVco = ep.value(QStringLiteral("x2")).toDouble();
         QVERIFY2(std::abs((x1AfterClk - x1AfterVco) - 60.0) < 2.0,
                  qPrintable(QStringLiteral("Expected x1 shift -60px, got %1 -> %2").arg(x1AfterClk).arg(x1AfterVco)));
         QVERIFY2(std::abs((x2AfterClk - x2AfterVco) - 60.0) < 2.0,
@@ -2216,15 +2241,18 @@ private slots:
 
         // --- 3. Click-to-patch (verifying other cables dim while patching!), right-click unplug, occupied-input Error Toast + dismiss ---
         const int cablesStart = backend.cableCount();
-        QQuickItem *existingCable = item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"));
-        QVERIFY(existingCable);
-        QCOMPARE(existingCable->opacity(), 1.0);
+        auto *cableOverlay = qobject_cast<eurorack::CableOverlayItem *>(
+            item(window->contentItem(), QStringLiteral("cableOverlay")));
+        QVERIFY(cableOverlay);
+        QVERIFY(cableOverlay->cableEndpoints(QStringLiteral("vca_1"), QStringLiteral("ch1Out"),
+                                             QStringLiteral("out_1"), QStringLiteral("L"))
+                    .value(QStringLiteral("valid")).toBool());
+        QCOMPARE(cableOverlay->cableOpacity(), 1.0);
         QVERIFY(clickItem(QStringLiteral("jack-out-vco_1-pulse")));
-        QTRY_VERIFY(existingCable->opacity() < 0.35); // Other cables dim while patching/dragging!
+        QTRY_VERIFY(cableOverlay->cableOpacity() < 0.35); // Other cables dim while patching/dragging!
         QVERIFY(clickItem(QStringLiteral("jack-in-vca_1-ch2In")));
         QTRY_COMPARE(backend.cableCount(), cablesStart + 1);
-        QTRY_VERIFY(item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L")) != nullptr
-                    && item(window->contentItem(), QStringLiteral("cable-vca_1-ch1Out-out_1-L"))->opacity() > 0.9); // Cables return to full opacity after connect!
+        QTRY_VERIFY(cableOverlay->cableOpacity() > 0.9); // Cables return to full opacity after connect!
 
         // Right-click unplugs that cable.
         QVERIFY(clickItem(QStringLiteral("jack-in-vca_1-ch2In"), Qt::RightButton));
@@ -2726,6 +2754,14 @@ private slots:
         QCoreApplication::installTranslator(&translator);
 
         QQmlApplicationEngine engine;
+        QTimer postSwitchGcTimer;
+        postSwitchGcTimer.setSingleShot(true);
+        postSwitchGcTimer.setInterval(20);
+        QObject::connect(&postSwitchGcTimer, &QTimer::timeout, &engine, [&engine]() {
+            engine.collectGarbage();
+        });
+        QObject::connect(&backend, &Backend::patchLoaded, &postSwitchGcTimer,
+                         qOverload<>(&QTimer::start));
         QStringList warnings;
         QObject::connect(&engine, &QQmlEngine::warnings, &engine, [&](const QList<QQmlError> &errs) {
             for (const QQmlError &e : errs)
@@ -2786,6 +2822,14 @@ private slots:
         QCoreApplication::installTranslator(&translator);
 
         QQmlApplicationEngine engine;
+        QTimer postSwitchGcTimer;
+        postSwitchGcTimer.setSingleShot(true);
+        postSwitchGcTimer.setInterval(20);
+        QObject::connect(&postSwitchGcTimer, &QTimer::timeout, &engine, [&engine]() {
+            engine.collectGarbage();
+        });
+        QObject::connect(&backend, &Backend::patchLoaded, &postSwitchGcTimer,
+                         qOverload<>(&QTimer::start));
         QStringList warnings;
         QObject::connect(&engine, &QQmlEngine::warnings, &engine, [&](const QList<QQmlError> &errs) {
             for (const QQmlError &e : errs)
@@ -2837,14 +2881,44 @@ private slots:
         // Also stress-switch across real user library patches if present locally (including huge 100+ module patches).
         const QString userPatchesDir = QDir::homePath() + QStringLiteral("/Music/Eurorack/Patches");
         if (QDir(userPatchesDir).exists()) {
+            auto readRssMb = []() -> double {
+                QFile f(QStringLiteral("/proc/self/status"));
+                if (!f.open(QIODevice::ReadOnly)) return 0.0;
+                const QList<QByteArray> lines = f.readAll().split('\n');
+                for (const QByteArray &line : lines) {
+                    if (line.startsWith("VmRSS:")) {
+                        const QList<QByteArray> parts = line.simplified().split(' ');
+                        if (parts.size() >= 2)
+                            return parts[1].toDouble() / 1024.0;
+                    }
+                }
+                return 0.0;
+            };
             const QStringList files = QDir(userPatchesDir).entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
             int checked = 0;
             for (const QString &fn : files) {
-                if (checked >= 8)
+                if (checked >= 15)
                     break;
-                backend.loadPatchFromFile(userPatchesDir + QLatin1Char('/') + fn);
+                QElapsedTimer t;
+                t.start();
+                const bool ok = backend.loadPatchFromFile(userPatchesDir + QLatin1Char('/') + fn);
+                const qint64 loadMs = t.elapsed();
+                t.restart();
+                QTest::qWait(50);
+                const qint64 uiMs = t.elapsed();
                 backend.refreshTelemetryNow();
-                QTest::qWait(20);
+                if (qEnvironmentVariableIntValue("EURORACK_PROFILE_SWITCH") == 1) {
+                    std::function<int(QQuickItem *)> countVisual = [&](QQuickItem *n) {
+                        int c = 1;
+                        for (QQuickItem *ch : n->childItems())
+                            c += countVisual(ch);
+                        return c;
+                    };
+                    const int itemCount = countVisual(window->contentItem());
+                    qInfo().noquote() << QStringLiteral("[%1] %2 ok=%3 mods=%4 cables=%5 load=%6ms ui=%7ms items=%8 rss=%9MB")
+                        .arg(checked).arg(fn).arg(ok).arg(backend.moduleCount()).arg(backend.cableCount())
+                        .arg(loadMs).arg(uiMs).arg(itemCount).arg(readRssMb(), 0, 'f', 1);
+                }
                 ++checked;
             }
         }

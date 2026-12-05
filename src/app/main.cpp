@@ -19,10 +19,15 @@
 #include <QTimer>
 #include <QUrl>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #include "backend.h"
 #include "mcpserver.h"
 #include "mprisservice.h"
 #include "portalfilepicker.h"
+#include "rackgraphics.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -178,6 +183,7 @@ int main(int argc, char *argv[]) {
     applyWindowIcon();
 
     QQuickStyle::setStyle("Material");
+    eurorack::registerRackQmlTypes();
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.
@@ -209,6 +215,17 @@ int main(int argc, char *argv[]) {
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+    QTimer postSwitchGcTimer;
+    postSwitchGcTimer.setSingleShot(true);
+    postSwitchGcTimer.setInterval(60);
+    QObject::connect(&postSwitchGcTimer, &QTimer::timeout, &engine, [&engine]() {
+        engine.collectGarbage();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    });
+    QObject::connect(&backend, &Backend::patchLoaded, &postSwitchGcTimer,
+                     qOverload<>(&QTimer::start));
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);

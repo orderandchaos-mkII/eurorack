@@ -15,33 +15,47 @@ class VcfModule : public CoreModuleBase {
 public:
     VcfModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("vcf"), ui, false, sr, bs),
-          m_cutoffSlew(sr, 2.0) {}
+          m_cutoffSlew(sr, 2.0),
+          m_pCutoff(bindParam(QStringLiteral("cutoff"))),
+          m_pRes(bindParam(QStringLiteral("resonance"))),
+          m_inAudio(bindInput(QStringLiteral("audio"))),
+          m_inCutoffCv(bindInput(QStringLiteral("cutoffCV"))),
+          m_inResCv(bindInput(QStringLiteral("resCV"))),
+          m_outLpf(bindOutput(QStringLiteral("lpf"))),
+          m_outBpf(bindOutput(QStringLiteral("bpf"))),
+          m_outHpf(bindOutput(QStringLiteral("hpf"))),
+          m_ledCutoff(bindLed(QStringLiteral("cutoff"))) {}
 
     void process() override {
-        const double cutoffKnob = clampVal(param(QStringLiteral("cutoff")), 0.0, 1.0);
-        const double cutoffHz = 20.0 * std::pow(1000.0, cutoffKnob);
-        const double baseRes = clampVal(param(QStringLiteral("resonance")), 0.0, 1.0);
+        const double cutoffKnob = clampVal(*m_pCutoff, 0.0, 1.0);
+        const double cutoffHz = 20.0 * fastExp2(cutoffKnob * 9.965784284662087);
+        const double baseRes = clampVal(*m_pRes, 0.0, 1.0);
 
-        const float *audioIn = m_inputs[QStringLiteral("audio")].data();
-        const float *cutoffCV = m_inputs[QStringLiteral("cutoffCV")].data();
-        const float *resCV = m_inputs[QStringLiteral("resCV")].data();
-        float *lpf = m_outputs[QStringLiteral("lpf")].data();
-        float *bpf = m_outputs[QStringLiteral("bpf")].data();
-        float *hpf = m_outputs[QStringLiteral("hpf")].data();
+        const float *audioIn = m_inAudio;
+        const float *cutoffCV = m_inCutoffCv;
+        const float *resCV = m_inResCv;
+        float *lpf = m_outLpf;
+        float *bpf = m_outBpf;
+        float *hpf = m_outHpf;
+        const double invSr = 1.0 / static_cast<double>(m_sampleRate);
 
         for (int i = 0; i < m_blockSize; ++i) {
-            const double cvMod = clampVal(finiteOr(cutoffCV[i]), 0.0, 5.0) / 5.0;
-            const double modulatedHz = cutoffHz * std::pow(4.0, cvMod);
-            const double res = clampVal(baseRes + finiteOr(resCV[i]) / 10.0, 0.0, 1.1);
+            const double cvMod = clampVal(finiteOr(cutoffCV[i]), 0.0, 5.0) * 0.2;
+            const double modulatedHz = (cvMod > 0.0) ? (cutoffHz * fastExp2(2.0 * cvMod)) : cutoffHz;
+            const double res = clampVal(baseRes + finiteOr(resCV[i]) * 0.1, 0.0, 1.1);
             const double k = res * 4.0;
 
             const double cutoffSmooth = m_cutoffSlew.process(modulatedHz);
-            const double fc = clampVal(cutoffSmooth / m_sampleRate, 0.0001, 0.45);
-            const double g = std::tan(kPi * fc);
-            const double G = g / (1.0 + g);
+            const double fc = clampVal(cutoffSmooth * invSr, 0.0001, 0.45);
+            if (std::abs(fc - m_lastFc) > 1e-7) {
+                const double g = fastTanPi(fc);
+                m_cachedG = g / (1.0 + g);
+                m_lastFc = fc;
+            }
+            const double G = m_cachedG;
 
             const double compensation = 1.0 + k * 0.5;
-            double input = (finiteOr(audioIn[i]) / 5.0) * compensation;
+            double input = (finiteOr(audioIn[i]) * 0.2) * compensation;
             if (res >= 0.98 && !m_selfOscSeeded) {
                 input += 1e-9;
                 m_selfOscSeeded = true;
@@ -50,7 +64,7 @@ public:
             }
 
             const double feedback = std::isfinite(m_delay[3]) ? m_delay[3] : 0.0;
-            const double u = input - std::tanh(feedback * k);
+            const double u = input - fastTanh(feedback * k);
 
             for (int p = 0; p < 4; ++p) {
                 const double prevStage = (p == 0) ? u : m_stage[static_cast<size_t>(p - 1)];
@@ -69,7 +83,7 @@ public:
             hpf[i] = static_cast<float>(softLimitVoltage((u - m_stage[1]) * 5.0, 5.0));
         }
 
-        m_leds[QStringLiteral("cutoff")] = cutoffKnob;
+        *m_ledCutoff = cutoffKnob;
     }
 
     void reset() override {
@@ -78,6 +92,7 @@ public:
         m_delay.fill(0.0);
         m_cutoffSlew.reset(0.0);
         m_selfOscSeeded = false;
+        m_lastFc = -1.0;
     }
 
 private:
@@ -85,6 +100,17 @@ private:
     std::array<double, 4> m_delay{};
     SlewFilter m_cutoffSlew;
     bool m_selfOscSeeded = false;
+    double m_lastFc = -1.0;
+    double m_cachedG = 0.0;
+    const double *m_pCutoff = nullptr;
+    const double *m_pRes = nullptr;
+    const float *m_inAudio = nullptr;
+    const float *m_inCutoffCv = nullptr;
+    const float *m_inResCv = nullptr;
+    float *m_outLpf = nullptr;
+    float *m_outBpf = nullptr;
+    float *m_outHpf = nullptr;
+    double *m_ledCutoff = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -93,6 +119,9 @@ private:
 class AnalogVcfModule : public CoreModuleBase {
 public:
     static constexpr double kDiodeBias = 0.24;
+    static constexpr double kDiodeZero = 0.23337295770778074;  // 0.24 / sqrt(1 + 0.24^2)
+    static constexpr double kDiodeScale = 1.0876424476707958;  // (1 + 0.24^2)^1.5
+    static constexpr double kLog2Of1000 = 9.965784284662087;
     static constexpr double kLn2OverLn1000 = 0.10034333188799373; // ln(2) / ln(1000)
 
     AnalogVcfModule(const UiContract &ui, int sr, int bs)
@@ -107,7 +136,21 @@ public:
           m_slewRes(sr, 3.0),
           m_slewDrive(sr, 3.0),
           m_slewCvAmt(sr, 3.0),
-          m_slewResp(sr, 3.0) {
+          m_slewResp(sr, 3.0),
+          m_pCutoff(bindParam(QStringLiteral("cutoff"))),
+          m_pRes(bindParam(QStringLiteral("resonance"))),
+          m_pDrive(bindParam(QStringLiteral("drive"))),
+          m_pCvAmt(bindParam(QStringLiteral("cvAmt"))),
+          m_pResp(bindParam(QStringLiteral("response"))),
+          m_pMode(bindParam(QStringLiteral("mode"))),
+          m_inL(bindInput(QStringLiteral("inL"))),
+          m_inR(bindInput(QStringLiteral("inR"))),
+          m_inCutCv(bindInput(QStringLiteral("cutoffCV"))),
+          m_inResCv(bindInput(QStringLiteral("resCV"))),
+          m_inDrvCv(bindInput(QStringLiteral("driveCV"))),
+          m_outL(bindOutput(QStringLiteral("outL"))),
+          m_outR(bindOutput(QStringLiteral("outR"))),
+          m_ledActive(bindLed(QStringLiteral("active"))) {
         const double k = std::tan(kPi * std::min(24000.0, 0.25 * sr) / sr);
         const double norm = 1.0 / (1.0 + std::sqrt(2.0) * k + k * k);
         m_wbB0 = k * k * norm;
@@ -128,12 +171,12 @@ public:
     }
 
     void process() override {
-        const double cutoffKnob = clampVal(param(QStringLiteral("cutoff")), 0.0, 1.0);
-        const double resKnob = clampVal(param(QStringLiteral("resonance")), 0.0, 1.0);
-        const double driveKnob = clampVal(param(QStringLiteral("drive")), 0.0, 1.0);
-        const double cvAmtKnob = clampVal(param(QStringLiteral("cvAmt")), -1.0, 1.0);
-        const double respKnob = clampVal(param(QStringLiteral("response")), 0.0, 1.0);
-        const int targetMode = static_cast<int>(clampVal(std::round(param(QStringLiteral("mode"))), 0.0, 2.0));
+        const double cutoffKnob = clampVal(*m_pCutoff, 0.0, 1.0);
+        const double resKnob = clampVal(*m_pRes, 0.0, 1.0);
+        const double driveKnob = clampVal(*m_pDrive, 0.0, 1.0);
+        const double cvAmtKnob = clampVal(*m_pCvAmt, -1.0, 1.0);
+        const double respKnob = clampVal(*m_pResp, 0.0, 1.0);
+        const int targetMode = static_cast<int>(clampVal(std::round(*m_pMode), 0.0, 2.0));
 
         if (m_first) {
             m_slewCutoff.reset(cutoffKnob);
@@ -150,16 +193,16 @@ public:
             m_copyLeftToRight = false;
         }
 
-        const float *inL = m_inputs[QStringLiteral("inL")].data();
-        const float *inR = m_inRConnected ? m_inputs[QStringLiteral("inR")].data() : inL;
-        const float *cutCv = m_inputs[QStringLiteral("cutoffCV")].data();
-        const float *resCv = m_inputs[QStringLiteral("resCV")].data();
-        const float *drvCv = m_inputs[QStringLiteral("driveCV")].data();
-        float *outL = m_outputs[QStringLiteral("outL")].data();
-        float *outR = m_outputs[QStringLiteral("outR")].data();
+        const float *inL = m_inL;
+        const float *inR = m_inRConnected ? m_inR : inL;
+        const float *cutCv = m_inCutCv;
+        const float *resCv = m_inResCv;
+        const float *drvCv = m_inDrvCv;
+        float *outL = m_outL;
+        float *outR = m_outR;
 
         const double sr = static_cast<double>(m_sampleRate);
-        const double osSr = sr * static_cast<double>(m_factor);
+        const double invOsSr = 1.0 / (sr * static_cast<double>(m_factor));
         double peak = 0.0;
 
         for (int i = 0; i < m_blockSize; ++i) {
@@ -169,6 +212,7 @@ public:
                     m_currentMode = targetMode;
                     m_ch[0].resetFilter();
                     m_ch[1].resetFilter();
+                    m_lastCutNorm = -1e9;
                 }
             } else if (m_fade < 1.0) {
                 m_fade = std::min(1.0, m_fade + m_fadeStep);
@@ -181,13 +225,20 @@ public:
             const double sResp = m_slewResp.process(respKnob);
 
             const double cutNorm = sCut + clampVal(finiteOr(cutCv[i]), -5.0, 5.0) * sCvAmt * kLn2OverLn1000;
-            const double hz = clampVal(20.0 * std::pow(1000.0, cutNorm), 10.0, sr * 0.45);
-            const double res = clampVal(sRes + finiteOr(resCv[i]) / 5.0, 0.0, 1.0);
-            const double drv = 1.0 + 4.0 * clampVal(sDrv + finiteOr(drvCv[i]) / 5.0, 0.0, 1.0);
+            if (std::abs(cutNorm - m_lastCutNorm) > 1e-7) {
+                const double hz = clampVal(20.0 * fastExp2(cutNorm * kLog2Of1000), 10.0, sr * 0.45);
+                const double g = fastTanPi(clampVal(hz * invOsSr, 0.00005, 0.45));
+                m_cachedG = g;
+                m_cachedPole = g / (1.0 + g);
+                m_cachedDiodePole = (2.0 * g) / (1.0 + 2.0 * g);
+                m_lastCutNorm = cutNorm;
+            }
+            const double g = m_cachedG;
+            const double pole = m_cachedPole;
+            const double firstPole = (m_currentMode == 0) ? m_cachedDiodePole : pole;
 
-            const double g = std::tan(kPi * clampVal(hz / osSr, 0.00005, 0.45));
-            const double pole = g / (1.0 + g);
-            const double firstPole = (m_currentMode == 0) ? ((2.0 * g) / (1.0 + 2.0 * g)) : pole;
+            const double res = clampVal(sRes + finiteOr(resCv[i]) * 0.2, 0.0, 1.0);
+            const double drv = 1.0 + 4.0 * clampVal(sDrv + finiteOr(drvCv[i]) * 0.2, 0.0, 1.0);
             const double fbOrDenom = (m_currentMode == 2)
                                          ? (1.0 + g * (g + (1.8 - 1.68 * res)))
                                          : ((m_currentMode == 0 ? 4.1 : 4.4) * res);
@@ -205,8 +256,7 @@ public:
             peak = std::max(peak, std::max(std::abs(yL), std::abs(yR)));
         }
 
-        m_leds[QStringLiteral("active")] =
-            clampVal(std::max(peak / 5.0, m_leds[QStringLiteral("active")] * m_ledDecay), 0.0, 1.0);
+        *m_ledActive = clampVal(std::max(peak * 0.2, (*m_ledActive) * m_ledDecay), 0.0, 1.0);
     }
 
     void reset() override {
@@ -255,19 +305,8 @@ private:
         }
     };
 
-    static double diodeZero() {
-        static const double z = kDiodeBias / std::sqrt(1.0 + kDiodeBias * kDiodeBias);
-        return z;
-    }
-    static double diodeScale() {
-        static const double s = std::pow(1.0 + kDiodeBias * kDiodeBias, 1.5);
-        return s;
-    }
-
     static double stepLadder(Channel &ch, double input, double pole, double firstPole,
                              double feedback, bool diode) {
-        const double dZero = diodeZero();
-        const double dScale = diodeScale();
         double lo = input - 9.0;
         double hi = input + 9.0;
         double u = clampVal(input - feedback * ch.lastLow, lo, hi);
@@ -279,8 +318,8 @@ private:
                 const double p = (j == 0) ? firstPole : pole;
                 const double arg = diode ? (x + kDiodeBias) : x;
                 const double g = 1.0 / std::sqrt(1.0 + arg * arg);
-                const double curved = diode ? ((arg * g - dZero) * dScale) : (arg * g);
-                deriv *= p * g * g * g * (diode ? dScale : 1.0);
+                const double curved = diode ? ((arg * g - kDiodeZero) * kDiodeScale) : (arg * g);
+                deriv *= p * g * g * g * (diode ? kDiodeScale : 1.0);
                 x = ch.state[static_cast<size_t>(j)] + p * (curved - ch.state[static_cast<size_t>(j)]);
                 stages[static_cast<size_t>(j)] = x;
             }
@@ -375,6 +414,24 @@ private:
     bool m_first = true;
     bool m_inRConnected = false;
     bool m_copyLeftToRight = false;
+    double m_lastCutNorm = -1e9;
+    double m_cachedG = 0.0;
+    double m_cachedPole = 0.0;
+    double m_cachedDiodePole = 0.0;
+    const double *m_pCutoff = nullptr;
+    const double *m_pRes = nullptr;
+    const double *m_pDrive = nullptr;
+    const double *m_pCvAmt = nullptr;
+    const double *m_pResp = nullptr;
+    const double *m_pMode = nullptr;
+    const float *m_inL = nullptr;
+    const float *m_inR = nullptr;
+    const float *m_inCutCv = nullptr;
+    const float *m_inResCv = nullptr;
+    const float *m_inDrvCv = nullptr;
+    float *m_outL = nullptr;
+    float *m_outR = nullptr;
+    double *m_ledActive = nullptr;
 };
 
 // ---------------------------------------------------------------------------

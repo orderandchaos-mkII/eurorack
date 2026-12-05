@@ -65,22 +65,34 @@ private:
 class SeqModule : public CoreModuleBase {
 public:
     SeqModule(const UiContract &ui, int sr, int bs)
-        : CoreModuleBase(QStringLiteral("seq"), ui, false, sr, bs) {
-        m_leds[QStringLiteral("step1")] = 1.0;
+        : CoreModuleBase(QStringLiteral("seq"), ui, false, sr, bs),
+          m_pRange(bindParam(QStringLiteral("range"))),
+          m_pLength(bindParam(QStringLiteral("length"))),
+          m_pDirection(bindParam(QStringLiteral("direction"))),
+          m_inClock(bindInput(QStringLiteral("clock"))),
+          m_inReset(bindInput(QStringLiteral("reset"))),
+          m_outCv(bindOutput(QStringLiteral("cv"))),
+          m_outGate(bindOutput(QStringLiteral("gate"))) {
+        for (int s = 0; s < 8; ++s) {
+            m_pSteps[static_cast<size_t>(s)] = bindParam(QStringLiteral("step%1").arg(s + 1));
+            m_pGates[static_cast<size_t>(s)] = bindParam(QStringLiteral("gate%1").arg(s + 1));
+            m_ledSteps[static_cast<size_t>(s)] = bindLed(QStringLiteral("step%1").arg(s + 1));
+        }
+        *m_ledSteps[0] = 1.0;
     }
 
     void process() override {
         static constexpr std::array<double, 3> kRanges{1.0, 2.0, 4.0};
-        int rangeIdx = static_cast<int>(clampVal(std::round(param(QStringLiteral("range"))), 0.0, 2.0));
-        double rangeMult = kRanges[static_cast<size_t>(rangeIdx)];
-        int seqLength = static_cast<int>(clampVal(std::round(param(QStringLiteral("length"))), 1.0, 8.0));
-        int dir = static_cast<int>(clampVal(std::round(param(QStringLiteral("direction"))), 0.0, 7.0));
+        const int rangeIdx = static_cast<int>(clampVal(std::round(*m_pRange), 0.0, 2.0));
+        const double rangeMult = kRanges[static_cast<size_t>(rangeIdx)];
+        const int seqLength = static_cast<int>(clampVal(std::round(*m_pLength), 1.0, 8.0));
+        const int dir = static_cast<int>(clampVal(std::round(*m_pDirection), 0.0, 7.0));
 
         std::array<double, 8> stepVals{};
         std::array<bool, 8> gateVals{};
         for (int s = 0; s < 8; ++s) {
-            stepVals[static_cast<size_t>(s)] = clampVal(param(QStringLiteral("step%1").arg(s + 1)), 0.0, 1.0);
-            gateVals[static_cast<size_t>(s)] = param(QStringLiteral("gate%1").arg(s + 1)) >= 0.5;
+            stepVals[static_cast<size_t>(s)] = clampVal(*m_pSteps[static_cast<size_t>(s)], 0.0, 1.0);
+            gateVals[static_cast<size_t>(s)] = *m_pGates[static_cast<size_t>(s)] >= 0.5;
         }
 
         if (m_currentStep >= seqLength) {
@@ -93,13 +105,13 @@ public:
             m_lastDirection = dir;
         }
 
-        const float *clockIn = m_inputs[QStringLiteral("clock")].data();
-        const float *resetIn = m_inputs[QStringLiteral("reset")].data();
-        float *cvOut = m_outputs[QStringLiteral("cv")].data();
-        float *gateOut = m_outputs[QStringLiteral("gate")].data();
+        const float *clockIn = m_inClock;
+        const float *resetIn = m_inReset;
+        float *cvOut = m_outCv;
+        float *gateOut = m_outGate;
 
         for (int i = 0; i < m_blockSize; ++i) {
-            bool resetActive = std::isfinite(resetIn[i]) && resetIn[i] >= 3.0f;
+            const bool resetActive = std::isfinite(resetIn[i]) && resetIn[i] >= 3.0f;
             if (resetActive && !m_lastReset) {
                 m_currentStep = 0;
                 m_pendulumDir = 1;
@@ -107,7 +119,7 @@ public:
             }
             m_lastReset = resetActive;
 
-            bool clockActive = std::isfinite(clockIn[i]) && clockIn[i] >= 3.0f;
+            const bool clockActive = std::isfinite(clockIn[i]) && clockIn[i] >= 3.0f;
             if (!resetActive && clockActive && !m_lastClock)
                 advanceStep(seqLength, dir);
             m_lastClock = clockActive;
@@ -116,8 +128,8 @@ public:
             gateOut[i] = (clockActive && gateVals[static_cast<size_t>(m_currentStep)]) ? 10.0f : 0.0f;
         }
 
-        for (int s = 1; s <= 8; ++s)
-            m_leds[QStringLiteral("step%1").arg(s)] = (s - 1 == m_currentStep) ? 1.0 : 0.0;
+        for (int s = 0; s < 8; ++s)
+            *m_ledSteps[static_cast<size_t>(s)] = (s == m_currentStep) ? 1.0 : 0.0;
     }
 
     void reset() override {
@@ -128,7 +140,7 @@ public:
         m_pendulumDir = 1;
         m_playsOnStep = 1;
         m_lastDirection = -1;
-        m_leds[QStringLiteral("step1")] = 1.0;
+        *m_ledSteps[0] = 1.0;
     }
 
 private:
@@ -196,6 +208,16 @@ private:
     int m_playsOnStep = 1;
     int m_lastDirection = -1;
     Pcg32 m_rng{17};
+    const double *m_pRange = nullptr;
+    const double *m_pLength = nullptr;
+    const double *m_pDirection = nullptr;
+    std::array<const double *, 8> m_pSteps{};
+    std::array<const double *, 8> m_pGates{};
+    const float *m_inClock = nullptr;
+    const float *m_inReset = nullptr;
+    float *m_outCv = nullptr;
+    float *m_outGate = nullptr;
+    std::array<double *, 8> m_ledSteps{};
 };
 
 // ---------------------------------------------------------------------------

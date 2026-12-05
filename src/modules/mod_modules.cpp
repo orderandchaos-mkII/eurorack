@@ -265,40 +265,43 @@ private:
 class OchdModule : public CoreModuleBase {
 public:
     OchdModule(const UiContract &ui, int sr, int bs)
-        : CoreModuleBase(QStringLiteral("ochd"), ui, false, sr, bs) {
-        for (int c = 0; c < 8; ++c)
+        : CoreModuleBase(QStringLiteral("ochd"), ui, false, sr, bs),
+          m_pRate(bindParam(QStringLiteral("rate"))),
+          m_pCvAmt(bindParam(QStringLiteral("rateCvAmt"))),
+          m_inCv(bindInput(QStringLiteral("rateCV"))) {
+        for (int c = 0; c < 8; ++c) {
             m_phases[static_cast<size_t>(c)] = static_cast<double>(c) * 0.137;
+            m_outs[static_cast<size_t>(c)] = bindOutput(QStringLiteral("out%1").arg(c + 1));
+            m_ledOuts[static_cast<size_t>(c)] = bindLed(QStringLiteral("led%1").arg(c + 1));
+        }
     }
 
     void process() override {
         static constexpr std::array<double, 8> kRatios{1.0, 0.54, 0.29, 0.16, 0.087, 0.047, 0.026, 0.014};
         static constexpr double kMinBaseFreq = 1.0 / (1500.0 * 0.014);
-        static constexpr double kMaxBaseFreq = 160.0;
-        const double rate = clampVal(param(QStringLiteral("rate")), 0.0, 1.0);
-        const double cvAmt = clampVal(param(QStringLiteral("rateCvAmt")), -1.0, 1.0);
-        const float *cvIn = m_inputs[QStringLiteral("rateCV")].data();
-
-        std::array<float *, 8> outs{};
-        for (int c = 0; c < 8; ++c)
-            outs[static_cast<size_t>(c)] = m_outputs[QStringLiteral("out%1").arg(c + 1)].data();
+        static constexpr double kLog2Span = 11.714245517666122; // log2(160 / (1/21))
+        const double rate = clampVal(*m_pRate, 0.0, 1.0);
+        const double cvAmt = clampVal(*m_pCvAmt, -1.0, 1.0);
+        const float *cvIn = m_inCv;
+        const double invSr = 1.0 / static_cast<double>(m_sampleRate);
 
         std::array<double, 8> lastVal{};
         for (int i = 0; i < m_blockSize; ++i) {
-            const double rawRate = rate + (clampVal(finiteOr(cvIn[i]), -5.0, 5.0) / 5.0) * cvAmt;
+            const double rawRate = rate + (clampVal(finiteOr(cvIn[i]), -5.0, 5.0) * 0.2) * cvAmt;
             const bool stalled = rawRate < 0.0;
             const double effRate = clampVal(rawRate, 0.0, 1.0);
-            const double baseHz = kMinBaseFreq * std::pow(kMaxBaseFreq / kMinBaseFreq, effRate);
+            const double baseInc = (kMinBaseFreq * fastExp2(effRate * kLog2Span)) * invSr;
             for (int c = 0; c < 8; ++c) {
                 double &ph = m_phases[static_cast<size_t>(c)];
                 if (!stalled)
-                    ph = wrapPhase(ph + (baseHz * kRatios[static_cast<size_t>(c)]) / m_sampleRate);
+                    ph = wrapPhase(ph + baseInc * kRatios[static_cast<size_t>(c)]);
                 const double tri = (4.0 * std::abs(ph - 0.5) - 1.0) * 5.0;
-                outs[static_cast<size_t>(c)][i] = static_cast<float>(tri);
+                m_outs[static_cast<size_t>(c)][i] = static_cast<float>(tri);
                 lastVal[static_cast<size_t>(c)] = tri;
             }
         }
         for (int c = 0; c < 8; ++c)
-            m_leds[QStringLiteral("led%1").arg(c + 1)] = clampVal((lastVal[static_cast<size_t>(c)] + 5.0) / 10.0);
+            *m_ledOuts[static_cast<size_t>(c)] = clampVal((lastVal[static_cast<size_t>(c)] + 5.0) * 0.1);
     }
 
     void reset() override {
@@ -309,6 +312,11 @@ public:
 
 private:
     std::array<double, 8> m_phases{};
+    const double *m_pRate = nullptr;
+    const double *m_pCvAmt = nullptr;
+    const float *m_inCv = nullptr;
+    std::array<float *, 8> m_outs{};
+    std::array<double *, 8> m_ledOuts{};
 };
 
 // 5. RND - Deterministic Seeded Random Voltage Generator (0..10V, RC Smooth + 10ms Gate)

@@ -1,6 +1,5 @@
 import QtQuick
-import QtQuick.Controls
-import QtQuick.Controls.Material
+import Eurorack 1.0
 
 Item {
     id: root
@@ -45,46 +44,22 @@ Item {
         anchors.centerIn: parent
         spacing: 1
 
-        Item {
+        RackJackItem {
             id: socketOuter
             width: root.socketSize
             height: root.socketSize
             anchors.horizontalCenter: parent.horizontalCenter
 
-            readonly property color okColor: theme.colors.green || theme.accent
-            readonly property bool showHalo: root.isOutput || root.activeSource || root.compatibleTarget || root.dropTarget || jackMouse.containsMouse
-
-            // Outer halo ring (hardware MSAA circle — instant load even on 128+ module patches)
-            Rectangle {
-                anchors.fill: parent
-                radius: width * 0.5
-                antialiasing: true
-                color: root.dropTarget ? Qt.alpha(socketOuter.okColor, 0.28) : "transparent"
-                border.width: socketOuter.showHalo ? ((root.dropTarget || root.activeSource || jackMouse.containsMouse) ? 1.7 : 1.25) : 0
-                border.color: (root.compatibleTarget || root.dropTarget) ? socketOuter.okColor : theme.accent
-            }
-
-            // Socket sleeve / hex-nut face
-            Rectangle {
-                anchors.centerIn: parent
-                width: root.socketSize - 4
-                height: root.socketSize - 4
-                radius: width * 0.5
-                antialiasing: true
-                color: (root.connected || root.activeSource) ? theme.accent : theme.background
-                border.width: 1.3
-                border.color: Qt.alpha(theme.foreground, 0.88)
-
-                // Center 3.5mm jack bore
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: Math.round(parent.width * 0.48)
-                    height: width
-                    radius: width * 0.5
-                    antialiasing: true
-                    color: theme.foreground
-                }
-            }
+            isOutput: root.isOutput
+            connected: root.connected
+            activeSource: root.activeSource
+            compatibleTarget: root.compatibleTarget
+            dropTarget: root.dropTarget
+            hovered: jackMouse.containsMouse
+            backgroundColor: theme.background
+            foregroundColor: theme.foreground
+            accentColor: theme.accent
+            okColor: theme.colors.green || theme.accent
 
             MouseArea {
                 id: jackMouse
@@ -159,7 +134,7 @@ Item {
             }
         }
 
-        Label {
+        Text {
             width: root.implicitWidth
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight

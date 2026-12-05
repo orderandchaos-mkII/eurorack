@@ -2,9 +2,17 @@
 
 #include "pluginregistry.h"
 
+#include <map>
+
 namespace eurorack {
 
 // Shared base implementing the DspModule buffer/param/LED contract for built-in and plugin modules.
+// Established RT performance pattern:
+//   - Params live in a pointer-stable std::vector<double> sized once in the constructor.
+//   - LEDs live in a pointer-stable std::map<QString, double> (references never invalidate).
+//   - Inputs/outputs are pre-allocated fixed-size std::vector<float> buffers.
+//   - Subclasses bind raw pointers once in their constructor via bindParam/bindInput/bindOutput/bindLed
+//     so process() executes with ZERO QHash lookups and ZERO heap allocations on the RT audio thread.
 class CoreModuleBase : public DspModule {
 public:
     CoreModuleBase(const QString &typeId, const UiContract &ui, bool audioOutput, int sampleRate, int blockSize)
@@ -12,12 +20,31 @@ public:
           m_typeId(typeId),
           m_ui(ui),
           m_audioOutput(audioOutput) {
-        for (const ControlDef &p : m_ui.knobs)
-            m_params.insert(p.param, p.defaultValue);
-        for (const ControlDef &p : m_ui.switches)
-            m_params.insert(p.param, p.defaultValue);
-        for (const ControlDef &p : m_ui.buttons)
-            m_params.insert(p.param, p.defaultValue);
+        const qsizetype totalParams = m_ui.knobs.size() + m_ui.switches.size() + m_ui.buttons.size();
+        m_paramSlots.reserve(static_cast<size_t>(totalParams));
+        m_paramMeta.reserve(static_cast<size_t>(totalParams));
+        m_paramNames.reserve(static_cast<size_t>(totalParams));
+
+        auto registerControls = [&](const QList<ControlDef> &list) {
+            for (const ControlDef &p : list) {
+                const auto existing = m_paramIndex.constFind(p.param);
+                if (existing != m_paramIndex.constEnd()) {
+                    const size_t idx = static_cast<size_t>(existing.value());
+                    m_paramSlots[idx] = p.defaultValue;
+                    m_paramMeta[idx] = {p.min, p.max, p.step, p.defaultValue};
+                    continue;
+                }
+                const int idx = static_cast<int>(m_paramSlots.size());
+                m_paramIndex.insert(p.param, idx);
+                m_paramNames.push_back(p.param);
+                m_paramSlots.push_back(p.defaultValue);
+                m_paramMeta.push_back({p.min, p.max, p.step, p.defaultValue});
+            }
+        };
+        registerControls(m_ui.knobs);
+        registerControls(m_ui.switches);
+        registerControls(m_ui.buttons);
+
         for (const PortDef &raw : m_ui.inputs) {
             PortDef p = PluginRegistry::normalizePort(raw, true);
             m_inputs.insert(p.port, std::vector<float>(static_cast<size_t>(blockSize),
@@ -28,33 +55,43 @@ public:
             m_outputs.insert(p.port, std::vector<float>(static_cast<size_t>(blockSize), 0.0f));
         }
         for (const QString &led : m_ui.leds)
-            m_leds.insert(led, 0.0);
+            m_leds.emplace(led, 0.0);
     }
 
     QString typeId() const override { return m_typeId; }
     bool isAudioOutput() const override { return m_audioOutput; }
 
-    bool hasParam(const QString &id) const override { return m_params.contains(id); }
-    QHash<QString, double> allParams() const override { return m_params; }
+    bool hasParam(const QString &id) const override { return m_paramIndex.contains(id); }
 
-    void setParam(const QString &id, double value) override {
-        auto applyFrom = [&](const QList<ControlDef> &list) -> bool {
-            for (const ControlDef &ctrl : list) {
-                if (ctrl.param != id)
-                    continue;
-                double clamped = clampVal(finiteOr(value, ctrl.defaultValue), ctrl.min, ctrl.max);
-                if (ctrl.step > 0.0)
-                    clamped = std::round((clamped - ctrl.min) / ctrl.step) * ctrl.step + ctrl.min;
-                m_params.insert(id, clampVal(clamped, ctrl.min, ctrl.max));
-                return true;
-            }
-            return false;
-        };
-        if (applyFrom(m_ui.knobs) || applyFrom(m_ui.switches) || applyFrom(m_ui.buttons))
-            return;
+    QHash<QString, double> allParams() const override {
+        QHash<QString, double> out;
+        out.reserve(static_cast<qsizetype>(m_paramSlots.size()));
+        for (size_t i = 0; i < m_paramSlots.size(); ++i)
+            out.insert(m_paramNames[i], m_paramSlots[i]);
+        return out;
     }
 
-    double param(const QString &id) const override { return m_params.value(id, 0.0); }
+    void setParam(const QString &id, double value) override {
+        const auto it = m_paramIndex.constFind(id);
+        if (it == m_paramIndex.constEnd())
+            return;
+        const size_t idx = static_cast<size_t>(it.value());
+        const ParamMeta &ctrl = m_paramMeta[idx];
+        double clamped = clampVal(finiteOr(value, ctrl.defaultValue), ctrl.min, ctrl.max);
+        if (ctrl.step > 0.0)
+            clamped = std::round((clamped - ctrl.min) / ctrl.step) * ctrl.step + ctrl.min;
+        m_paramSlots[idx] = clampVal(clamped, ctrl.min, ctrl.max);
+    }
+
+    double param(const QString &id) const override {
+        const auto it = m_paramIndex.constFind(id);
+        return it != m_paramIndex.constEnd() ? m_paramSlots[static_cast<size_t>(it.value())] : 0.0;
+    }
+
+    const double *paramPointer(const QString &id) const override {
+        const auto it = m_paramIndex.constFind(id);
+        return it != m_paramIndex.constEnd() ? &m_paramSlots[static_cast<size_t>(it.value())] : nullptr;
+    }
 
     float *inputBuffer(const QString &port) override {
         auto it = m_inputs.find(port);
@@ -76,8 +113,23 @@ public:
         return it != m_outputs.constEnd() ? static_cast<int>(it.value().size()) : 0;
     }
 
-    QHash<QString, double> leds() const override { return m_leds; }
-    double ledValue(const QString &ledId) const override { return m_leds.value(ledId, 0.0); }
+    QHash<QString, double> leds() const override {
+        QHash<QString, double> out;
+        out.reserve(static_cast<qsizetype>(m_leds.size()));
+        for (const auto &kv : m_leds)
+            out.insert(kv.first, kv.second);
+        return out;
+    }
+
+    double ledValue(const QString &ledId) const override {
+        const auto it = m_leds.find(ledId);
+        return it != m_leds.end() ? it->second : 0.0;
+    }
+
+    const double *ledPointer(const QString &ledId) const override {
+        const auto it = m_leds.find(ledId);
+        return it != m_leds.end() ? &it->second : nullptr;
+    }
 
     void resetBaseBuffers() {
         for (const PortDef &raw : m_ui.inputs) {
@@ -87,18 +139,50 @@ public:
         }
         for (auto it = m_outputs.begin(); it != m_outputs.end(); ++it)
             std::fill(it.value().begin(), it.value().end(), 0.0f);
-        for (auto it = m_leds.begin(); it != m_leds.end(); ++it)
-            it.value() = 0.0;
+        for (auto &kv : m_leds)
+            kv.second = 0.0;
     }
 
 protected:
+    // Zero-lookup constructor binding helpers for hot RT process() loops.
+    const double *bindParam(const QString &id) const {
+        const double *ptr = paramPointer(id);
+        return ptr ? ptr : &kZeroParam;
+    }
+
+    const float *bindInput(const QString &port) const {
+        const auto it = m_inputs.constFind(port);
+        return it != m_inputs.constEnd() ? it.value().data() : nullptr;
+    }
+
+    float *bindOutput(const QString &port) {
+        auto it = m_outputs.find(port);
+        return it != m_outputs.end() ? it.value().data() : nullptr;
+    }
+
+    double *bindLed(const QString &ledId) {
+        return &m_leds[ledId];
+    }
+
+    struct ParamMeta {
+        double min = 0.0;
+        double max = 1.0;
+        double step = 0.0;
+        double defaultValue = 0.0;
+    };
+
+    static constexpr double kZeroParam = 0.0;
+
     QString m_typeId;
     UiContract m_ui;
     bool m_audioOutput = false;
-    QHash<QString, double> m_params;
+    QHash<QString, int> m_paramIndex;
+    std::vector<QString> m_paramNames;
+    std::vector<double> m_paramSlots;
+    std::vector<ParamMeta> m_paramMeta;
     QHash<QString, std::vector<float>> m_inputs;
     QHash<QString, std::vector<float>> m_outputs;
-    QHash<QString, double> m_leds;
+    std::map<QString, double> m_leds;
 };
 
 // Concise declarative UI contract builders used across all module category packs.

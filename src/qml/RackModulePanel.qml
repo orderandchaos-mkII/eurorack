@@ -1,6 +1,4 @@
 import QtQuick
-import QtQuick.Controls
-import QtQuick.Controls.Material
 import QtQuick.Layouts
 
 Rectangle {
@@ -317,7 +315,7 @@ Rectangle {
             border.color: Qt.alpha(theme.foreground, 0.38)
         }
 
-        Label {
+        Text {
             anchors.verticalCenter: parent.verticalCenter
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.horizontalCenterOffset: (panel.effectiveHp <= 2 && closeBadge.visible) ? -5 : 0
@@ -346,7 +344,7 @@ Rectangle {
             visible: !panel.isGhost && !panel.isPreview && (panel.selected || panelHoverArea.containsMouse || removeArea.containsMouse)
             color: theme.colors.red || "#c44"
 
-            Label {
+            Text {
                 anchors.centerIn: parent
                 text: "×"
                 font.pixelSize: panel.effectiveHp <= 2 ? 8 : 9
@@ -405,21 +403,23 @@ Rectangle {
         border.color: theme.accent
     }
 
-    // Authentic eurorack-js decorative blind-panel artwork for Spacer module (all 6 prints, full height)
-    Item {
-        id: spacerPanelBody
+    // Authentic eurorack-js decorative blind-panel artwork for Spacer module (lazy-loaded: 0 Canvas items on normal modules)
+    Loader {
         anchors.top: headerStrip.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         anchors.leftMargin: 1
         anchors.rightMargin: 1
-        visible: panel.moduleData.type === "spacer"
+        active: panel.moduleData.type === "spacer"
+        visible: active
         z: 1
+        sourceComponent: Item {
+            id: spacerPanelBody
 
-        readonly property int styleMode: Math.max(0, Math.min(5, Math.round(panel.paramValue("style", 0))))
-        readonly property var styleNames: ["CONTOUR", "ORBIT", "WEAVE", "DUNES", "PRISM", "PULSE"]
-        readonly property string styleName: styleNames[styleMode] || "CONTOUR"
+            readonly property int styleMode: Math.max(0, Math.min(5, Math.round(panel.paramValue("style", 0))))
+            readonly property var styleNames: ["CONTOUR", "ORBIT", "WEAVE", "DUNES", "PRISM", "PULSE"]
+            readonly property string styleName: styleNames[styleMode] || "CONTOUR"
 
         Canvas {
             id: spacerArtCanvas
@@ -691,7 +691,7 @@ Rectangle {
                 color: Qt.alpha(theme.foreground, 0.35)
             }
 
-            Label {
+            Text {
                 anchors.centerIn: parent
                 width: Math.max(12, parent.width - (panel.effectiveHp >= 4 ? 22 : 4))
                 horizontalAlignment: Text.AlignHCenter
@@ -724,6 +724,7 @@ Rectangle {
                     wheel.accepted = true
                 }
             }
+        }
         }
     }
 
@@ -785,15 +786,17 @@ Rectangle {
             }
         }
 
-        // Live Analyzer CRT display (SCOPE dual/XY, SPECTRUM bars, SPECTRO waterfall, PLOT)
-        Rectangle {
+        // Live Analyzer CRT display (lazy-loaded: 0 Canvas items on non-analyzer modules!)
+        Loader {
             Layout.fillWidth: true
             Layout.preferredHeight: 68
-            visible: panel.hasAnalyzerDisplay
-            color: "#0b0f0e"
-            border.width: 1
-            border.color: Qt.alpha(theme.foreground, 0.65)
-            radius: Math.min(2, theme.radius)
+            active: panel.hasAnalyzerDisplay
+            visible: active
+            sourceComponent: Rectangle {
+                color: "#0b0f0e"
+                border.width: 1
+                border.color: Qt.alpha(theme.foreground, 0.65)
+                radius: Math.min(2, theme.radius)
 
             Canvas {
                 id: analyzerCanvas
@@ -901,15 +904,18 @@ Rectangle {
                     }
                 }
             }
+            }
         }
 
-        // Interactive 4x16 clickable step grid for GATE SEQ (live-bound to pattern state!)
-        Column {
-            id: gateSeqGrid
-            objectName: "gateSeqGrid-" + panel.moduleData.id
+        // Interactive 4x16 clickable step grid for GATE SEQ (lazy-loaded)
+        Loader {
             Layout.alignment: Qt.AlignHCenter
-            spacing: 3
-            visible: panel.moduleData.type === "gate-seq"
+            active: panel.moduleData.type === "gate-seq"
+            visible: active
+            sourceComponent: Column {
+                id: gateSeqGrid
+                objectName: "gateSeqGrid-" + panel.moduleData.id
+                spacing: 3
 
             function patternData() {
                 const p = panel.liveParams ? panel.liveParams["pattern"] : null
@@ -951,7 +957,7 @@ Rectangle {
                     required property int index
                     readonly property int trackIdx: index
                     spacing: 2
-                    Label {
+                    Text {
                         width: 11
                         anchors.verticalCenter: parent.verticalCenter
                         text: ["A", "B", "C", "D"][trackIdx]
@@ -983,15 +989,18 @@ Rectangle {
                     }
                 }
             }
+            }
         }
 
-        // Interactive 8-step probability & ratchet strip for PROB SEQ (live-bound to steps state!)
-        Row {
-            id: probSeqGrid
-            objectName: "probSeqGrid-" + panel.moduleData.id
+        // Interactive 8-step probability & ratchet strip for PROB SEQ (lazy-loaded)
+        Loader {
             Layout.alignment: Qt.AlignHCenter
-            spacing: 4
-            visible: panel.moduleData.type === "prob-seq"
+            active: panel.moduleData.type === "prob-seq"
+            visible: active
+            sourceComponent: Row {
+                id: probSeqGrid
+                objectName: "probSeqGrid-" + panel.moduleData.id
+                spacing: 4
 
             function stepsData() {
                 const s = panel.liveParams ? panel.liveParams["steps"] : null
@@ -1047,7 +1056,7 @@ Rectangle {
                             color: stepEnabled ? Qt.alpha(theme.accent, 0.78) : Qt.alpha(theme.foreground, 0.22)
                         }
 
-                        Label {
+                        Text {
                             anchors.centerIn: parent
                             text: stepProb + "%"
                             font.family: "monospace"
@@ -1085,7 +1094,7 @@ Rectangle {
                         border.width: 1
                         border.color: Qt.alpha(theme.foreground, 0.7)
 
-                        Label {
+                        Text {
                             anchors.centerIn: parent
                             text: String(stepIdx + 1)
                             font.family: "sans-serif"
@@ -1113,7 +1122,7 @@ Rectangle {
                         border.width: 1
                         border.color: Qt.alpha(theme.foreground, 0.45)
 
-                        Label {
+                        Text {
                             anchors.centerIn: parent
                             text: "×" + stepRatchets
                             font.family: "monospace"
@@ -1130,13 +1139,16 @@ Rectangle {
                     }
                 }
             }
+            }
         }
 
-        // Live 12-segment vertical stereo VU/Peak meter for DB module
-        Row {
+        // Live 12-segment vertical stereo VU/Peak meter for DB module (lazy-loaded)
+        Loader {
             Layout.alignment: Qt.AlignHCenter
-            spacing: 8
-            visible: panel.moduleData.type === "db"
+            active: panel.moduleData.type === "db"
+            visible: active
+            sourceComponent: Row {
+                spacing: 8
 
             Repeater {
                 model: panel.moduleData.type === "db" ? ["L", "R"] : []
@@ -1163,20 +1175,25 @@ Rectangle {
                     }
                 }
             }
+            }
         }
 
-        // Interactive 2D X/Y drag pad for JOY module
-        Rectangle {
-            id: joyPad
-            objectName: "joypad-" + panel.moduleData.id
+        // Interactive 2D X/Y drag pad for JOY module (lazy-loaded)
+        Loader {
             Layout.alignment: Qt.AlignHCenter
             Layout.preferredWidth: 64
             Layout.preferredHeight: 64
-            visible: panel.moduleData.type === "joystick"
-            color: theme.background
-            border.width: 1.5
-            border.color: Qt.alpha(theme.foreground, 0.8)
-            radius: Math.min(2, theme.radius)
+            active: panel.moduleData.type === "joystick"
+            visible: active
+            sourceComponent: Rectangle {
+                id: joyPad
+                objectName: "joypad-" + panel.moduleData.id
+                width: 64
+                height: 64
+                color: theme.background
+                border.width: 1.5
+                border.color: Qt.alpha(theme.foreground, 0.8)
+                radius: Math.min(2, theme.radius)
 
             readonly property real joyX: panel.paramValue("x", 0.0)
             readonly property real joyY: panel.paramValue("y", 0.0)
@@ -1222,13 +1239,16 @@ Rectangle {
                 onPositionChanged: function(mouse) { if (pressed) updateFromMouse(mouse.x, mouse.y, false) }
                 onReleased: function(mouse) { updateFromMouse(mouse.x, mouse.y, true); panel.paramDragFinished() }
             }
+            }
         }
 
-        // Exact 2x4 SEQ step grid fitting cleanly inside true 4HP (80px)
-        ColumnLayout {
+        // Exact 2x4 SEQ step grid fitting cleanly inside true 4HP (lazy-loaded)
+        Loader {
             Layout.fillWidth: true
-            spacing: 2
-            visible: panel.moduleData.type === "seq"
+            active: panel.moduleData.type === "seq"
+            visible: active
+            sourceComponent: ColumnLayout {
+                spacing: 2
 
             GridLayout {
                 Layout.alignment: Qt.AlignHCenter
@@ -1328,6 +1348,7 @@ Rectangle {
                     }
                 }
             }
+            }
         }
 
         // Standard declarative controls for built-in and plugin modules
@@ -1425,7 +1446,7 @@ Rectangle {
                                 }
                             }
 
-                            Label {
+                            Text {
                                 width: Math.min(panel.innerWidth, 26)
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 horizontalAlignment: Text.AlignHCenter
@@ -1491,7 +1512,7 @@ Rectangle {
                         border.width: 1
                         border.color: Qt.alpha(theme.foreground, 0.85)
 
-                        Label {
+                        Text {
                             anchors.centerIn: parent
                             width: parent.width - 2
                             horizontalAlignment: Text.AlignHCenter
@@ -1554,7 +1575,7 @@ Rectangle {
                     color: Qt.alpha(theme.foreground, 0.35)
                 }
 
-                Label {
+                Text {
                     Layout.alignment: Qt.AlignHCenter
                     text: "OUT"
                     font.family: "sans-serif"
@@ -1611,7 +1632,7 @@ Rectangle {
                     color: Qt.alpha(theme.foreground, 0.35)
                 }
 
-                Label {
+                Text {
                     Layout.alignment: Qt.AlignHCenter
                     text: "IN"
                     font.family: "sans-serif"

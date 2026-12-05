@@ -18,22 +18,35 @@ public:
     VcoModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("vco"), ui, false, sr, bs),
           m_pitchSlew(sr, 5.0),
-          m_pwmSlew(sr, 2.0) {
+          m_pwmSlew(sr, 2.0),
+          m_pCoarse(bindParam(QStringLiteral("coarse"))),
+          m_pFine(bindParam(QStringLiteral("fine"))),
+          m_pGlide(bindParam(QStringLiteral("glide"))),
+          m_inVOct(bindInput(QStringLiteral("vOct"))),
+          m_inFm(bindInput(QStringLiteral("fm"))),
+          m_inPwm(bindInput(QStringLiteral("pwm"))),
+          m_inSync(bindInput(QStringLiteral("sync"))),
+          m_outTri(bindOutput(QStringLiteral("triangle"))),
+          m_outSaw(bindOutput(QStringLiteral("ramp"))),
+          m_outSqr(bindOutput(QStringLiteral("pulse"))) {
         m_pwmSlew.reset(0.5);
     }
 
     void process() override {
-        const double base = expMap(param(QStringLiteral("coarse")), 4.3, 22000.0);
-        const double fine = param(QStringLiteral("fine"));
-        m_pitchSlew.setTimeMs(std::max(0.1, param(QStringLiteral("glide"))));
+        const double base = expMap(*m_pCoarse, 4.3, 22000.0);
+        const double fineMul = fastExp2(*m_pFine * (1.0 / 12.0));
+        const double baseFine = base * fineMul;
+        m_pitchSlew.setTimeMs(std::max(0.1, *m_pGlide));
 
-        const float *vOctIn = m_inputs[QStringLiteral("vOct")].data();
-        const float *fmIn = m_inputs[QStringLiteral("fm")].data();
-        const float *pwmIn = m_inputs[QStringLiteral("pwm")].data();
-        const float *syncIn = m_inputs[QStringLiteral("sync")].data();
-        float *tri = m_outputs[QStringLiteral("triangle")].data();
-        float *saw = m_outputs[QStringLiteral("ramp")].data();
-        float *sqr = m_outputs[QStringLiteral("pulse")].data();
+        const float *vOctIn = m_inVOct;
+        const float *fmIn = m_inFm;
+        const float *pwmIn = m_inPwm;
+        const float *syncIn = m_inSync;
+        float *tri = m_outTri;
+        float *saw = m_outSaw;
+        float *sqr = m_outSqr;
+        const double invSr = 1.0 / static_cast<double>(m_sampleRate);
+        const double maxFreq = m_sampleRate * 0.45;
 
         for (int i = 0; i < m_blockSize; ++i) {
             const double vOctVal = clampVal(finiteOr(vOctIn[i]), -8.0, 8.0);
@@ -41,14 +54,14 @@ public:
             const double pwmVal = finiteOr(pwmIn[i], 2.5);
             const double syncVal = finiteOr(syncIn[i]);
 
-            const double targetDuty = 0.05 + clampVal(pwmVal, 0.0, 5.0) / 5.0 * 0.90;
+            const double targetDuty = 0.05 + clampVal(pwmVal, 0.0, 5.0) * 0.18;
             const double smoothedVOct = m_pitchSlew.process(vOctVal);
             const double smoothedDuty = m_pwmSlew.process(targetDuty);
 
             const double requestedFreq =
-                base * std::pow(2.0, smoothedVOct) * std::pow(2.0, fine / 12.0) + fmVal * 200.0;
-            const double freq = clampVal(requestedFreq, 0.0, m_sampleRate * 0.45);
-            const double inc = freq / m_sampleRate;
+                baseFine * fastExp2(smoothedVOct) + fmVal * 200.0;
+            const double freq = clampVal(requestedFreq, 0.0, maxFreq);
+            const double inc = freq * invSr;
 
             const bool syncHigh = syncVal >= 1.0;
             if (!m_lastSync && syncHigh)
@@ -83,6 +96,16 @@ private:
     bool m_lastSync = false;
     SlewFilter m_pitchSlew;
     SlewFilter m_pwmSlew;
+    const double *m_pCoarse = nullptr;
+    const double *m_pFine = nullptr;
+    const double *m_pGlide = nullptr;
+    const float *m_inVOct = nullptr;
+    const float *m_inFm = nullptr;
+    const float *m_inPwm = nullptr;
+    const float *m_inSync = nullptr;
+    float *m_outTri = nullptr;
+    float *m_outSaw = nullptr;
+    float *m_outSqr = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -927,22 +950,31 @@ public:
             // Snapshot previous sines for voice-order-independent Cross-FM
             const std::array<double, kMaxOsc> modSines = m_prevSines;
 
-            // Compute balance weights
-            std::array<double, kMaxOsc> weights{};
-            double wSq = 0.0;
-            for (int v = 0; v < oscCount; ++v) {
-                const double pos = oscCount > 1 ? static_cast<double>(v) / static_cast<double>(oscCount - 1) : 0.0;
-                const double w = balance < 0.5
-                                     ? std::exp(-pos * (0.5 - balance) * 8.0)
-                                     : std::exp(-(1.0 - pos) * (balance - 0.5) * 8.0);
-                weights[static_cast<size_t>(v)] = w;
-                wSq += w * w;
+            // Compute balance weights (cached across samples when balance & oscCount unchanged)
+            if (std::abs(balance - m_cachedBalance) > 1e-7 || oscCount != m_cachedOscCount) {
+                double wSq = 0.0;
+                const double invCount = oscCount > 1 ? (1.0 / static_cast<double>(oscCount - 1)) : 0.0;
+                for (int v = 0; v < oscCount; ++v) {
+                    const double pos = static_cast<double>(v) * invCount;
+                    const double w = balance < 0.5
+                                         ? fastExp2(-pos * (0.5 - balance) * 11.541560327111707)
+                                         : fastExp2(-(1.0 - pos) * (balance - 0.5) * 11.541560327111707);
+                    m_cachedWeights[static_cast<size_t>(v)] = w;
+                    wSq += w * w;
+                }
+                const double invNorm = 1.0 / std::sqrt(std::max(1e-9, wSq));
+                for (int v = 0; v < oscCount; ++v)
+                    m_cachedWeights[static_cast<size_t>(v)] *= invNorm;
+                m_cachedBalance = balance;
+                m_cachedOscCount = oscCount;
             }
-            const double invNorm = 1.0 / std::sqrt(std::max(1e-9, wSq));
 
             double sumMono = 0.0, sumA = 0.0, sumB = 0.0;
             double bEvenM = 0.0, bOddM = 0.0, bEvenA = 0.0, bOddA = 0.0, bEvenB = 0.0, bOddB = 0.0;
             const bool doBrass = m_waveMix > 1e-4;
+            const double invSr = 1.0 / sr;
+            const double maxHz = sr * 0.44;
+            const double invCountM1 = oscCount > 1 ? (1.0 / static_cast<double>(oscCount - 1)) : 0.0;
 
             for (int v = 0; v < oscCount; ++v) {
                 const size_t vi = static_cast<size_t>(v);
@@ -953,31 +985,31 @@ public:
                     const double qSemi = quantizeScale(rootSemi + spread * static_cast<double>(v) * 2.5,
                                                        notes, scaleGroup, crossfade);
                     const double detOffset = oscCount > 1
-                                                 ? ((static_cast<double>(v) / (oscCount - 1)) * 2.0 - 1.0) * (detune * 0.4)
+                                                 ? (static_cast<double>(v) * invCountM1 * 2.0 - 1.0) * (detune * 0.4)
                                                  : 0.0;
                     const double totalSemi = qSemi + postSemi + detOffset + m_driftVal[vi] * m_driftAmt;
-                    hz = clampVal(baseRootHz * std::pow(2.0, totalSemi / 12.0), 8.0, sr * 0.44);
+                    hz = clampVal(baseRootHz * fastExp2(totalSemi * (1.0 / 12.0)), 8.0, maxHz);
                     m_frozenHz[vi] = hz;
                 }
 
                 const double fmSrc = (crossFmMode == 0) ? modSines[0]
-                                     : (crossFmMode == 1 ? modSines[static_cast<size_t>((v + oscCount - 1) % oscCount)]
+                                     : (crossFmMode == 1 ? modSines[static_cast<size_t>(v == 0 ? (oscCount - 1) : (v - 1))]
                                                          : modSines[static_cast<size_t>(oscCount - 1)]);
-                const double modHz = clampVal(hz * (1.0 + fmSrc * crossFm * 0.45), 8.0, sr * 0.44);
-                const double inc = modHz / sr;
+                const double modHz = clampVal(hz * (1.0 + fmSrc * crossFm * 0.45), 8.0, maxHz);
+                const double inc = modHz * invSr;
                 const double halfInc = inc * 0.5;
                 const double ph0 = m_phases[vi];
                 const double phHalf = wrapPhase(ph0 + halfInc);
                 m_phases[vi] = wrapPhase(ph0 + inc);
 
-                const double w = weights[vi] * invNorm;
+                const double w = m_cachedWeights[vi];
                 const bool toA = (stereoMode == 0) ? ((v & 1) == 0)
                                  : (stereoMode == 1 ? (v < oscCount / 2) : (v == 0));
 
                 // Sine path
                 bool sil = false;
                 const double tp = twistPhase(ph0, twist, twistMode, sil);
-                const double sineVal = sil ? 0.0 : warpSample(std::sin(kTwoPi * tp), warp, warpMode);
+                const double sineVal = sil ? 0.0 : warpSample(fastSinTurns(tp), warp, warpMode);
                 m_prevSines[vi] = sineVal;
                 const double sw = sineVal * w;
                 sumMono += sw;
@@ -1055,6 +1087,9 @@ private:
     bool m_freezeLatched = false;
     bool m_lastFreezeTrig = false;
     bool m_first = true;
+    double m_cachedBalance = -1.0;
+    int m_cachedOscCount = -1;
+    std::array<double, kMaxOsc> m_cachedWeights{};
 };
 
 // ---------------------------------------------------------------------------
@@ -1440,7 +1475,12 @@ public:
         float *outR = m_outputs[QStringLiteral("outR")].data();
 
         const double sr = static_cast<double>(m_sampleRate);
-        const double baseHz = 16.35 * std::pow(2.0, 5.0 * rootKnob);
+        const double invSr = 1.0 / sr;
+        const double baseHz = 16.35 * fastExp2(5.0 * rootKnob);
+        static constexpr double kLog2Of100 = 6.643856189774724;
+        // Precomputed cos/sin of 2*pi/7 for angle-addition recurrence of scan cosine weights
+        static constexpr double kCosStep7 =  0.62348980185873353052; // cos(2*pi/7)
+        static constexpr double kSinStep7 =  0.78183148246802980871; // sin(2*pi/7)
         double pkL = 0.0, pkR = 0.0;
 
         for (int i = 0; i < m_blockSize; ++i) {
@@ -1452,22 +1492,33 @@ public:
             m_mixSmooth += m_smooth8ms * (mixKnob - m_mixSmooth);
             m_levelSmooth += m_smooth8ms * (levelKnob - m_levelSmooth);
 
-            const double f0 = clampVal(baseHz * std::pow(2.0, clampVal(finiteOr(vOct[i]), -6.0, 6.0)), 12.0, sr * 0.44);
-            const double spread = clampVal(spreadKnob + finiteOr(spreadCv[i]) / 5.0, 0.0, 1.0);
-            const double morph = clampVal(morphKnob + finiteOr(morphCv[i]) / 5.0, 0.0, 1.0);
-            const double scan = clampVal(scanKnob + finiteOr(scanCv[i]) / 5.0, 0.0, 1.0);
-            const double form = clampVal(formKnob + finiteOr(formCv[i]) / 5.0, 0.0, 1.0);
-            const double vca = clampVal(finiteOr(levelCv[i], 5.0), 0.0, 5.0) / 5.0;
+            const double f0 = clampVal(baseHz * fastExp2(clampVal(finiteOr(vOct[i]), -6.0, 6.0)), 12.0, sr * 0.44);
+            const double spread = clampVal(spreadKnob + finiteOr(spreadCv[i]) * 0.2, 0.0, 1.0);
+            const double morph = clampVal(morphKnob + finiteOr(morphCv[i]) * 0.2, 0.0, 1.0);
+            const double scan = clampVal(scanKnob + finiteOr(scanCv[i]) * 0.2, 0.0, 1.0);
+            const double form = clampVal(formKnob + finiteOr(formCv[i]) * 0.2, 0.0, 1.0);
+            const double vca = clampVal(finiteOr(levelCv[i], 5.0), 0.0, 5.0) * 0.2;
 
+            double cScan = fastCosTurns(scan);
+            double sScan = fastSinTurns(scan);
             double sumA = 0.0, sumB = 0.0;
             for (int v = 0; v < kVoices; ++v) {
                 const size_t vi = static_cast<size_t>(v);
                 const double ratio = (v == 0) ? 1.0 : ((1.0 + kPartials[v] * morph) * (1.0 + 0.032 * spread * m_offsets[vi]));
                 const double hz = f0 * ratio;
-                const double nyqFade = clampVal((0.48 - hz / sr) * 20.0, 0.0, 1.0);
-                m_phases[vi] = wrapPhase(m_phases[vi] + std::min(hz, sr * 0.48) / sr);
-                const double w = (v == 0) ? 0.85 : (0.12 + 0.64 * (0.5 + 0.5 * std::cos(kTwoPi * (scan - static_cast<double>(v - 1) / 7.0))));
-                const double s = std::sin(kTwoPi * m_phases[vi]) * w * nyqFade;
+                const double normHz = hz * invSr;
+                const double nyqFade = clampVal((0.48 - normHz) * 20.0, 0.0, 1.0);
+                m_phases[vi] = wrapPhase(m_phases[vi] + std::min(normHz, 0.48));
+                double w = 0.85;
+                if (v > 0) {
+                    w = 0.12 + 0.64 * (0.5 + 0.5 * cScan);
+                    // Rotate by -2*pi/7 for next partial: cos(a - b) = c*cb + s*sb, sin(a - b) = s*cb - c*sb
+                    const double nextC = cScan * kCosStep7 + sScan * kSinStep7;
+                    const double nextS = sScan * kCosStep7 - cScan * kSinStep7;
+                    cScan = nextC;
+                    sScan = nextS;
+                }
+                const double s = fastSinTurns(m_phases[vi]) * w * nyqFade;
                 sumA += ((v == 0 || (v & 1)) ? 1.0 : 0.35) * s;
                 sumB += ((v == 0 || !(v & 1)) ? 1.0 : 0.35) * s;
             }
@@ -1475,8 +1526,12 @@ public:
             const double srcL = sumA * m_sourceSmooth * 1.8 + finiteOr(inL[i]);
             const double srcR = sumB * m_sourceSmooth * 1.8 + finiteOr(inR[i]);
 
-            const double toneHz = std::min(sr * 0.4, 180.0 * std::pow(100.0, m_toneSmooth));
-            const double toneCoeff = 1.0 - std::exp(-kTwoPi * toneHz / sr);
+            if (std::abs(m_toneSmooth - m_cachedToneSmooth) > 1e-6) {
+                const double toneHz = std::min(sr * 0.4, 180.0 * fastExp2(m_toneSmooth * kLog2Of100));
+                m_cachedToneCoeff = 1.0 - std::exp(-kTwoPi * toneHz * invSr);
+                m_cachedToneSmooth = m_toneSmooth;
+            }
+            const double toneCoeff = m_cachedToneCoeff;
             m_toneStateL = quietVal(m_toneStateL + toneCoeff * (srcL - m_toneStateL));
             m_toneStateR = quietVal(m_toneStateR + toneCoeff * (srcR - m_toneStateR));
 
@@ -1485,7 +1540,7 @@ public:
             const double dryR = m_toneStateR * vca;
 
             const double echoSamples = sr * (0.028 + 0.34 * m_timeSmooth * m_timeSmooth);
-            const double period = (sr / f0) * (0.7 + 1.6 * (echoSamples / sr));
+            const double period = (sr / f0) * (0.7 + 1.6 * (echoSamples * invSr));
             const double fb = clampVal(m_fbSmooth * 0.915, -0.915, 0.915);
             const double apGain = form * 0.64;
 
@@ -1506,7 +1561,8 @@ public:
                     const double cleanTap = tap - m_lineDc[ch][li];
                     m_lines[ch][li][static_cast<size_t>(m_lineWrite[ch][li])] =
                         static_cast<float>(softLimitVoltage(dryCh[ch] * 0.35 + cleanTap * fb, 8.0));
-                    m_lineWrite[ch][li] = (m_lineWrite[ch][li] + 1) % m_lineLen;
+                    if (++m_lineWrite[ch][li] >= m_lineLen)
+                        m_lineWrite[ch][li] = 0;
                     lineSum += cleanTap;
                 }
                 lineSum *= 0.5;
@@ -1517,7 +1573,8 @@ public:
                 const double apRead = static_cast<double>(apBuf[static_cast<size_t>(apIdx)]);
                 const double apIn = quietVal(lineSum + apRead * apGain);
                 apBuf[static_cast<size_t>(apIdx)] = static_cast<float>(apIn);
-                apIdx = (apIdx + 1) % apLen;
+                if (++apIdx >= apLen)
+                    apIdx = 0;
                 wetCh[ch] = apRead - apIn * apGain;
             }
 
@@ -1525,10 +1582,11 @@ public:
             const double preR = linearInterpolate(dryR, wetCh[1], m_mixSmooth) * m_levelSmooth;
 
             // 2x oversampled output saturator (4.75 * tanh(x / 4.75)) + 7 Hz DC block
+            constexpr double kInvSat = 1.0 / 4.75;
             const double eL = m_osL.up(preL);
-            const double satL = m_osL.down(4.75 * std::tanh(eL / 4.75), 4.75 * std::tanh(m_osL.odd / 4.75));
+            const double satL = m_osL.down(4.75 * fastTanh(eL * kInvSat), 4.75 * fastTanh(m_osL.odd * kInvSat));
             const double eR = m_osR.up(preR);
-            const double satR = m_osR.down(4.75 * std::tanh(eR / 4.75), 4.75 * std::tanh(m_osR.odd / 4.75));
+            const double satR = m_osR.down(4.75 * fastTanh(eR * kInvSat), 4.75 * fastTanh(m_osR.odd * kInvSat));
             m_outDcL = quietVal(m_outDcL + m_dcStep * (satL - m_outDcL));
             m_outDcR = quietVal(m_outDcR + m_dcStep * (satR - m_outDcR));
 
@@ -1598,6 +1656,8 @@ private:
     std::vector<float> m_apBufL, m_apBufR;
     int m_apIdxL = 0, m_apIdxR = 0;
     Oversampler2x m_osL, m_osR;
+    double m_cachedToneSmooth = -1.0;
+    double m_cachedToneCoeff = 0.1;
     double m_toneStateL = 0.0, m_toneStateR = 0.0;
     double m_outDcL = 0.0, m_outDcR = 0.0;
     double m_engineSmooth = 0.0, m_toneSmooth = 0.5, m_timeSmooth = 0.5;

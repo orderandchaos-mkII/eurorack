@@ -23,7 +23,8 @@ target_include_directories(eurorack_core PUBLIC
   src src/core src/patch src/modules src/app)
 target_link_libraries(eurorack_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Multimedia asound PkgConfig::PIPEWIRE PkgConfig::SNDFILE)
-target_compile_options(eurorack_core PUBLIC -Wall -Wextra)
+target_compile_options(eurorack_core PUBLIC
+  -Wall -Wextra -fno-math-errno -fno-trapping-math)
 
 add_executable(eurorack src/app/main.cpp src/resources.qrc)
 target_link_libraries(eurorack PRIVATE eurorack_core)
@@ -33,7 +34,8 @@ set_target_properties(eurorack PROPERTIES ENABLE_EXPORTS ON)
 add_library(eurorack_orchestra MODULE plugins/orchestra/orchestra_plugin.cpp)
 target_include_directories(eurorack_orchestra PRIVATE src/core)
 target_link_libraries(eurorack_orchestra PRIVATE Qt6::Core)
-target_compile_options(eurorack_orchestra PRIVATE -Wall -Wextra)
+target_compile_options(eurorack_orchestra PRIVATE
+  -Wall -Wextra -fno-math-errno -fno-trapping-math)
 set_target_properties(eurorack_orchestra PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins"
 )

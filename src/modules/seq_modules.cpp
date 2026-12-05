@@ -235,8 +235,13 @@ public:
             pulseOut[i] = cHigh ? m_currentPulse : 0.0f;
         }
 
+        if (!m_ledsBound) {
+            for (int b = 0; b < 8; ++b)
+                m_ledBits[static_cast<size_t>(b)] = bindLed(QStringLiteral("bit%1").arg(b));
+            m_ledsBound = true;
+        }
         for (int b = 0; b < 8; ++b)
-            m_leds[QStringLiteral("bit%1").arg(b)] = ((m_reg >> b) & 1u) ? 1.0 : 0.0;
+            *m_ledBits[static_cast<size_t>(b)] = ((m_reg >> b) & 1u) ? 1.0 : 0.0;
     }
 
     void reset() override {
@@ -253,6 +258,8 @@ private:
     double m_unscaledCv = 0.0;
     float m_currentPulse = 0.0f;
     bool m_lastClock = false;
+    bool m_ledsBound = false;
+    std::array<double *, 8> m_ledBits{};
 };
 
 // ---------------------------------------------------------------------------
@@ -262,31 +269,33 @@ class SeqSwitchModule : public CoreModuleBase {
 public:
     SeqSwitchModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("seq-switch"), ui, false, sr, bs),
-          m_xfadeSamples(std::max(1, static_cast<int>(std::floor(sr * 0.001)))) {
-        m_leds[QStringLiteral("stage1")] = 1.0;
+          m_xfadeSamples(std::max(1, static_cast<int>(std::floor(sr * 0.001)))),
+          m_pSteps(bindParam(QStringLiteral("steps"))),
+          m_inClk(bindInput(QStringLiteral("clock"))),
+          m_inRst(bindInput(QStringLiteral("reset"))),
+          m_inCom(bindInput(QStringLiteral("commonIn"))),
+          m_ins{bindInput(QStringLiteral("in1")), bindInput(QStringLiteral("in2")),
+                bindInput(QStringLiteral("in3")), bindInput(QStringLiteral("in4"))},
+          m_outCom(bindOutput(QStringLiteral("commonOut"))),
+          m_outs{bindOutput(QStringLiteral("out1")), bindOutput(QStringLiteral("out2")),
+                 bindOutput(QStringLiteral("out3")), bindOutput(QStringLiteral("out4"))},
+          m_ledStages{bindLed(QStringLiteral("stage1")), bindLed(QStringLiteral("stage2")),
+                      bindLed(QStringLiteral("stage3")), bindLed(QStringLiteral("stage4"))} {
+        *m_ledStages[0] = 1.0;
     }
 
     void process() override {
-        const int steps = static_cast<int>(clampVal(std::round(param(QStringLiteral("steps"))), 2.0, 4.0));
+        const int steps = static_cast<int>(clampVal(std::round(*m_pSteps), 2.0, 4.0));
         if (m_stage >= steps)
             m_stage = 0;
 
-        const float *clk = m_inputs[QStringLiteral("clock")].data();
-        const float *rst = m_inputs[QStringLiteral("reset")].data();
-        const float *comIn = m_inputs[QStringLiteral("commonIn")].data();
-        const float *ins[4] = {
-            m_inputs[QStringLiteral("in1")].data(),
-            m_inputs[QStringLiteral("in2")].data(),
-            m_inputs[QStringLiteral("in3")].data(),
-            m_inputs[QStringLiteral("in4")].data(),
-        };
-        float *comOut = m_outputs[QStringLiteral("commonOut")].data();
-        float *outs[4] = {
-            m_outputs[QStringLiteral("out1")].data(),
-            m_outputs[QStringLiteral("out2")].data(),
-            m_outputs[QStringLiteral("out3")].data(),
-            m_outputs[QStringLiteral("out4")].data(),
-        };
+        const float *clk = m_inClk;
+        const float *rst = m_inRst;
+        const float *comIn = m_inCom;
+        const auto &ins = m_ins;
+        float *comOut = m_outCom;
+        auto &outs = m_outs;
+        const double invXfade = 1.0 / static_cast<double>(m_xfadeSamples);
 
         for (int i = 0; i < m_blockSize; ++i) {
             const bool rHigh = std::isfinite(rst[i]) && rst[i] > 2.5f;
@@ -305,18 +314,19 @@ public:
                 }
             } else if (cRise) {
                 m_prevStage = m_stage;
-                m_stage = (m_stage + 1) % steps;
+                if (++m_stage >= steps)
+                    m_stage = 0;
                 m_xfadeRem = m_xfadeSamples;
             }
 
             const double alpha = (m_xfadeRem > 0)
-                                     ? (1.0 - static_cast<double>(m_xfadeRem) / static_cast<double>(m_xfadeSamples))
+                                     ? (1.0 - static_cast<double>(m_xfadeRem) * invXfade)
                                      : 1.0;
             if (m_xfadeRem > 0)
                 --m_xfadeRem;
 
-            const double curIn = clampVal(finiteOr(ins[m_stage][i]), -5.0, 5.0);
-            const double prvIn = clampVal(finiteOr(ins[m_prevStage][i]), -5.0, 5.0);
+            const double curIn = clampVal(finiteOr(ins[static_cast<size_t>(m_stage)][i]), -5.0, 5.0);
+            const double prvIn = clampVal(finiteOr(ins[static_cast<size_t>(m_prevStage)][i]), -5.0, 5.0);
             comOut[i] = static_cast<float>(linearInterpolate(prvIn, curIn, alpha));
 
             const double cv = clampVal(finiteOr(comIn[i]), -5.0, 5.0);
@@ -324,12 +334,12 @@ public:
                 double w = 0.0;
                 if (k == m_stage) w += alpha;
                 if (k == m_prevStage && alpha < 1.0) w += (1.0 - alpha);
-                outs[k][i] = static_cast<float>(cv * w);
+                outs[static_cast<size_t>(k)][i] = static_cast<float>(cv * w);
             }
         }
 
         for (int k = 0; k < 4; ++k)
-            m_leds[QStringLiteral("stage%1").arg(k + 1)] = (k == m_stage) ? 1.0 : 0.0;
+            *m_ledStages[static_cast<size_t>(k)] = (k == m_stage) ? 1.0 : 0.0;
     }
 
     void reset() override {
@@ -339,7 +349,7 @@ public:
         m_xfadeRem = 0;
         m_lastClock = false;
         m_lastReset = false;
-        m_leds[QStringLiteral("stage1")] = 1.0;
+        *m_ledStages[0] = 1.0;
     }
 
 private:
@@ -349,6 +359,14 @@ private:
     int m_xfadeRem = 0;
     bool m_lastClock = false;
     bool m_lastReset = false;
+    const double *m_pSteps = nullptr;
+    const float *m_inClk = nullptr;
+    const float *m_inRst = nullptr;
+    const float *m_inCom = nullptr;
+    std::array<const float *, 4> m_ins{};
+    float *m_outCom = nullptr;
+    std::array<float *, 4> m_outs{};
+    std::array<double *, 4> m_ledStages{};
 };
 
 // ---------------------------------------------------------------------------
@@ -607,8 +625,12 @@ public:
             ++m_sampleCursor;
         }
 
+        static const QString kStepLeds[8] = {
+            QStringLiteral("step1"), QStringLiteral("step2"), QStringLiteral("step3"), QStringLiteral("step4"),
+            QStringLiteral("step5"), QStringLiteral("step6"), QStringLiteral("step7"), QStringLiteral("step8")
+        };
         for (int s = 0; s < kStepCount; ++s)
-            m_leds[QStringLiteral("step%1").arg(s + 1)] = (s == m_step && s < m_activeLength) ? 1.0 : 0.0;
+            m_leds[kStepLeds[s]] = (s == m_step && s < m_activeLength) ? 1.0 : 0.0;
         m_leds[QStringLiteral("hit")] = m_hitHold > 0 ? 1.0 : 0.0;
         m_leds[QStringLiteral("miss")] = m_missHold > 0 ? 1.0 : 0.0;
         m_leds[QStringLiteral("eoc")] = (eocActivity || m_eocLeft > 0) ? 1.0 : 0.0;
@@ -1162,8 +1184,11 @@ public:
         const bool diverged = (reqKey != m_actKey) || (reqScale != m_actScale)
                               || (reqChanges != m_actChanges) || (reqMotion != m_actMotion)
                               || (reqDiv != m_actDiv);
+        static const QString kChordLeds[4] = {
+            QStringLiteral("chord1"), QStringLiteral("chord2"), QStringLiteral("chord3"), QStringLiteral("chord4")
+        };
         for (int c = 0; c < 4; ++c)
-            m_leds[QStringLiteral("chord%1").arg(c + 1)] = (c == m_chordSlot) ? 1.0 : 0.0;
+            m_leds[kChordLeds[c]] = (c == m_chordSlot) ? 1.0 : 0.0;
         m_leds[QStringLiteral("pending")] = (m_pendingReset || diverged) ? 1.0 : 0.0;
     }
 
@@ -1325,8 +1350,13 @@ public:
             outMod[i] = static_cast<float>(c.mod * 0.25);
         }
 
+        static const QString kCellLeds[8] = {
+            QStringLiteral("cell1"), QStringLiteral("cell2"), QStringLiteral("cell3"), QStringLiteral("cell4"),
+            QStringLiteral("cell5"), QStringLiteral("cell6"), QStringLiteral("cell7"), QStringLiteral("cell8")
+        };
+        const int activeCell = m_cell % std::max(1, m_activeLength);
         for (int c = 0; c < 8; ++c)
-            m_leds[QStringLiteral("cell%1").arg(c + 1)] = (c == (m_cell % std::max(1, m_activeLength))) ? 1.0 : 0.0;
+            m_leds[kCellLeds[c]] = (c == activeCell) ? 1.0 : 0.0;
         m_leds[QStringLiteral("substep")] = (m_substep & 1) ? 1.0 : 0.0;
         m_leds[QStringLiteral("anchor")] = m_hasAnchor ? 1.0 : 0.0;
         m_leds[QStringLiteral("pending")] = (m_pendingReset || m_queuedMutate || m_queuedRecall || reqLength != m_activeLength) ? 1.0 : 0.0;

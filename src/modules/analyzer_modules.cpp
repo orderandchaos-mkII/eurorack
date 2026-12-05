@@ -95,12 +95,21 @@ public:
         const double segL = toSegs(dispL);
         const double segR = toSegs(dispR);
 
-        for (int s = 0; s < 12; ++s) {
-            m_leds[QStringLiteral("L%1").arg(s)] = (segL > s + 0.3) ? 1.0 : 0.0;
-            m_leds[QStringLiteral("R%1").arg(s)] = (segR > s + 0.3) ? 1.0 : 0.0;
+        if (!m_ledsBound) {
+            for (int s = 0; s < 12; ++s) {
+                m_ledL[static_cast<size_t>(s)] = bindLed(QStringLiteral("L%1").arg(s));
+                m_ledR[static_cast<size_t>(s)] = bindLed(QStringLiteral("R%1").arg(s));
+            }
+            m_ledPeakL = bindLed(QStringLiteral("peakL"));
+            m_ledPeakR = bindLed(QStringLiteral("peakR"));
+            m_ledsBound = true;
         }
-        m_leds[QStringLiteral("peakL")] = clampVal(m_holdL, 0.0, 1.0);
-        m_leds[QStringLiteral("peakR")] = clampVal(m_holdR, 0.0, 1.0);
+        for (int s = 0; s < 12; ++s) {
+            *m_ledL[static_cast<size_t>(s)] = (segL > s + 0.3) ? 1.0 : 0.0;
+            *m_ledR[static_cast<size_t>(s)] = (segR > s + 0.3) ? 1.0 : 0.0;
+        }
+        *m_ledPeakL = clampVal(m_holdL, 0.0, 1.0);
+        *m_ledPeakR = clampVal(m_holdR, 0.0, 1.0);
     }
 
     void reset() override {
@@ -113,6 +122,11 @@ private:
     double m_vuAlpha;
     double m_peakDecay;
     int m_holdBlocks;
+    bool m_ledsBound = false;
+    std::array<double *, 12> m_ledL{};
+    std::array<double *, 12> m_ledR{};
+    double *m_ledPeakL = nullptr;
+    double *m_ledPeakR = nullptr;
     double m_vuL = 0.0;
     double m_vuR = 0.0;
     double m_holdL = 0.0;

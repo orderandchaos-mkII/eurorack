@@ -963,8 +963,17 @@ public:
             const double dampTarget = clampVal(dampKnob + finiteOr(dmpCv[i]) / 5.0, 0.0, 1.0);
             const double shimTarget = clampVal(shimKnob + finiteOr(shmCv[i]) / 5.0, 0.0, 1.0);
             const double mixTarget = clampVal(mixKnob + finiteOr(mixCv[i]) / 5.0, 0.0, 1.0);
-            const int semi = static_cast<int>(clampVal(std::round(intKnob + finiteOr(intCv[i]) * 12.0 / 5.0), -12.0, 12.0));
-            const double ratioTarget = std::pow(2.0, static_cast<double>(semi) / 12.0);
+            const int semi = static_cast<int>(clampVal(std::round(intKnob + finiteOr(intCv[i]) * 2.4), -12.0, 12.0));
+            static constexpr double kSemiRatios[25] = {
+                0.5000000000000000, 0.5297315471796477, 0.5612310241546865, 0.5946035575013605,
+                0.6299605249474366, 0.6674199270850172, 0.7071067811865476, 0.7491535384383408,
+                0.7937005259840998, 0.8408964152537145, 0.8908987181403393, 0.9438743126816935,
+                1.0000000000000000, 1.0594630943592953, 1.1224620483093730, 1.1892071150027210,
+                1.2599210498948732, 1.3348398541700344, 1.4142135623730951, 1.4983070768766815,
+                1.5874010519681994, 1.6817928305074290, 1.7817974362806785, 1.8877486253633869,
+                2.0000000000000000
+            };
+            const double ratioTarget = kSemiRatios[semi + 12];
 
             const double decay = m_decaySlew.process(decayTarget);
             const double size = m_sizeSlew.process(sizeKnob);
@@ -980,14 +989,14 @@ public:
             const double route = m_routeSlew.process(routeKnob);
 
             if (size != m_cachedSize) {
-                m_sizeScale = std::pow(2.0, size - 0.5);
+                m_sizeScale = fastExp2(size - 0.5);
                 m_cachedSize = size;
             }
             const double modSamps = modDepth * sr * 0.00125;
             for (int l = 0; l < 8; ++l) {
                 const size_t lu = static_cast<size_t>(l);
                 m_liveDelay[lu] = clampVal(
-                    m_nominalDelay[lu] * m_sizeScale + std::sin(kTwoPi * m_modPhases[lu]) * modSamps,
+                    m_nominalDelay[lu] * m_sizeScale + fastSinTurns(m_modPhases[lu]) * modSamps,
                     2.0, static_cast<double>(m_fdnBuf[lu].size() - 2));
             }
 
@@ -1011,7 +1020,8 @@ public:
             const double preSamps = clampVal(0.5 * preDelay * preDelay * sr, 0.0, static_cast<double>(m_maxPreDelay));
             const double delayedL = linearCircularRead(m_preDelayL.data(), preLen, static_cast<double>(m_preWrite) - preSamps);
             const double delayedR = linearCircularRead(m_preDelayR.data(), preLen, static_cast<double>(m_preWrite) - preSamps);
-            m_preWrite = (m_preWrite + 1) % preLen;
+            if (++m_preWrite >= preLen)
+                m_preWrite = 0;
 
             const double diffCoeff = diffusion * 0.78;
             const double diffusedL = processDiffusers(delayedL, m_diffBufL, m_diffIdxL, diffCoeff);
@@ -1034,14 +1044,19 @@ public:
             const double pSrcL = diffusedL + (wetL - diffusedL) * route;
             const double pSrcR = diffusedR + (wetR - diffusedR) * route;
             if (damp != m_cachedDamp) {
-                m_dampCutoff = std::min(18000.0 * std::pow(500.0 / 18000.0, damp), sr * 0.45);
+                m_dampCutoff = std::min(18000.0 * fastExp2(damp * -5.169925001442312), sr * 0.45);
                 m_dampCoeff = onePoleCoeff(m_dampCutoff, sr);
                 m_cachedDamp = damp;
+                m_cachedPitchRatio = -1.0;
             }
-            const double pitchLimit = sr * 0.45 / std::max(0.25, ratio);
-            const double pitchCoeff = (ratio > 1.0 && pitchLimit < m_dampCutoff)
-                ? onePoleCoeff(pitchLimit, sr)
-                : m_dampCoeff;
+            if (std::abs(ratio - m_cachedPitchRatio) > 1e-6) {
+                const double pitchLimit = sr * 0.45 / std::max(0.25, ratio);
+                m_cachedPitchCoeff = (ratio > 1.0 && pitchLimit < m_dampCutoff)
+                    ? onePoleCoeff(pitchLimit, sr)
+                    : m_dampCoeff;
+                m_cachedPitchRatio = ratio;
+            }
+            const double pitchCoeff = m_cachedPitchCoeff;
 
             // 4-pole anti-aliasing pre-filter + dual-head Hann stereo pitch shifter
             double pfL = pSrcL;
@@ -1061,13 +1076,14 @@ public:
             const double ph1 = wrapPhase(m_pitchPhase + 0.5);
             const double d0 = m_pitchMinDelay + ph0 * m_pitchWindow;
             const double d1 = m_pitchMinDelay + ph1 * m_pitchWindow;
-            const double w0 = 0.5 - 0.5 * std::cos(kTwoPi * ph0);
+            const double w0 = 0.5 - 0.5 * fastCosTurns(ph0);
             const double w1 = 1.0 - w0;
             const double shL = linearCircularRead(m_pitchBufL.data(), pBufLen, static_cast<double>(m_pitchWrite) - d0) * w0
                              + linearCircularRead(m_pitchBufL.data(), pBufLen, static_cast<double>(m_pitchWrite) - d1) * w1;
             const double shR = linearCircularRead(m_pitchBufR.data(), pBufLen, static_cast<double>(m_pitchWrite) - d0) * w0
                              + linearCircularRead(m_pitchBufR.data(), pBufLen, static_cast<double>(m_pitchWrite) - d1) * w1;
-            m_pitchWrite = (m_pitchWrite + 1) % pBufLen;
+            if (++m_pitchWrite >= pBufLen)
+                m_pitchWrite = 0;
             m_pitchPhase = wrapPhase(m_pitchPhase + (1.0 - ratio) / m_pitchWindow);
             const double pitchedL = pSrcL + (shL - pSrcL) * shiftMorph;
             const double pitchedR = pSrcR + (shR - pSrcR) * shiftMorph;
@@ -1097,7 +1113,7 @@ public:
                 m_hpOut[lu] = hp;
                 m_lpState[lu] = flushShim(m_lpState[lu] + m_dampCoeff * (hp - m_lpState[lu]));
                 const double filt = m_lpState[lu] + (blended - m_lpState[lu]) * m_freezeMorph;
-                const double normG = std::exp(m_fbExponent * m_activeDelay[lu]);
+                const double normG = fastExp2(m_fbExponent * m_activeDelay[lu] * 1.4426950408889634);
                 const double fbG = normG + (1.0 - normG) * m_freezeMorph;
 
                 const double inj = (l < 4) ? injSum : injDiff;
@@ -1108,8 +1124,8 @@ public:
                 m_modPhases[lu] = wrapPhase(m_modPhases[lu] + m_modInc[lu]);
             }
 
-            const double dryGain = (mix <= 0.0) ? 1.0 : ((mix >= 1.0) ? 0.0 : std::cos(mix * kPi * 0.5));
-            const double wetGain = (mix <= 0.0) ? 0.0 : ((mix >= 1.0) ? 1.0 : std::sin(mix * kPi * 0.5));
+            const double dryGain = (mix <= 0.0) ? 1.0 : ((mix >= 1.0) ? 0.0 : fastCosTurns(mix * 0.25));
+            const double wetGain = (mix <= 0.0) ? 0.0 : ((mix >= 1.0) ? 1.0 : fastSinTurns(mix * 0.25));
             outL[i] = static_cast<float>(softLimitVoltage(guardInternal(dryL * dryGain + wetL * wetGain * m_clearGain), 5.0));
             outR[i] = static_cast<float>(softLimitVoltage(guardInternal(dryR * dryGain + wetR * wetGain * m_clearGain), 5.0));
 
@@ -1163,6 +1179,7 @@ public:
         m_mixSlew.reset();
         m_routeSlew.reset();
         m_cachedSize = m_cachedDamp = m_cachedDecay = -1e9;
+        m_cachedPitchRatio = -1.0;
         m_freezeMorph = m_freezeTarget = 0.0;
         m_lastEffFreeze = m_lastPanelClear = m_lastJackClear = false;
         m_clearStage = m_clearRem = 0;
@@ -1190,6 +1207,7 @@ private:
     double m_ledCoeff, m_logAttenPerSample;
     double m_cachedSize = -1e9, m_cachedDamp = -1e9, m_cachedDecay = -1e9;
     double m_sizeScale = 1.0, m_dampCutoff = 18000.0, m_dampCoeff = 1.0, m_fbExponent = 0.0;
+    double m_cachedPitchRatio = -1.0, m_cachedPitchCoeff = 1.0;
     double m_freezeMorph = 0.0, m_freezeTarget = 0.0;
     double m_clearGain = 1.0, m_clearStartGain = 1.0;
     int m_clearStage = 0, m_clearRem = 0;
@@ -1628,7 +1646,8 @@ public:
             if (!m_frozen) {
                 m_bufL[static_cast<size_t>(m_write)] = static_cast<float>(m_wetInGain * centL);
                 m_bufR[static_cast<size_t>(m_write)] = static_cast<float>(m_wetInGain * centR);
-                m_write = (m_write + 1) % m_bufSize;
+                if (++m_write >= m_bufSize)
+                    m_write = 0;
             }
 
             double grainOutL = 0.0, grainOutR = 0.0;
@@ -1636,7 +1655,7 @@ public:
             for (auto &gr : m_grains) {
                 if (!gr.active) continue;
                 const double ph = static_cast<double>(gr.elapsed) / static_cast<double>(gr.length);
-                const double env = 0.5 * (1.0 - std::cos(kTwoPi * clampVal(ph, 0.0, 1.0)));
+                const double env = 0.5 * (1.0 - fastCosTurns(clampVal(ph, 0.0, 1.0)));
                 windowSum += env;
                 overlap += std::min(1.0, m_overlapRamp * static_cast<double>(std::min(gr.elapsed, gr.length - gr.elapsed)));
                 const double sL = linearCircularRead(m_bufL.data(), m_bufSize, gr.pos);
@@ -1650,7 +1669,7 @@ public:
                     gr.active = false;
             }
             if (overlap > 4.0) {
-                const double pDiv = std::sqrt(overlap / 4.0);
+                const double pDiv = std::sqrt(overlap * 0.25);
                 const double coh = 0.6 * (overlap - 4.0) / static_cast<double>(kMaxGrains - 4);
                 const double g = 1.0 / (pDiv + coh * std::max(0.0, windowSum - pDiv));
                 grainOutL *= g;
@@ -1668,14 +1687,16 @@ public:
                 const double oL = static_cast<double>(cL.buffer[static_cast<size_t>(cL.index)]);
                 cL.filterStore = quietVal(oL * 0.8 + cL.filterStore * 0.2);
                 cL.buffer[static_cast<size_t>(cL.index)] = static_cast<float>(quietVal(revIn + cL.filterStore * fb));
-                cL.index = (cL.index + 1) % static_cast<int>(cL.buffer.size());
+                if (++cL.index >= static_cast<int>(cL.buffer.size()))
+                    cL.index = 0;
                 revL += oL;
 
                 auto &cR = m_combsR[static_cast<size_t>(c)];
                 const double oR = static_cast<double>(cR.buffer[static_cast<size_t>(cR.index)]);
                 cR.filterStore = quietVal(oR * 0.8 + cR.filterStore * 0.2);
                 cR.buffer[static_cast<size_t>(cR.index)] = static_cast<float>(quietVal(revIn + cR.filterStore * fb));
-                cR.index = (cR.index + 1) % static_cast<int>(cR.buffer.size());
+                if (++cR.index >= static_cast<int>(cR.buffer.size()))
+                    cR.index = 0;
                 revR += oR;
             }
             for (int a = 0; a < kApCount; ++a) {
@@ -1689,8 +1710,11 @@ public:
                 const double sR = linearCircularRead(m_shimBufR.data(), m_shimSize, static_cast<double>(m_shimRead));
                 revL = revL * (1.0 - shimAmt * 0.5) + sL * (shimAmt * 0.5);
                 revR = revR * (1.0 - shimAmt * 0.5) + sR * (shimAmt * 0.5);
-                m_shimWrite = (m_shimWrite + 1) % m_shimSize;
-                m_shimRead = (m_shimRead + 2) % m_shimSize;
+                if (++m_shimWrite >= m_shimSize)
+                    m_shimWrite = 0;
+                m_shimRead += 2;
+                if (m_shimRead >= m_shimSize)
+                    m_shimRead -= m_shimSize;
             }
 
             const double retGain = 3.0 * modVerb;

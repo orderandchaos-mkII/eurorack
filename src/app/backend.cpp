@@ -161,7 +161,7 @@ Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent,
     for (int i = 0; i < 128; ++i)
         m_masterWave.append(0.0);
 
-    m_telemetryTimer.setInterval(33);
+    m_telemetryTimer.setInterval(40);
     connect(&m_telemetryTimer, &QTimer::timeout, this, &Backend::refreshTelemetryNow);
 
     initFactoryPatches();
@@ -494,7 +494,11 @@ QVariantList Backend::plugins() const {
 }
 
 QVariantList Backend::modules() const {
+    if (!m_modulesCacheDirty)
+        return m_cachedModules;
+
     QVariantList list;
+    list.reserve(m_topology.modules.size());
     QList<eurorack::ModulePlacement> sorted = m_topology.modules;
     std::sort(sorted.begin(), sorted.end(), [](const eurorack::ModulePlacement &a, const eurorack::ModulePlacement &b) {
         if (a.row != b.row)
@@ -550,18 +554,28 @@ QVariantList Backend::modules() const {
         mod.insert(QStringLiteral("params"), params);
         list.append(mod);
     }
-    return list;
+    m_cachedModules = list;
+    m_modulesCacheDirty = false;
+    return m_cachedModules;
 }
 
 QVariantList Backend::cables() const {
+    if (!m_cablesCacheDirty)
+        return m_cachedCables;
+
+    QHash<QString, QString> typeById;
+    typeById.reserve(m_topology.modules.size());
+    for (const eurorack::ModulePlacement &m : m_topology.modules)
+        typeById.insert(m.id, m.type);
+
     QVariantList list;
+    list.reserve(m_topology.cables.size());
     for (int i = 0; i < m_topology.cables.size(); ++i) {
         const eurorack::CableConnection &c = m_topology.cables[i];
         QString signal = QStringLiteral("any");
-        for (const eurorack::ModulePlacement &m : m_topology.modules) {
-            if (m.id != c.fromModule)
-                continue;
-            if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(m.type)) {
+        const auto typeIt = typeById.constFind(c.fromModule);
+        if (typeIt != typeById.constEnd()) {
+            if (const eurorack::ModuleDefinition *def = m_registry.moduleDefinition(typeIt.value())) {
                 for (const eurorack::PortDef &p : def->ui.outputs) {
                     if (p.port == c.fromPort) {
                         signal = eurorack::signalTypeName(p.signal);
@@ -569,7 +583,6 @@ QVariantList Backend::cables() const {
                     }
                 }
             }
-            break;
         }
         QVariantMap item;
         item.insert(QStringLiteral("id"),
@@ -582,7 +595,9 @@ QVariantList Backend::cables() const {
         item.insert(QStringLiteral("colorIndex"), i % 6);
         list.append(item);
     }
-    return list;
+    m_cachedCables = list;
+    m_cablesCacheDirty = false;
+    return m_cachedCables;
 }
 
 QVariantList Backend::factoryPatches() const {
@@ -726,15 +741,40 @@ void Backend::scanPatchLibraries() {
             if (fi.fileName().compare(QStringLiteral("index.json"), Qt::CaseInsensitive) == 0)
                 continue;
 
+            const QString absPath = fi.absoluteFilePath();
+            const qint64 mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+            const qint64 fsize = fi.size();
+            const auto cacheIt = m_libraryFileCache.constFind(absPath);
+            if (cacheIt != m_libraryFileCache.constEnd()
+                && cacheIt->mtimeMs == mtimeMs
+                && cacheIt->size == fsize
+                && cacheIt->libraryDir == dirPath
+                && cacheIt->category == folderLabel) {
+                if (cacheIt->valid)
+                    found.append(cacheIt->patch);
+                continue;
+            }
+
+            CachedLibraryFile cached;
+            cached.mtimeMs = mtimeMs;
+            cached.size = fsize;
+            cached.libraryDir = dirPath;
+            cached.category = folderLabel;
+            cached.valid = false;
+
             QFile f(filePath);
-            if (!f.open(QIODevice::ReadOnly))
+            if (!f.open(QIODevice::ReadOnly)) {
+                m_libraryFileCache.insert(absPath, cached);
                 continue;
+            }
             const QByteArray raw = f.readAll();
-            if (raw.isEmpty())
+            if (raw.isEmpty()) {
+                m_libraryFileCache.insert(absPath, cached);
                 continue;
+            }
 
             UserLibraryPatch entry;
-            entry.filePath = fi.absoluteFilePath();
+            entry.filePath = absPath;
             entry.libraryDir = dirPath;
             entry.category = folderLabel;
             entry.name = fi.completeBaseName();
@@ -742,14 +782,18 @@ void Backend::scanPatchLibraries() {
             if (fi.suffix().compare(QStringLiteral("json"), Qt::CaseInsensitive) == 0) {
                 QJsonParseError err;
                 const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
-                if (err.error != QJsonParseError::NoError || !doc.isObject())
+                if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+                    m_libraryFileCache.insert(absPath, cached);
                     continue;
+                }
                 const QJsonObject root = doc.object();
                 const QJsonObject state = root.contains(QStringLiteral("state")) && root.value(QStringLiteral("state")).isObject()
                                               ? root.value(QStringLiteral("state")).toObject()
                                               : root;
-                if (!state.value(QStringLiteral("modules")).isArray())
+                if (!state.value(QStringLiteral("modules")).isArray()) {
+                    m_libraryFileCache.insert(absPath, cached);
                     continue;
+                }
 
                 const QString jsonName = root.value(QStringLiteral("name")).toString().trimmed();
                 if (!jsonName.isEmpty())
@@ -775,11 +819,16 @@ void Backend::scanPatchLibraries() {
                                             ? rel
                                             : types.mid(0, 6).join(QStringLiteral(" · "));
                 }
+                cached.valid = true;
+                cached.patch = entry;
+                m_libraryFileCache.insert(absPath, cached);
                 found.append(entry);
             } else {
                 const QString text = QString::fromUtf8(raw);
-                if (!text.contains(QStringLiteral("patch(")) && !text.contains(QStringLiteral(".module(")))
+                if (!text.contains(QStringLiteral("patch(")) && !text.contains(QStringLiteral(".module("))) {
+                    m_libraryFileCache.insert(absPath, cached);
                     continue;
+                }
                 QStringList types;
                 int modCount = 0;
                 auto mit = kJsModuleRe.globalMatch(text);
@@ -802,6 +851,9 @@ void Backend::scanPatchLibraries() {
                 entry.description = types.isEmpty()
                                         ? QDir(dirPath).relativeFilePath(filePath)
                                         : types.mid(0, 6).join(QStringLiteral(" · "));
+                cached.valid = true;
+                cached.patch = entry;
+                m_libraryFileCache.insert(absPath, cached);
                 found.append(entry);
             }
         }
@@ -876,7 +928,7 @@ void Backend::addRackRow() {
     if (m_rowCount >= eurorack::kMaxRackRows)
         return;
     ++m_rowCount;
-    emit rackChanged();
+    notifyRackChanged();
 }
 
 void Backend::removeRackRow() {
@@ -890,7 +942,7 @@ void Backend::removeRackRow() {
     }
     --m_rowCount;
     clearError();
-    emit rackChanged();
+    notifyRackChanged();
 }
 
 void Backend::setSelectedModuleId(const QString &moduleId) {
@@ -1027,7 +1079,7 @@ bool Backend::removeSelectedModules() {
     clearError();
     clearSelection();
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     emit paramsChanged();
     emit midiChanged();
     updateDirtyState();
@@ -1275,7 +1327,7 @@ bool Backend::pasteModules() {
     m_selectionAnchorId = pastedIds.first();
     m_activePasteRow = curRow;
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     emit paramsChanged();
     emit selectionChanged();
     updateDirtyState();
@@ -1469,7 +1521,7 @@ QString Backend::addModule(const QString &typeId, int row) {
     clearError();
     pushHistorySnapshot();
     setSelectedModuleId(placement.id);
-    emit rackChanged();
+    notifyRackChanged();
     emit paramsChanged();
     updateDirtyState();
     return placement.id;
@@ -1519,7 +1571,7 @@ bool Backend::removeModule(const QString &moduleId) {
         emit selectionChanged();
     }
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     emit paramsChanged();
     if (midiChangedFlag)
         emit midiChanged();
@@ -1565,7 +1617,7 @@ bool Backend::moveModule(const QString &moduleId, int delta) {
     }
     m_topology = next;
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     updateDirtyState();
     return true;
 }
@@ -1597,7 +1649,7 @@ bool Backend::moveModuleToRow(const QString &moduleId, int targetRow) {
     m_topology = next;
     clearError();
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     updateDirtyState();
     return true;
 }
@@ -1689,7 +1741,7 @@ bool Backend::moveModuleTo(const QString &moduleId, int targetRow, int targetInd
     m_topology = next;
     clearError();
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     updateDirtyState();
     return true;
 }
@@ -1732,7 +1784,7 @@ bool Backend::applyPatchScript(const QString &source) {
                               .arg(res.processOrder.isEmpty() ? QStringLiteral("(empty)")
                                                               : res.processOrder.join(QStringLiteral(" -> ")));
     emit scriptStatusChanged();
-    emit rackChanged();
+    notifyRackChanged();
     emit paramsChanged();
     updateDirtyState();
     refreshTelemetryNow();
@@ -1774,6 +1826,7 @@ bool Backend::setModuleParam(const QString &moduleId, const QString &paramId, do
         QVariantMap modMap = m_moduleParams.value(moduleId).toMap();
         modMap.insert(paramId, value);
         m_moduleParams.insert(moduleId, modMap);
+        m_modulesCacheDirty = true;
 
         if (recordUndo) {
             pushHistorySnapshot();
@@ -1965,7 +2018,7 @@ bool Backend::connectCable(const QString &fromModule, const QString &fromPort,
     m_topology = next;
     clearError();
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     updateDirtyState();
     return true;
 }
@@ -2011,7 +2064,7 @@ bool Backend::moveCable(const QString &oldToModule, const QString &oldToPort,
     m_topology = next;
     clearError();
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     updateDirtyState();
     return true;
 }
@@ -2033,7 +2086,7 @@ bool Backend::disconnectCable(const QString &toModule, const QString &toPort) {
     m_topology = next;
     clearError();
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     updateDirtyState();
     return true;
 }
@@ -2056,7 +2109,7 @@ bool Backend::disconnectPort(const QString &moduleId, const QString &portId, boo
     m_topology = next;
     clearError();
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     updateDirtyState();
     return true;
 }
@@ -2074,7 +2127,7 @@ void Backend::clearCables() {
     m_topology = next;
     clearError();
     pushHistorySnapshot();
-    emit rackChanged();
+    notifyRackChanged();
     updateDirtyState();
 }
 
@@ -2097,11 +2150,15 @@ void Backend::newRack() {
     m_savedCanonicalJson = serializePatchJson();
     clearError();
     clearSelection(1);
-    emit rackChanged();
+    notifyRackChanged();
     emit paramsChanged();
     emit historyChanged();
     emit patchMetaChanged();
-    updateDirtyState();
+    emit patchLoaded();
+    if (m_dirty) {
+        m_dirty = false;
+        emit dirtyChanged();
+    }
 }
 
 bool Backend::loadFactoryPatch(int index) {
@@ -2129,11 +2186,15 @@ bool Backend::loadFactoryPatch(int index) {
     m_savedCanonicalJson = serializePatchJson();
     clearError();
     setSelectedModuleId(m_topology.modules.isEmpty() ? QString() : m_topology.modules.first().id);
-    emit rackChanged();
+    notifyRackChanged();
     emit paramsChanged();
     emit historyChanged();
     emit patchMetaChanged();
-    updateDirtyState();
+    emit patchLoaded();
+    if (m_dirty) {
+        m_dirty = false;
+        emit dirtyChanged();
+    }
     refreshTelemetryNow();
     return true;
 }
@@ -2396,11 +2457,15 @@ bool Backend::loadPatchJson(const QByteArray &jsonBytes, const QString &displayN
     m_savedCanonicalJson = serializePatchJson();
     clearError();
     setSelectedModuleId(m_topology.modules.isEmpty() ? QString() : m_topology.modules.first().id);
-    emit rackChanged();
+    notifyRackChanged();
     emit paramsChanged();
     emit historyChanged();
     emit patchMetaChanged();
-    updateDirtyState();
+    emit patchLoaded();
+    if (m_dirty) {
+        m_dirty = false;
+        emit dirtyChanged();
+    }
     refreshTelemetryNow();
     return true;
 }
@@ -2422,7 +2487,10 @@ bool Backend::loadPatchFromFile(const QString &path) {
         m_currentFilePath = info.absoluteFilePath();
         m_savedCanonicalJson = serializePatchJson();
         emit patchMetaChanged();
-        updateDirtyState();
+        if (m_dirty) {
+            m_dirty = false;
+            emit dirtyChanged();
+        }
         return true;
     }
     return loadPatchJson(raw, info.completeBaseName(), info.absoluteFilePath());
@@ -2452,6 +2520,25 @@ bool Backend::savePatchToFile(const QString &path) {
     return true;
 }
 
+void Backend::invalidateTopologyCaches() {
+    m_modulesCacheDirty = true;
+    m_cablesCacheDirty = true;
+    m_diagnosticsDirty = true;
+    m_hasAnalyzerModules = false;
+    for (const eurorack::ModulePlacement &m : m_topology.modules) {
+        if (m.type == QLatin1String("scope") || m.type == QLatin1String("spectrum")
+            || m.type == QLatin1String("spectrogram") || m.type == QLatin1String("plot")) {
+            m_hasAnalyzerModules = true;
+            break;
+        }
+    }
+}
+
+void Backend::notifyRackChanged() {
+    invalidateTopologyCaches();
+    emit rackChanged();
+}
+
 void Backend::pushHistorySnapshot() {
     if (m_historyIndex + 1 < m_history.size())
         m_history.erase(m_history.begin() + m_historyIndex + 1, m_history.end());
@@ -2471,7 +2558,7 @@ void Backend::restoreTopology(const eurorack::RackTopology &topology) {
     m_topology = topology;
     rebuildModuleParamsCache();
     clearError();
-    emit rackChanged();
+    notifyRackChanged();
     emit paramsChanged();
     updateDirtyState();
 }
@@ -2564,6 +2651,7 @@ bool Backend::setModuleStateParam(const QString &moduleId, const QString &paramI
     QVariantMap modMap = m_moduleParams.value(moduleId).toMap();
     modMap.insert(paramId, jsonVal.toVariant());
     m_moduleParams.insert(moduleId, modMap);
+    m_modulesCacheDirty = true;
 
     if (commitHistory)
         pushHistorySnapshot();
@@ -2757,7 +2845,11 @@ void Backend::clearHoveredJack() {
 }
 
 eurorack::DiagnosticReport Backend::diagnosticReport() const {
-    return eurorack::analyseRackConnections(m_topology, m_registry);
+    if (m_diagnosticsDirty) {
+        m_cachedDiagnostics = eurorack::analyseRackConnections(m_topology, m_registry);
+        m_diagnosticsDirty = false;
+    }
+    return m_cachedDiagnostics;
 }
 
 QVariantList Backend::debugIssues() const {
@@ -2859,17 +2951,39 @@ void Backend::clearAgentPresentation() {
 void Backend::refreshTelemetryNow() {
     m_engine.flushBackgroundIo();
     const eurorack::TelemetrySnapshot snap = m_engine.telemetry();
+
+    // Quantize LED levels to 0.02 steps and only emit ledsChanged() when at least one LED changes.
     QVariantMap nextLeds;
     for (auto it = snap.leds.constBegin(); it != snap.leds.constEnd(); ++it) {
         QVariantMap modMap;
         for (auto lit = it.value().constBegin(); lit != it.value().constEnd(); ++lit)
-            modMap.insert(lit.key(), lit.value());
+            modMap.insert(lit.key(), std::round(lit.value() * 50.0) / 50.0);
         nextLeds.insert(it.key(), modMap);
     }
-    m_leds = nextLeds;
-    m_moduleTraces = m_engine.moduleTraces();
-    m_masterPeakL = snap.masterPeakL;
-    m_masterPeakR = snap.masterPeakR;
+    if (nextLeds != m_leds) {
+        m_leds = std::move(nextLeds);
+        emit ledsChanged();
+    }
+
+    // Only build/emit analyzer traces when the rack actually contains scope/spectrum/spectrogram/plot.
+    if (m_hasAnalyzerModules) {
+        m_moduleTraces = m_engine.moduleTraces();
+        emit moduleTracesChanged();
+    } else if (!m_moduleTraces.isEmpty()) {
+        m_moduleTraces.clear();
+        emit moduleTracesChanged();
+    }
+
+    const double peakL = std::round(snap.masterPeakL * 100.0) / 100.0;
+    const double peakR = std::round(snap.masterPeakR * 100.0) / 100.0;
+    const int loadPct = m_audio.renderLoadPercent();
+    const int xruns = m_audio.xrunCount();
+    const bool metaChanged = (peakL != m_masterPeakL || peakR != m_masterPeakR
+                              || loadPct != m_lastRenderLoadPercent || xruns != m_lastXrunCount);
+    m_masterPeakL = peakL;
+    m_masterPeakR = peakR;
+    m_lastRenderLoadPercent = loadPct;
+    m_lastXrunCount = xruns;
     for (int i = 0; i < static_cast<int>(snap.masterWave.size()) && i < m_masterWave.size(); ++i)
         m_masterWave[i] = static_cast<double>(snap.masterWave[static_cast<size_t>(i)]);
 
@@ -2938,5 +3052,6 @@ void Backend::refreshTelemetryNow() {
         }
     }
 
-    emit telemetryChanged();
+    if (metaChanged)
+        emit telemetryChanged();
 }

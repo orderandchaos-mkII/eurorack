@@ -22,8 +22,8 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList modules READ modules NOTIFY rackChanged)
     Q_PROPERTY(QVariantMap moduleParams READ moduleParams NOTIFY paramsChanged)
     Q_PROPERTY(QVariantList cables READ cables NOTIFY rackChanged)
-    Q_PROPERTY(QVariantMap leds READ leds NOTIFY telemetryChanged)
-    Q_PROPERTY(QVariantMap moduleTraces READ moduleTraces NOTIFY telemetryChanged)
+    Q_PROPERTY(QVariantMap leds READ leds NOTIFY ledsChanged)
+    Q_PROPERTY(QVariantMap moduleTraces READ moduleTraces NOTIFY moduleTracesChanged)
     Q_PROPERTY(double masterPeakL READ masterPeakL NOTIFY telemetryChanged)
     Q_PROPERTY(double masterPeakR READ masterPeakR NOTIFY telemetryChanged)
     Q_PROPERTY(QVariantList masterWave READ masterWave NOTIFY telemetryChanged)
@@ -239,9 +239,12 @@ public:
 signals:
     void catalogChanged();
     void rackChanged();
+    void patchLoaded();
     void paramsChanged();
     void patchCodeChanged();
     void telemetryChanged();
+    void ledsChanged();
+    void moduleTracesChanged();
     void playingChanged();
     void audioConfigChanged();
     void dirtyChanged();
@@ -287,6 +290,8 @@ private:
     bool parsePatchStateObject(const QJsonObject &root, eurorack::RackTopology *outTopology,
                                QString *errorOut) const;
     void pushHistorySnapshot();
+    void invalidateTopologyCaches();
+    void notifyRackChanged();
     void rebuildModuleParamsCache();
     void restoreTopology(const eurorack::RackTopology &topology);
     void updateDirtyState();
@@ -311,6 +316,15 @@ private:
     QStringList m_patchLibraryDirs;
     QHash<QString, int> m_patchLibraryCounts;
     QList<UserLibraryPatch> m_userLibraryPatches;
+    struct CachedLibraryFile {
+        qint64 mtimeMs = 0;
+        qint64 size = 0;
+        QString libraryDir;
+        QString category;
+        bool valid = false;
+        UserLibraryPatch patch;
+    };
+    QHash<QString, CachedLibraryFile> m_libraryFileCache;
     QFileSystemWatcher m_libraryWatcher;
     QTimer m_libraryRefreshDebounce;
     QList<eurorack::RackTopology> m_history;
@@ -367,7 +381,17 @@ private:
     QVariantMap m_moduleParams;
     QVariantMap m_leds;
     QVariantMap m_moduleTraces;
+    bool m_hasAnalyzerModules = false;
+    int m_lastRenderLoadPercent = -1;
+    int m_lastXrunCount = -1;
     double m_masterPeakL = 0.0;
     double m_masterPeakR = 0.0;
     QVariantList m_masterWave;
+
+    mutable bool m_modulesCacheDirty = true;
+    mutable QVariantList m_cachedModules;
+    mutable bool m_cablesCacheDirty = true;
+    mutable QVariantList m_cachedCables;
+    mutable bool m_diagnosticsDirty = true;
+    mutable eurorack::DiagnosticReport m_cachedDiagnostics;
 };

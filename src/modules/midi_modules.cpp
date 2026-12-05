@@ -360,15 +360,23 @@ class MidiDrumModule : public CoreModuleBase {
 public:
     MidiDrumModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("midi-drum"), ui, false, sr, bs),
-          m_pulseWidth(std::max(4, static_cast<int>(sr * 0.008))) {}
+          m_pulseWidth(std::max(4, static_cast<int>(sr * 0.008))),
+          m_pChannel(bindParam(QStringLiteral("channel"))),
+          m_outVel(bindOutput(QStringLiteral("velocity"))) {
+        for (int p = 0; p < 8; ++p) {
+            m_pNotes[static_cast<size_t>(p)] = bindParam(QStringLiteral("note%1").arg(p + 1));
+            m_outTrigs[static_cast<size_t>(p)] = bindOutput(QStringLiteral("trig%1").arg(p + 1));
+            m_ledPads[static_cast<size_t>(p)] = bindLed(QStringLiteral("pad%1").arg(p + 1));
+        }
+    }
 
     void setMidiService(MidiService *midi) override { m_midi = midi; }
 
     void process() override {
-        const int chanParam = static_cast<int>(clampVal(std::round(param(QStringLiteral("channel"))), 0.0, 16.0));
+        const int chanParam = static_cast<int>(clampVal(std::round(*m_pChannel), 0.0, 16.0));
         int noteMap[8];
         for (int p = 0; p < 8; ++p)
-            noteMap[p] = static_cast<int>(clampVal(std::round(param(QStringLiteral("note%1").arg(p + 1))), 0.0, 127.0));
+            noteMap[p] = static_cast<int>(clampVal(std::round(*m_pNotes[static_cast<size_t>(p)]), 0.0, 127.0));
 
         if (m_midi) {
             const int chStart = (chanParam == 0) ? 0 : (chanParam - 1);
@@ -387,17 +395,16 @@ public:
             }
         }
 
-        float *velBuf = m_outputs[QStringLiteral("velocity")].data();
         for (int p = 0; p < 8; ++p) {
-            float *buf = m_outputs[QStringLiteral("trig%1").arg(p + 1)].data();
+            float *buf = m_outTrigs[static_cast<size_t>(p)];
             for (int i = 0; i < m_blockSize; ++i) {
                 buf[i] = m_padLeft[static_cast<size_t>(p)] > 0 ? 10.0f : 0.0f;
                 if (m_padLeft[static_cast<size_t>(p)] > 0)
                     --m_padLeft[static_cast<size_t>(p)];
             }
-            m_leds[QStringLiteral("pad%1").arg(p + 1)] = m_padLeft[static_cast<size_t>(p)] > 0 ? 1.0 : 0.0;
+            *m_ledPads[static_cast<size_t>(p)] = m_padLeft[static_cast<size_t>(p)] > 0 ? 1.0 : 0.0;
         }
-        std::fill(velBuf, velBuf + m_blockSize, static_cast<float>(m_lastVel));
+        std::fill(m_outVel, m_outVel + m_blockSize, static_cast<float>(m_lastVel));
     }
 
     void reset() override {
@@ -411,6 +418,11 @@ private:
     int m_pulseWidth;
     std::array<int, 8> m_padLeft{};
     double m_lastVel = 0.0;
+    const double *m_pChannel = nullptr;
+    std::array<const double *, 8> m_pNotes{};
+    float *m_outVel = nullptr;
+    std::array<float *, 8> m_outTrigs{};
+    std::array<double *, 8> m_ledPads{};
 };
 
 // ---------------------------------------------------------------------------

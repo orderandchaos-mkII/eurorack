@@ -1479,8 +1479,35 @@ public:
         buildFactoryKits(sr);
         m_decks[0].random = 103939u;
         m_decks[1].random = 141241u;
-        for (int d = 0; d < 2; ++d)
+        m_pKit = bindParam(QStringLiteral("kit"));
+        static const QString kSuf[2] = {QStringLiteral("A"), QStringLiteral("B")};
+        for (int d = 0; d < 2; ++d) {
             m_recBuf[static_cast<size_t>(d)].assign(static_cast<size_t>(sr * kMaxRecSeconds), 0.0f);
+            const QString &suf = kSuf[d];
+            auto &b = m_deckBindings[static_cast<size_t>(d)];
+            b.tune = bindParam(QStringLiteral("tune") + suf);
+            b.level = bindParam(QStringLiteral("level") + suf);
+            b.slice = bindParam(QStringLiteral("slice") + suf);
+            b.count = bindParam(QStringLiteral("count") + suf);
+            b.source = bindParam(QStringLiteral("source") + suf);
+            b.playMode = bindParam(QStringLiteral("playMode") + suf);
+            b.order = bindParam(QStringLiteral("order") + suf);
+            b.method = bindParam(QStringLiteral("method") + suf);
+            b.assign1 = bindParam(QStringLiteral("assign1") + suf);
+            b.assign2 = bindParam(QStringLiteral("assign2") + suf);
+            b.assign3 = bindParam(QStringLiteral("assign3") + suf);
+            b.audition = bindParam(QStringLiteral("audition") + suf);
+            b.stop = bindParam(QStringLiteral("stop") + suf);
+            b.record = bindParam(QStringLiteral("record") + suf);
+            b.trig = bindInput(QStringLiteral("trig") + suf);
+            b.cv1 = bindInput(QStringLiteral("cv1") + suf);
+            b.cv2 = bindInput(QStringLiteral("cv2") + suf);
+            b.cv3 = bindInput(QStringLiteral("cv3") + suf);
+            b.recIn = bindInput(QStringLiteral("rec") + suf);
+            b.out = bindOutput(QStringLiteral("out") + suf);
+            b.ledPlaying = bindLed(QStringLiteral("playing") + suf);
+            b.ledRecording = bindLed(QStringLiteral("recording") + suf);
+        }
     }
 
     void setStateParam(const QString &id, const QJsonValue &value) override {
@@ -1566,32 +1593,31 @@ public:
     }
 
     void process() override {
-        const int kitIdx = static_cast<int>(clampVal(std::round(param(QStringLiteral("kit"))), 0.0, 4.0));
-        static const QString kSuffix[2] = {QStringLiteral("A"), QStringLiteral("B")};
+        const int kitIdx = static_cast<int>(clampVal(std::round(*m_pKit), 0.0, 4.0));
 
         for (int d = 0; d < 2; ++d) {
-            const QString &suf = kSuffix[d];
-            const double tuneSemi = clampVal(param(QStringLiteral("tune") + suf), -24.0, 24.0);
-            const double levelKnob = clampVal(param(QStringLiteral("level") + suf), 0.0, 1.0);
-            const int sliceKnob = static_cast<int>(clampVal(std::round(param(QStringLiteral("slice") + suf)), 1.0, 32.0));
-            const int count = static_cast<int>(clampVal(std::round(param(QStringLiteral("count") + suf)), 1.0, 32.0));
-            const bool useRec = param(QStringLiteral("source") + suf) >= 0.5;
-            const int playMode = static_cast<int>(clampVal(std::round(param(QStringLiteral("playMode") + suf)), 0.0, 3.0));
-            const int order = static_cast<int>(clampVal(std::round(param(QStringLiteral("order") + suf)), 0.0, 3.0));
-            const int method = static_cast<int>(clampVal(std::round(param(QStringLiteral("method") + suf)), 0.0, 3.0));
-            const int assign1 = static_cast<int>(clampVal(std::round(param(QStringLiteral("assign1") + suf)), 0.0, 4.0));
-            const int assign2 = static_cast<int>(clampVal(std::round(param(QStringLiteral("assign2") + suf)), 0.0, 4.0));
-            const int assign3 = static_cast<int>(clampVal(std::round(param(QStringLiteral("assign3") + suf)), 0.0, 4.0));
-            const bool audBtn = param(QStringLiteral("audition") + suf) >= 0.5;
-            const bool stopBtn = param(QStringLiteral("stop") + suf) >= 0.5;
-            const bool recBtn = param(QStringLiteral("record") + suf) >= 0.5;
+            const DeckBindings &b = m_deckBindings[static_cast<size_t>(d)];
+            const double tuneSemi = clampVal(*b.tune, -24.0, 24.0);
+            const double levelKnob = clampVal(*b.level, 0.0, 1.0);
+            const int sliceKnob = static_cast<int>(clampVal(std::round(*b.slice), 1.0, 32.0));
+            const int count = static_cast<int>(clampVal(std::round(*b.count), 1.0, 32.0));
+            const bool useRec = *b.source >= 0.5;
+            const int playMode = static_cast<int>(clampVal(std::round(*b.playMode), 0.0, 3.0));
+            const int order = static_cast<int>(clampVal(std::round(*b.order), 0.0, 3.0));
+            const int method = static_cast<int>(clampVal(std::round(*b.method), 0.0, 3.0));
+            const int assign1 = static_cast<int>(clampVal(std::round(*b.assign1), 0.0, 4.0));
+            const int assign2 = static_cast<int>(clampVal(std::round(*b.assign2), 0.0, 4.0));
+            const int assign3 = static_cast<int>(clampVal(std::round(*b.assign3), 0.0, 4.0));
+            const bool audBtn = *b.audition >= 0.5;
+            const bool stopBtn = *b.stop >= 0.5;
+            const bool recBtn = *b.record >= 0.5;
 
-            const float *trig = m_inputs[QStringLiteral("trig") + suf].data();
-            const float *cv1 = m_inputs[QStringLiteral("cv1") + suf].data();
-            const float *cv2 = m_inputs[QStringLiteral("cv2") + suf].data();
-            const float *cv3 = m_inputs[QStringLiteral("cv3") + suf].data();
-            const float *recIn = m_inputs[QStringLiteral("rec") + suf].data();
-            float *out = m_outputs[QStringLiteral("out") + suf].data();
+            const float *trig = b.trig;
+            const float *cv1 = b.cv1;
+            const float *cv2 = b.cv2;
+            const float *cv3 = b.cv3;
+            const float *recIn = b.recIn;
+            float *out = b.out;
 
             Deck &dk = m_decks[static_cast<size_t>(d)];
             const bool usingRecNow = useRec && dk.recLength > 64;
@@ -1668,7 +1694,7 @@ public:
                     const double b = finiteOr(cv2[i]);
                     const double c = finiteOr(cv3[i]);
                     const double pitchCv = (assign1 == 1 ? a : 0.0) + (assign2 == 1 ? b : 0.0) + (assign3 == 1 ? c : 0.0);
-                    const double speed = std::pow(2.0, clampVal(tuneOct + pitchCv, -4.0, 4.0));
+                    const double speed = fastExp2(clampVal(tuneOct + pitchCv, -4.0, 4.0));
 
                     if (fire && !dk.starts.empty() && srcLen > 0) {
                         const int sc = static_cast<int>(dk.starts.size());
@@ -1772,8 +1798,8 @@ public:
                 out[i] = static_cast<float>(dk.previous);
             }
 
-            m_leds[QStringLiteral("playing") + suf] = sounded ? 1.0 : 0.0;
-            m_leds[QStringLiteral("recording") + suf] = dk.recording ? 1.0 : 0.0;
+            *b.ledPlaying = sounded ? 1.0 : 0.0;
+            *b.ledRecording = dk.recording ? 1.0 : 0.0;
         }
     }
 
@@ -1797,6 +1823,34 @@ public:
     }
 
 private:
+    struct DeckBindings {
+        const double *tune = nullptr;
+        const double *level = nullptr;
+        const double *slice = nullptr;
+        const double *count = nullptr;
+        const double *source = nullptr;
+        const double *playMode = nullptr;
+        const double *order = nullptr;
+        const double *method = nullptr;
+        const double *assign1 = nullptr;
+        const double *assign2 = nullptr;
+        const double *assign3 = nullptr;
+        const double *audition = nullptr;
+        const double *stop = nullptr;
+        const double *record = nullptr;
+        const float *trig = nullptr;
+        const float *cv1 = nullptr;
+        const float *cv2 = nullptr;
+        const float *cv3 = nullptr;
+        const float *recIn = nullptr;
+        float *out = nullptr;
+        double *ledPlaying = nullptr;
+        double *ledRecording = nullptr;
+    };
+
+    const double *m_pKit = nullptr;
+    std::array<DeckBindings, 2> m_deckBindings{};
+
     struct Deck {
         bool playing = false;
         bool recording = false;

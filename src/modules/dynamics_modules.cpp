@@ -133,7 +133,18 @@ public:
     static constexpr int kGainSteps = 128;
 
     SatModule(const UiContract &ui, int sr, int bs)
-        : CoreModuleBase(QStringLiteral("sat"), ui, false, sr, bs) {
+        : CoreModuleBase(QStringLiteral("sat"), ui, false, sr, bs),
+          m_pDrive(bindParam(QStringLiteral("drive"))),
+          m_pBias(bindParam(QStringLiteral("bias"))),
+          m_pTone(bindParam(QStringLiteral("tone"))),
+          m_pMode(bindParam(QStringLiteral("mode"))),
+          m_pMix(bindParam(QStringLiteral("mix"))),
+          m_pOutput(bindParam(QStringLiteral("output"))),
+          m_inL(bindInput(QStringLiteral("inL"))),
+          m_inR(bindInput(QStringLiteral("inR"))),
+          m_outL(bindOutput(QStringLiteral("outL"))),
+          m_outR(bindOutput(QStringLiteral("outR"))),
+          m_ledPeak(bindLed(QStringLiteral("peak"))) {
         initGainTable();
         for (auto &ch : m_ch)
             ch.setup(sr);
@@ -142,8 +153,10 @@ public:
     }
 
     void onInputConnected(const QString &port) override {
-        if (port == QStringLiteral("inR"))
+        if (port == QStringLiteral("inR")) {
             m_inRConnected = true;
+            m_copyLeftToRight = true;
+        }
     }
 
     void onInputDisconnected(const QString &port) override {
@@ -152,21 +165,26 @@ public:
     }
 
     void process() override {
-        const double drive = clampVal(param(QStringLiteral("drive")), 0.0, 1.0);
-        const double bias = clampVal(param(QStringLiteral("bias")), -1.0, 1.0);
-        const double tone = clampVal(param(QStringLiteral("tone")), -1.0, 1.0);
-        const double high = std::pow(2.0, tone);
+        const double drive = clampVal(*m_pDrive, 0.0, 1.0);
+        const double bias = clampVal(*m_pBias, -1.0, 1.0);
+        const double tone = clampVal(*m_pTone, -1.0, 1.0);
+        const double high = fastExp2(tone);
         const double low = 1.0 / high;
-        const int mode = static_cast<int>(clampVal(std::round(param(QStringLiteral("mode"))), 0.0, 2.0));
+        const int mode = static_cast<int>(clampVal(std::round(*m_pMode), 0.0, 2.0));
         const double tape = (mode == 1) ? 1.0 : 0.0;
         const double overdrive = (mode == 2) ? 1.0 : 0.0;
-        const double mix = clampVal(param(QStringLiteral("mix")), 0.0, 1.0);
-        const double gain = dbToLinear(clampVal(param(QStringLiteral("output")), -12.0, 6.0));
+        const double mix = clampVal(*m_pMix, 0.0, 1.0);
+        const double gain = dbToLinear(clampVal(*m_pOutput, -12.0, 6.0));
 
-        const float *inL = m_inputs[QStringLiteral("inL")].data();
-        const float *inR = m_inRConnected ? m_inputs[QStringLiteral("inR")].data() : inL;
-        float *outL = m_outputs[QStringLiteral("outL")].data();
-        float *outR = m_outputs[QStringLiteral("outR")].data();
+        if (m_copyLeftToRight) {
+            m_ch[1] = m_ch[0];
+            m_copyLeftToRight = false;
+        }
+
+        const float *inL = m_inL;
+        const float *inR = m_inRConnected ? m_inR : inL;
+        float *outL = m_outL;
+        float *outR = m_outR;
 
         double peak = 0.0;
         for (int i = 0; i < m_blockSize; ++i) {
@@ -175,7 +193,7 @@ public:
             const double amount = m_slews[0].process(drive) * (0.72 - 0.16 * tapeW + 0.01 * odW);
             const double slope = 0.35 + 4.65 * amount;
             const double offset = m_slews[1].process(bias) * 0.9;
-            const double zero = (offset == 0.0) ? 0.0 : std::tanh(offset);
+            const double zero = (offset == 0.0) ? 0.0 : fastTanh(offset);
 
             const double pos = amount * kGainSteps;
             const int lower = std::min(kGainSteps - 1, std::max(0, static_cast<int>(std::floor(pos))));
@@ -188,15 +206,16 @@ public:
             const double outGain = m_slews[7].process(gain);
 
             const double xL = finiteOr(inL[i]);
-            const double xR = finiteOr(inR[i]);
             const double yL = m_ch[0].process(xL, tapeW, odW, slope, offset, zero, gainComp, h, l, wet, outGain);
-            const double yR = m_ch[1].process(xR, tapeW, odW, slope, offset, zero, gainComp, h, l, wet, outGain);
+            const double yR = m_inRConnected
+                                  ? m_ch[1].process(finiteOr(inR[i]), tapeW, odW, slope, offset, zero, gainComp, h, l, wet, outGain)
+                                  : yL;
             outL[i] = static_cast<float>(yL);
             outR[i] = static_cast<float>(yR);
             peak = std::max(peak, std::max(std::abs(yL), std::abs(yR)));
         }
 
-        m_leds[QStringLiteral("peak")] = clampVal(peak / 5.0, 0.0, 1.0);
+        *m_ledPeak = clampVal(peak * 0.2, 0.0, 1.0);
     }
 
     void reset() override {
@@ -236,7 +255,7 @@ private:
         }
 
         double shape(double input, double tape, double slope, double bias, double zero) {
-            const double val = std::tanh(slope * input + bias + tape * 0.17 * magnet) - zero;
+            const double val = fastTanh(slope * input + bias + tape * 0.17 * magnet) - zero;
             magnet += magneticCoeff * (val - magnet);
             return val;
         }
@@ -252,7 +271,8 @@ private:
                        double comp, double high, double low, double mix, double outGain) {
             const double delayedDry = dry[static_cast<size_t>(index)];
             dry[static_cast<size_t>(index)] = input;
-            index = (index + 1) % kLatency;
+            if (++index >= kLatency)
+                index = 0;
 
             bass += bassCoeff * (input - bass);
             const double shapedInput = input + bass * (0.11 * tape - 0.67 * overdrive);
@@ -298,6 +318,18 @@ private:
     std::array<DrumSlew, 8> m_slews{};
     std::array<double, kGainSteps + 1> m_nominalGain{};
     bool m_inRConnected = false;
+    bool m_copyLeftToRight = false;
+    const double *m_pDrive = nullptr;
+    const double *m_pBias = nullptr;
+    const double *m_pTone = nullptr;
+    const double *m_pMode = nullptr;
+    const double *m_pMix = nullptr;
+    const double *m_pOutput = nullptr;
+    const float *m_inL = nullptr;
+    const float *m_inR = nullptr;
+    float *m_outL = nullptr;
+    float *m_outR = nullptr;
+    double *m_ledPeak = nullptr;
 };
 
 // ---------------------------------------------------------------------------

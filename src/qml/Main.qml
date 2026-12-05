@@ -39,14 +39,6 @@ ApplicationWindow {
         onTriggered: win.jackLayoutRevision += 1
     }
 
-    Connections {
-        target: backend
-        function onRackChanged() {
-            win.cancelPendingCable()
-            win.hoveredJackInfo = ""
-            jackSyncTimer.restart()
-        }
-    }
     onRackScaleChanged: jackSyncTimer.restart()
 
     property bool codeDrawerOpen: false
@@ -71,11 +63,11 @@ ApplicationWindow {
         ? ((pendingIsOutput ? "out:" : "in:") + pendingModuleId + "." + pendingPortId)
         : ""
     property string hoveredJackInfo: ""
-    property var jackItems: ({})
-    property var ghostJackItems: ({})
     property int jackLayoutRevision: 0
     property bool jackLayoutSyncQueued: false
     property bool forceQuit: false
+    readonly property var emptyMap: ({})
+    readonly property var emptyList: []
 
     // Cached per-patch lookup tables (computed once per rack/cable/MIDI change, not per module)
     readonly property var connectedPortsCache: {
@@ -87,6 +79,17 @@ ApplicationWindow {
             map["in:" + c.toModule + "." + c.toPort] = true
         }
         return map
+    }
+    readonly property var midiMappedParamsCache: {
+        const out = ({})
+        const map = backend.midiMappings
+        const keys = Object.keys(map)
+        for (let i = 0; i < keys.length; ++i) {
+            const entry = map[keys[i]]
+            if (entry && entry.moduleId && entry.paramId)
+                out[entry.moduleId + "." + entry.paramId] = keys[i]
+        }
+        return out
     }
     readonly property var rowModulesCache: {
         const byRow = ({})
@@ -266,7 +269,7 @@ ApplicationWindow {
         moduleDragGrabY = grabY
         moduleDragPointerX = pt.x
         moduleDragPointerY = pt.y
-        ghostJackItems = ({})
+        cableOverlay.clearGhostJacks()
         moduleDragActive = true
         jackLayoutRevision += 1
     }
@@ -300,51 +303,23 @@ ApplicationWindow {
         moduleDragActive = false
         draggedModuleId = ""
         draggedModuleData = null
-        ghostJackItems = ({})
+        cableOverlay.clearGhostJacks()
         jackLayoutRevision += 1
     }
 
     function registerGhostJackItem(key, item) {
-        ghostJackItems[key] = item
+        cableOverlay.registerGhostJack(key, item)
         jackLayoutRevision += 1
     }
 
     function unregisterGhostJackItem(key, item) {
-        if (ghostJackItems[key] === item) {
-            delete ghostJackItems[key]
-            jackLayoutRevision += 1
-        }
+        cableOverlay.unregisterGhostJack(key, item)
+        jackLayoutRevision += 1
     }
 
     function findJackNearStagePoint(sx, sy, wantOutput) {
-        let best = null
-        let bestDistSq = 26 * 26
-        const keys = Object.keys(jackItems)
-        for (let i = 0; i < keys.length; ++i) {
-            const k = keys[i]
-            const isOut = k.indexOf("out:") === 0
-            if (isOut !== wantOutput)
-                continue
-            const item = jackItems[k]
-            if (!item)
-                continue
-            const pt = item.mapToItem(rackStage, item.width * 0.5, item.height * 0.5)
-            const dx = pt.x - sx
-            const dy = pt.y - sy
-            const d2 = dx * dx + dy * dy
-            if (d2 <= bestDistSq) {
-                bestDistSq = d2
-                const body = k.slice(isOut ? 4 : 3)
-                const dot = body.lastIndexOf(".")
-                best = {
-                    key: k,
-                    moduleId: body.slice(0, dot),
-                    portId: body.slice(dot + 1),
-                    isOutput: isOut
-                }
-            }
-        }
-        return best
+        const hit = cableOverlay.findJackNear(sx, sy, wantOutput)
+        return (hit && hit.key) ? hit : null
     }
 
     function beginJackDrag(moduleId, portId, isOutput, shiftHeld, ctrlHeld, jackItem, lx, ly) {
@@ -437,15 +412,7 @@ ApplicationWindow {
     }
 
     function midiMappedParamSet() {
-        const out = ({})
-        const map = backend.midiMappings
-        const keys = Object.keys(map)
-        for (let i = 0; i < keys.length; ++i) {
-            const entry = map[keys[i]]
-            if (entry && entry.moduleId && entry.paramId)
-                out[entry.moduleId + "." + entry.paramId] = keys[i]
-        }
-        return out
+        return midiMappedParamsCache
     }
 
     function handleJackClick(moduleId, portId, isOutput) {
@@ -517,16 +484,11 @@ ApplicationWindow {
     }
 
     function registerJackItem(key, item) {
-        if (key !== "__layout__")
-            jackItems[key] = item
-        scheduleJackLayoutSync()
+        cableOverlay.registerJack(key, item)
     }
 
     function unregisterJackItem(key, item) {
-        if (jackItems[key] === item) {
-            delete jackItems[key]
-            scheduleJackLayoutSync()
-        }
+        cableOverlay.unregisterJack(key, item)
     }
 
     function syncCodeFromRack() {
@@ -540,13 +502,12 @@ ApplicationWindow {
             syncCodeFromRack()
     }
 
-    Component.onCompleted: syncCodeFromRack()
-
     Connections {
         target: backend
         function onRackChanged() {
+            win.cancelPendingCable()
+            win.hoveredJackInfo = ""
             win.jackLayoutRevision += 1
-            Qt.callLater(function() { win.jackLayoutRevision += 1 })
             repositionTimer.restart()
             jackSyncTimer.restart()
         }
@@ -1044,17 +1005,22 @@ ApplicationWindow {
                                                             NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
                                                         }
                                                         onXChanged: win.scheduleJackLayoutSync()
-                                                        liveParams: backend.moduleParams[modelData.id] || ({})
-                                                        moduleLeds: backend.leds[modelData.id] || ({})
-                                                        moduleTrace: backend.moduleTraces[modelData.id] || []
-                                                        connectedPorts: win.connectedPortMap()
+                                                        liveParams: backend.moduleParams[modelData.id] || win.emptyMap
+                                                        moduleLeds: (modelData.leds.length > 0 || modelData.type === "db" || modelData.type === "seq")
+                                                            ? (backend.leds[modelData.id] || win.emptyMap)
+                                                            : win.emptyMap
+                                                        moduleTrace: (modelData.type === "scope" || modelData.type === "spectrum"
+                                                                      || modelData.type === "spectrogram" || modelData.type === "plot")
+                                                            ? (backend.moduleTraces[modelData.id] || win.emptyList)
+                                                            : win.emptyList
+                                                        connectedPorts: win.connectedPortsCache
                                                         selected: backend.selectedModuleIds.indexOf(modelData.id) !== -1
                                                         pendingKey: win.pendingKey
                                                         dropTargetKey: win.dropTargetKey
                                                         pendingIsOutput: win.pendingIsOutput
                                                         midiLearnActive: backend.midiLearnActive
                                                         midiLearnTarget: backend.midiLearnTarget
-                                                        midiMappedParams: win.midiMappedParamSet()
+                                                        midiMappedParams: win.midiMappedParamsCache
 
                                                         onSelectRequested: function(id, sh, ct) {
                                                             win.clearTextFocus()
@@ -1155,8 +1121,6 @@ ApplicationWindow {
                                     anchors.fill: parent
                                     z: 50
                                     cables: backend.cables
-                                    jackItems: win.jackItems
-                                    ghostJackItems: win.ghostJackItems
                                     moduleDragActive: win.moduleDragActive
                                     layoutRevision: win.jackLayoutRevision
                                     dimmed: backend.cablesDimmed
@@ -1234,7 +1198,7 @@ ApplicationWindow {
                     Layout.preferredWidth: win.debugDrawerOpen ? 290 : 0
                     Layout.fillHeight: true
                     visible: win.debugDrawerOpen
-                    issues: backend.debugIssues
+                    issues: win.debugDrawerOpen ? backend.debugIssues : win.emptyList
                     moduleCount: backend.moduleCount
                     onCloseRequested: win.debugDrawerOpen = false
                     onFocusModuleRequested: function(modId) { backend.selectModule(modId, false, false) }
@@ -1897,6 +1861,8 @@ ApplicationWindow {
         width: 620
         title: qsTr("Patches")
         Material.roundedScale: theme.radius
+        // Close instantaneously with zero fade-out lag so the dialog disappears before the rack swaps.
+        exit: Transition {}
 
         property string query: ""
         // Scoped patch tabs keep user libraries completely separated from factory/test demos:
@@ -1965,19 +1931,30 @@ ApplicationWindow {
             return n
         }
 
+        property bool pendingLoadIsLib: false
+        property string pendingLoadPath: ""
+        property int pendingLoadIndex: -1
+
+        Timer {
+            id: pendingPatchLoadTimer
+            interval: 20
+            repeat: false
+            onTriggered: {
+                if (patchDialog.pendingLoadIsLib)
+                    backend.loadPatchFromFile(patchDialog.pendingLoadPath)
+                else if (patchDialog.pendingLoadIndex >= 0)
+                    backend.loadFactoryPatch(patchDialog.pendingLoadIndex)
+            }
+        }
+
         function activatePatchItem(item) {
             if (!item)
                 return
-            const isLib = item.source === "library"
-            const fp = item.filePath || ""
-            const idx = item.index
+            pendingLoadIsLib = item.source === "library"
+            pendingLoadPath = item.filePath || ""
+            pendingLoadIndex = item.index
             patchDialog.close()
-            Qt.callLater(function() {
-                if (isLib)
-                    backend.loadPatchFromFile(fp)
-                else
-                    backend.loadFactoryPatch(idx)
-            })
+            pendingPatchLoadTimer.restart()
         }
 
         onOpened: {

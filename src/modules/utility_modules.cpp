@@ -18,26 +18,36 @@ public:
         : CoreModuleBase(QStringLiteral("vca"), ui, false, sr, bs),
           m_cv1Slew(sr, 3.0),
           m_cv2Slew(sr, 3.0),
-          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))) {
+          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))),
+          m_pG1(bindParam(QStringLiteral("ch1Gain"))),
+          m_pG2(bindParam(QStringLiteral("ch2Gain"))),
+          m_in1(bindInput(QStringLiteral("ch1In"))),
+          m_cv1(bindInput(QStringLiteral("ch1CV"))),
+          m_in2(bindInput(QStringLiteral("ch2In"))),
+          m_cv2(bindInput(QStringLiteral("ch2CV"))),
+          m_out1(bindOutput(QStringLiteral("ch1Out"))),
+          m_out2(bindOutput(QStringLiteral("ch2Out"))),
+          m_ledCh1(bindLed(QStringLiteral("ch1"))),
+          m_ledCh2(bindLed(QStringLiteral("ch2"))) {
         m_cv1Slew.reset(5.0);
         m_cv2Slew.reset(5.0);
     }
 
     void process() override {
-        const double g1 = clampVal(param(QStringLiteral("ch1Gain")), 0.0, 1.0);
-        const double g2 = clampVal(param(QStringLiteral("ch2Gain")), 0.0, 1.0);
-        const float *in1 = m_inputs[QStringLiteral("ch1In")].data();
-        const float *cv1 = m_inputs[QStringLiteral("ch1CV")].data();
-        const float *in2 = m_inputs[QStringLiteral("ch2In")].data();
-        const float *cv2 = m_inputs[QStringLiteral("ch2CV")].data();
-        float *out1 = m_outputs[QStringLiteral("ch1Out")].data();
-        float *out2 = m_outputs[QStringLiteral("ch2Out")].data();
+        const double g1 = clampVal(*m_pG1, 0.0, 1.0);
+        const double g2 = clampVal(*m_pG2, 0.0, 1.0);
+        const float *in1 = m_in1;
+        const float *cv1 = m_cv1;
+        const float *in2 = m_in2;
+        const float *cv2 = m_cv2;
+        float *out1 = m_out1;
+        float *out2 = m_out2;
 
         double pk1 = 0.0;
         double pk2 = 0.0;
         for (int i = 0; i < m_blockSize; ++i) {
-            const double cv1Gain = clampVal(m_cv1Slew.process(finiteOr(cv1[i], 5.0)), 0.0, 5.0) / 5.0;
-            const double cv2Gain = clampVal(m_cv2Slew.process(finiteOr(cv2[i], 5.0)), 0.0, 5.0) / 5.0;
+            const double cv1Gain = clampVal(m_cv1Slew.process(finiteOr(cv1[i], 5.0)), 0.0, 5.0) * 0.2;
+            const double cv2Gain = clampVal(m_cv2Slew.process(finiteOr(cv2[i], 5.0)), 0.0, 5.0) * 0.2;
             const double s1 = finiteOr(in1[i]) * g1 * cv1Gain;
             const double s2 = finiteOr(in2[i]) * g2 * cv2Gain;
             out1[i] = static_cast<float>(s1);
@@ -46,10 +56,8 @@ public:
             pk2 = std::max(pk2, std::abs(s2));
         }
 
-        m_leds[QStringLiteral("ch1")] =
-            clampVal(std::max(pk1 / 5.0, m_leds[QStringLiteral("ch1")] * m_ledDecay), 0.0, 1.0);
-        m_leds[QStringLiteral("ch2")] =
-            clampVal(std::max(pk2 / 5.0, m_leds[QStringLiteral("ch2")] * m_ledDecay), 0.0, 1.0);
+        *m_ledCh1 = clampVal(std::max(pk1 * 0.2, (*m_ledCh1) * m_ledDecay), 0.0, 1.0);
+        *m_ledCh2 = clampVal(std::max(pk2 * 0.2, (*m_ledCh2) * m_ledDecay), 0.0, 1.0);
     }
 
     void onInputConnected(const QString &port) override {
@@ -84,6 +92,16 @@ private:
     double m_ledDecay;
     bool m_cv1Connected = false;
     bool m_cv2Connected = false;
+    const double *m_pG1 = nullptr;
+    const double *m_pG2 = nullptr;
+    const float *m_in1 = nullptr;
+    const float *m_cv1 = nullptr;
+    const float *m_in2 = nullptr;
+    const float *m_cv2 = nullptr;
+    float *m_out1 = nullptr;
+    float *m_out2 = nullptr;
+    double *m_ledCh1 = nullptr;
+    double *m_ledCh2 = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -94,14 +112,20 @@ public:
     MixModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("mix"), ui, false, sr, bs),
           m_slews{SlewFilter(sr, 5.0), SlewFilter(sr, 5.0), SlewFilter(sr, 5.0), SlewFilter(sr, 5.0)},
-          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))) {}
+          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))),
+          m_pLvl{bindParam(QStringLiteral("lvl1")), bindParam(QStringLiteral("lvl2")),
+                 bindParam(QStringLiteral("lvl3")), bindParam(QStringLiteral("lvl4"))},
+          m_in{bindInput(QStringLiteral("in1")), bindInput(QStringLiteral("in2")),
+               bindInput(QStringLiteral("in3")), bindInput(QStringLiteral("in4"))},
+          m_out(bindOutput(QStringLiteral("out"))),
+          m_ledLevel(bindLed(QStringLiteral("level"))) {}
 
     void process() override {
         const std::array<double, 4> targetLevels = {
-            clampVal(param(QStringLiteral("lvl1")), 0.0, 1.0),
-            clampVal(param(QStringLiteral("lvl2")), 0.0, 1.0),
-            clampVal(param(QStringLiteral("lvl3")), 0.0, 1.0),
-            clampVal(param(QStringLiteral("lvl4")), 0.0, 1.0),
+            clampVal(*m_pLvl[0], 0.0, 1.0),
+            clampVal(*m_pLvl[1], 0.0, 1.0),
+            clampVal(*m_pLvl[2], 0.0, 1.0),
+            clampVal(*m_pLvl[3], 0.0, 1.0),
         };
         if (!m_initialized) {
             for (int c = 0; c < 4; ++c)
@@ -109,11 +133,11 @@ public:
             m_initialized = true;
         }
 
-        const float *in1 = m_inputs[QStringLiteral("in1")].data();
-        const float *in2 = m_inputs[QStringLiteral("in2")].data();
-        const float *in3 = m_inputs[QStringLiteral("in3")].data();
-        const float *in4 = m_inputs[QStringLiteral("in4")].data();
-        float *out = m_outputs[QStringLiteral("out")].data();
+        const float *in1 = m_in[0];
+        const float *in2 = m_in[1];
+        const float *in3 = m_in[2];
+        const float *in4 = m_in[3];
+        float *out = m_out;
 
         double peak = 0.0;
         for (int i = 0; i < m_blockSize; ++i) {
@@ -126,8 +150,7 @@ public:
             peak = std::max(peak, std::abs(limited));
         }
 
-        m_leds[QStringLiteral("level")] =
-            clampVal(std::max(peak / 5.0, m_leds[QStringLiteral("level")] * m_ledDecay), 0.0, 1.0);
+        *m_ledLevel = clampVal(std::max(peak * 0.2, (*m_ledLevel) * m_ledDecay), 0.0, 1.0);
     }
 
     void reset() override {
@@ -139,6 +162,10 @@ private:
     std::array<SlewFilter, 4> m_slews;
     double m_ledDecay;
     bool m_initialized = false;
+    std::array<const double *, 4> m_pLvl{};
+    std::array<const float *, 4> m_in{};
+    float *m_out = nullptr;
+    double *m_ledLevel = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -369,10 +396,10 @@ public:
         resetBaseBuffers();
         m_firstBlock = true;
         m_gain.fill(1.0);
-        m_params[QStringLiteral("hold1")] = 0.0;
-        m_params[QStringLiteral("hold2")] = 0.0;
-        m_params[QStringLiteral("hold3")] = 0.0;
-        m_params[QStringLiteral("hold4")] = 0.0;
+        setParam(QStringLiteral("hold1"), 0.0);
+        setParam(QStringLiteral("hold2"), 0.0);
+        setParam(QStringLiteral("hold3"), 0.0);
+        setParam(QStringLiteral("hold4"), 0.0);
     }
 
 private:
@@ -476,7 +503,15 @@ private:
 class LogicModule : public CoreModuleBase {
 public:
     LogicModule(const UiContract &ui, int sr, int bs)
-        : CoreModuleBase(QStringLiteral("logic"), ui, false, sr, bs) {}
+        : CoreModuleBase(QStringLiteral("logic"), ui, false, sr, bs),
+          m_inAndA(bindInput(QStringLiteral("andA"))),
+          m_inAndB(bindInput(QStringLiteral("andB"))),
+          m_inOrA(bindInput(QStringLiteral("orA"))),
+          m_inOrB(bindInput(QStringLiteral("orB"))),
+          m_outAnd(bindOutput(QStringLiteral("and"))),
+          m_outOr(bindOutput(QStringLiteral("or"))),
+          m_ledAnd(bindLed(QStringLiteral("and"))),
+          m_ledOr(bindLed(QStringLiteral("or"))) {}
 
     void onInputConnected(const QString &port) override {
         if (port == QStringLiteral("orA"))
@@ -496,12 +531,12 @@ public:
         constexpr float kThreshold = 2.5f;
         constexpr float kGateHigh = 5.0f;
 
-        const float *andA = m_inputs[QStringLiteral("andA")].data();
-        const float *andB = m_inputs[QStringLiteral("andB")].data();
-        const float *orA = m_orAConnected ? m_inputs[QStringLiteral("orA")].data() : andA;
-        const float *orB = m_orBConnected ? m_inputs[QStringLiteral("orB")].data() : andB;
-        float *andOut = m_outputs[QStringLiteral("and")].data();
-        float *orOut = m_outputs[QStringLiteral("or")].data();
+        const float *andA = m_inAndA;
+        const float *andB = m_inAndB;
+        const float *orA = m_orAConnected ? m_inOrA : andA;
+        const float *orB = m_orBConnected ? m_inOrB : andB;
+        float *andOut = m_outAnd;
+        float *orOut = m_outOr;
 
         bool anyAnd = false;
         bool anyOr = false;
@@ -518,8 +553,8 @@ public:
             anyOr = anyOr || rOr;
         }
 
-        m_leds[QStringLiteral("and")] = anyAnd ? 1.0 : 0.0;
-        m_leds[QStringLiteral("or")] = anyOr ? 1.0 : 0.0;
+        *m_ledAnd = anyAnd ? 1.0 : 0.0;
+        *m_ledOr = anyOr ? 1.0 : 0.0;
     }
 
     void reset() override { resetBaseBuffers(); }
@@ -527,6 +562,14 @@ public:
 private:
     bool m_orAConnected = false;
     bool m_orBConnected = false;
+    const float *m_inAndA = nullptr;
+    const float *m_inAndB = nullptr;
+    const float *m_inOrA = nullptr;
+    const float *m_inOrB = nullptr;
+    float *m_outAnd = nullptr;
+    float *m_outOr = nullptr;
+    double *m_ledAnd = nullptr;
+    double *m_ledOr = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -857,45 +900,52 @@ public:
           m_gainSmooth(1.0 - std::exp(-1.0 / (0.005 * sr))) {}
 
     void process() override {
-        static const char kRows[4] = {'a', 'b', 'c', 'd'};
-        static const QString kMode[4] = {
-            QStringLiteral("modeA"), QStringLiteral("modeB"), QStringLiteral("modeC"), QStringLiteral("modeD")
-        };
-        static const QString kOut[4] = {
-            QStringLiteral("outA"), QStringLiteral("outB"), QStringLiteral("outC"), QStringLiteral("outD")
-        };
-
-        const float *ins[4] = {
-            m_inputs[QStringLiteral("in1")].data(),
-            m_inputs[QStringLiteral("in2")].data(),
-            m_inputs[QStringLiteral("in3")].data(),
-            m_inputs[QStringLiteral("in4")].data(),
-        };
+        if (!m_bound) {
+            static constexpr char kRows[4] = {'a', 'b', 'c', 'd'};
+            static const QString kMode[4] = {
+                QStringLiteral("modeA"), QStringLiteral("modeB"), QStringLiteral("modeC"), QStringLiteral("modeD")
+            };
+            static const QString kOut[4] = {
+                QStringLiteral("outA"), QStringLiteral("outB"), QStringLiteral("outC"), QStringLiteral("outD")
+            };
+            m_in[0] = bindInput(QStringLiteral("in1"));
+            m_in[1] = bindInput(QStringLiteral("in2"));
+            m_in[2] = bindInput(QStringLiteral("in3"));
+            m_in[3] = bindInput(QStringLiteral("in4"));
+            for (int r = 0; r < 4; ++r) {
+                m_pMode[static_cast<size_t>(r)] = bindParam(kMode[r]);
+                m_out[static_cast<size_t>(r)] = bindOutput(kOut[r]);
+                m_ledOut[static_cast<size_t>(r)] = bindLed(kOut[r]);
+                for (int c = 0; c < 4; ++c)
+                    m_pCell[static_cast<size_t>(r * 4 + c)] = bindParam(QStringLiteral("%1%2").arg(QLatin1Char(kRows[r])).arg(c + 1));
+            }
+            m_bound = true;
+        }
 
         for (int r = 0; r < 4; ++r) {
-            const bool bipolar = param(kMode[r]) >= 0.5;
+            const bool bipolar = *m_pMode[static_cast<size_t>(r)] >= 0.5;
             double targets[4];
             for (int c = 0; c < 4; ++c) {
-                const QString key = QStringLiteral("%1%2").arg(QLatin1Char(kRows[r])).arg(c + 1);
-                const double raw = clampVal(param(key), 0.0, 1.0);
+                const double raw = clampVal(*m_pCell[static_cast<size_t>(r * 4 + c)], 0.0, 1.0);
                 targets[c] = bipolar ? (raw * 2.0 - 1.0) : raw;
                 if (m_first)
                     m_curGains[static_cast<size_t>(r * 4 + c)] = targets[c];
             }
-            float *outBuf = m_outputs[kOut[r]].data();
+            float *outBuf = m_out[static_cast<size_t>(r)];
             double peak = 0.0;
             for (int i = 0; i < m_blockSize; ++i) {
                 double sum = 0.0;
                 for (int c = 0; c < 4; ++c) {
                     double &g = m_curGains[static_cast<size_t>(r * 4 + c)];
                     g += m_gainSmooth * (targets[c] - g);
-                    sum += finiteOr(ins[c][i]) * g;
+                    sum += finiteOr(m_in[static_cast<size_t>(c)][i]) * g;
                 }
                 const double lim = softLimitVoltage(sum, 10.0);
                 outBuf[i] = static_cast<float>(lim);
                 peak = std::max(peak, std::abs(lim));
             }
-            m_leds[kOut[r]] = clampVal(std::max(peak / 5.0, m_leds[kOut[r]] * m_ledDecay), 0.0, 1.0);
+            double &led = *m_ledOut[static_cast<size_t>(r)];
+            led = clampVal(std::max(peak * 0.2, led * m_ledDecay), 0.0, 1.0);
         }
         m_first = false;
     }
@@ -911,6 +961,12 @@ private:
     double m_gainSmooth;
     std::array<double, 16> m_curGains{};
     bool m_first = true;
+    bool m_bound = false;
+    std::array<const double *, 4> m_pMode{};
+    std::array<const double *, 16> m_pCell{};
+    std::array<const float *, 4> m_in{};
+    std::array<float *, 4> m_out{};
+    std::array<double *, 4> m_ledOut{};
 };
 
 } // namespace

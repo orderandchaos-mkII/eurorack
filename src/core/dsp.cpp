@@ -194,7 +194,7 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error, boo
             for (const ControlDef &c : def->ui.buttons)
                 internParam(c.param);
             for (const QString &ledId : def->ui.leds)
-                nextGraph->ledSlots.push_back({mod.get(), spec.id, ledId});
+                nextGraph->ledSlots.push_back({mod.get(), mod->ledPointer(ledId), spec.id, ledId});
             if (def->role == ModuleRole::AudioOutput) {
                 audioOutputIds.append(spec.id);
                 nextGraph->audioOutputSet.insert(spec.id);
@@ -510,6 +510,7 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error, boo
             routeCount,
             sink->inputBuffer(QStringLiteral("L")),
             sink->inputBuffer(QStringLiteral("R")),
+            sink->paramPointer(QStringLiteral("volume")),
             initVol
         });
     }
@@ -654,7 +655,10 @@ void RackEngine::processBlock(Graph *graph) {
         }
         out.sink->process();
 
-        const double targetVol = clampVal(out.sink->param(QStringLiteral("volume")), 0.0, 1.0);
+        const double rawVol = out.volumePtr
+                                  ? *out.volumePtr
+                                  : out.sink->param(QStringLiteral("volume"));
+        const double targetVol = clampVal(rawVol, 0.0, 1.0);
         const double startVol = out.lastVolume;
         const double volStep = (targetVol - startVol) * invBlock;
         double curVol = startVol;
@@ -712,7 +716,8 @@ void RackEngine::processBlock(Graph *graph) {
 
     for (size_t i = 0; i < graph->ledSlots.size(); ++i) {
         const LedSlot &slot = graph->ledSlots[i];
-        graph->ledValues[i].store(slot.mod->ledValue(slot.ledId), std::memory_order_relaxed);
+        const double v = slot.directPtr ? *slot.directPtr : slot.mod->ledValue(slot.ledId);
+        graph->ledValues[i].store(v, std::memory_order_relaxed);
     }
 
     // Lock-free hovered-socket voltage probe accumulation.
@@ -767,6 +772,8 @@ void RackEngine::processBlock(Graph *graph) {
 void RackEngine::renderInterleaved(float *outStereo, int frameCount) {
     if (!outStereo || frameCount <= 0)
         return;
+
+    ScopedDenormalFlush flushDenormals;
 
     // Non-blocking tryLock ensures PipeWire's RT thread can NEVER stall/priority-invert.
     if (!m_swapMutex.tryLock()) {

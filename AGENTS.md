@@ -16,6 +16,7 @@ src/
 ├── app/
 │   ├── main.cpp              # CLI (--help, --version, check, --mcp) + QGuiApplication bootstrap
 │   ├── backend.{h,cpp}       # Authoritative QObject state, undo/redo, patch libraries, settings
+│   ├── rackgraphics.{h,cpp}  # Batched C++ SceneGraph visuals (RackDialItem, RackJackItem, CableOverlayItem)
 │   ├── theme.{h,cpp}         # Live Omarchy colors.toml + Hyprland rounding event socket
 │   ├── translator.{h,cpp}    # Live ~/.config/omarchy/language + RTL mirroring
 │   ├── filepicker.h          # Abstract file/folder picker for tests
@@ -33,7 +34,7 @@ src/
 │   └── audio_analysis.*      # Native C++ LUFS, peak/RMS, stereo width, 2048-pt Welch FFT
 ├── modules/                  # Built-in `core` plugin (94 modules)
 ├── patch/                    # Patch Schema v3 JSON + eurorack-js Patch Script parser/emitter
-├── qml/                      # Qt Quick Material UI (CurveRenderer knobs/cables, CurveText)
+├── qml/                      # Qt Quick Material UI (batched C++ SceneGraph dials/jacks/cables, CurveText)
 └── i18n/                     # Plain JSON translation catalogs (en.json source of truth)
 
 plugins/
@@ -90,8 +91,8 @@ extern "C" const eurorack::PluginManifest *eurorack_plugin_manifest_v1();
 1. **No audible artifacts** — eliminate aliasing (PolyBLEP / band-limiting), clicks (per-sample parameter smoothing, zero-crossing/enveloped gates), and zipper noise.
 2. **Sample-rate invariance** — derive all filter cutoffs, slew rates, and decay coefficients from physical time constants and `sampleRate()` so 44.1 / 48 / 96 kHz sound consistent.
 3. **Musical parameter ranges** — knobs must feel useful across their entire travel.
-4. **Real-time audio thread safety** — never allocate heap memory, lock mutexes, or touch Qt/file I/O inside `process()`. Use `flushBackgroundIo()` for any disk work.
-5. **Omarchy desktop discipline** — zero compiler warnings (`-Wall -Wextra`), zero QML warnings (`qmllint`), live Omarchy theme & i18n parity, atomic `QSaveFile` (`setDirectWriteFallback(false)`), and pause UI polling timers when the window is inactive.
+4. **Real-time audio thread safety** — never allocate heap memory, concatenate `QString`s, lock mutexes, or touch Qt/file I/O inside `process()`. Follow `docs/performance-patterns.md`: bind parameter/port/LED pointers once in constructors (`bindParam`/`bindInput`/`bindOutput`/`bindLed`), rely on `ScopedDenormalFlush` + `fastExp2`/`fastTanh`/`fastSinTurns`/`fastTanPi`, and use `flushBackgroundIo()` for any disk work.
+5. **Omarchy desktop & UI performance discipline** — zero compiler warnings (`-Wall -Wextra`), zero QML warnings (`qmllint`), batched C++ Scene Graph visuals (`Eurorack 1.0`), lightweight `Text` + lazy `Loader`s on faceplates, live Omarchy theme & i18n parity, atomic `QSaveFile` (`setDirectWriteFallback(false)`), and pause UI polling timers when the window is inactive. See `docs/performance-patterns.md`.
 
 ## Build & Validation Commands
 

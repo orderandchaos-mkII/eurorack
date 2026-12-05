@@ -139,6 +139,7 @@ private:
         int routeCount = 0;
         const float *inL = nullptr;
         const float *inR = nullptr;
+        const double *volumePtr = nullptr;
         double lastVolume = 0.8;
     };
 
@@ -149,6 +150,7 @@ private:
 
     struct LedSlot {
         DspModule *mod = nullptr;
+        const double *directPtr = nullptr;
         QString modId;
         QString ledId;
     };

@@ -131,6 +131,9 @@ public:
     virtual double param(const QString &id) const = 0;
     virtual bool hasParam(const QString &id) const = 0;
     virtual QHash<QString, double> allParams() const = 0;
+    // Optional zero-lookup pointer accessors for RT audio thread (must remain valid for module lifetime).
+    virtual const double *paramPointer(const QString &id) const { Q_UNUSED(id); return nullptr; }
+    virtual const double *ledPointer(const QString &ledId) const { Q_UNUSED(ledId); return nullptr; }
 
     virtual float *inputBuffer(const QString &port) = 0;
     virtual int inputBufferLength(const QString &port) const = 0;
