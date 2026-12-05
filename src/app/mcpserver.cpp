@@ -819,7 +819,7 @@ int McpServer::runStdioBridge(const QString &socketPath) {
         if (connectedToLiveGui) {
             sock.write(payload + "\n");
             sock.flush();
-            if (!sock.waitForBytesWritten(2000))
+            if (sock.bytesToWrite() > 0 && !sock.waitForBytesWritten(2000))
                 break;
             QByteArray resp;
             while (!resp.contains('\n')) {
