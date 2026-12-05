@@ -205,12 +205,14 @@ class DivModule : public CoreModuleBase {
 public:
     DivModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("div"), ui, false, sr, bs),
-          m_pulseWidth(std::max(1, static_cast<int>(sr * 0.008))) {}
+          m_pulseWidth(std::max(1, static_cast<int>(std::lround(sr * 0.001)))),
+          m_ledHold(std::max(1, static_cast<int>(std::lround(sr * 0.05)))) {}
 
     void process() override {
-        static constexpr std::array<double, 15> kRatios = {
-            1.0 / 8.0, 1.0 / 7.0, 1.0 / 6.0, 1.0 / 5.0, 1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0,
-            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+        static constexpr std::array<double, 17> kRatios = {
+            1.0 / 16.0, 1.0 / 8.0, 1.0 / 7.0, 1.0 / 6.0, 1.0 / 5.0, 1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0,
+            1.0,
+            2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 16.0
         };
         const double r1Knob = clampVal(param(QStringLiteral("rate1")), 0.0, 1.0);
         const double r2Knob = clampVal(param(QStringLiteral("rate2")), 0.0, 1.0);
@@ -221,57 +223,59 @@ public:
         float *out2 = m_outputs[QStringLiteral("out2")].data();
 
         for (int i = 0; i < m_blockSize; ++i) {
-            ++m_samplesSinceClock;
-            const bool high = std::isfinite(clk[i]) && clk[i] >= 1.0f;
+            const double clkVal = finiteOr(clk[i]);
+            const bool high = clkVal > 2.5;
             const bool rising = high && !m_lastClk;
-            m_lastClk = high;
+            if (high)
+                m_inputPulseHeight = clampVal(clkVal, 0.0, 10.0);
 
             if (rising) {
-                if (m_hasSeenClock && m_samplesSinceClock > 4)
+                if (m_samplesSinceClock > 0) {
                     m_clockPeriod = static_cast<double>(m_samplesSinceClock);
+                    m_hasSeenClock = true;
+                }
+                ++m_divCount[0];
+                ++m_divCount[1];
                 m_samplesSinceClock = 0;
-                m_hasSeenClock = true;
             }
+            m_lastClk = high;
 
             const double norm[2] = {
-                clampVal(r1Knob + finiteOr(cv1[i]) / 5.0, 0.0, 1.0),
-                clampVal(r2Knob + finiteOr(cv2[i]) / 5.0, 0.0, 1.0)
+                clampVal(r1Knob + clampVal(finiteOr(cv1[i]), 0.0, 5.0) / 5.0, 0.0, 1.0),
+                clampVal(r2Knob + clampVal(finiteOr(cv2[i]), 0.0, 5.0) / 5.0, 0.0, 1.0)
             };
             float *outs[2] = {out1, out2};
 
             for (int ch = 0; ch < 2; ++ch) {
-                const int idx = static_cast<int>(std::round(norm[ch] * 14.0));
-                const double ratio = kRatios[static_cast<size_t>(std::clamp(idx, 0, 14))];
-                if (ratio <= 1.0) {
-                    const int divisor = std::max(1, static_cast<int>(std::round(1.0 / ratio)));
-                    if (rising) {
-                        if (m_divCount[ch] % divisor == 0)
-                            m_pulseLeft[ch] = m_pulseWidth;
-                        m_divCount[ch] = (m_divCount[ch] + 1) % divisor;
-                    }
-                } else {
-                    const int mult = static_cast<int>(std::round(ratio));
-                    if (rising) {
+                const int idx = static_cast<int>(std::lround(norm[ch] * 16.0));
+                const double ratio = kRatios[static_cast<size_t>(std::clamp(idx, 0, 16))];
+                if (ratio < 1.0) {
+                    const int divisor = std::max(1, static_cast<int>(std::lround(1.0 / ratio)));
+                    if (rising && (m_divCount[ch] % divisor == 0)) {
                         m_pulseLeft[ch] = m_pulseWidth;
-                        m_multRemaining[ch] = mult - 1;
-                        m_multTimer[ch] = m_clockPeriod / static_cast<double>(mult);
-                    } else if (m_multRemaining[ch] > 0) {
-                        m_multTimer[ch] -= 1.0;
-                        if (m_multTimer[ch] <= 0.0) {
-                            m_pulseLeft[ch] = m_pulseWidth;
-                            --m_multRemaining[ch];
-                            m_multTimer[ch] += m_clockPeriod / static_cast<double>(mult);
-                        }
+                        m_ledLeft[ch] = m_ledHold;
                     }
+                } else if (ratio > 1.0 && m_hasSeenClock && m_samplesSinceClock <= static_cast<int>(m_clockPeriod)) {
+                    const int mult = std::max(1, static_cast<int>(std::lround(ratio)));
+                    const int interval = std::max(1, static_cast<int>(std::lround(m_clockPeriod / static_cast<double>(mult))));
+                    if (m_samplesSinceClock % interval == 0) {
+                        m_pulseLeft[ch] = m_pulseWidth;
+                        m_ledLeft[ch] = m_ledHold;
+                    }
+                } else if (rising) {
+                    m_pulseLeft[ch] = m_pulseWidth;
+                    m_ledLeft[ch] = m_ledHold;
                 }
-                outs[ch][i] = m_pulseLeft[ch] > 0 ? 10.0f : 0.0f;
-                if (m_pulseLeft[ch] > 0)
-                    --m_pulseLeft[ch];
+
+                outs[ch][i] = m_pulseLeft[ch] > 0 ? static_cast<float>(m_inputPulseHeight) : 0.0f;
+                if (m_pulseLeft[ch] > 0) --m_pulseLeft[ch];
+                if (m_ledLeft[ch] > 0) --m_ledLeft[ch];
             }
+            ++m_samplesSinceClock;
         }
 
-        m_leds[QStringLiteral("ch1")] = m_pulseLeft[0] > 0 ? 1.0 : 0.0;
-        m_leds[QStringLiteral("ch2")] = m_pulseLeft[1] > 0 ? 1.0 : 0.0;
+        m_leds[QStringLiteral("ch1")] = m_ledLeft[0] > 0 ? 1.0 : 0.0;
+        m_leds[QStringLiteral("ch2")] = m_ledLeft[1] > 0 ? 1.0 : 0.0;
     }
 
     void reset() override {
@@ -279,23 +283,24 @@ public:
         m_lastClk = false;
         m_hasSeenClock = false;
         m_samplesSinceClock = 0;
-        m_clockPeriod = m_sampleRate * 0.25;
+        m_clockPeriod = static_cast<double>(m_sampleRate);
+        m_inputPulseHeight = 10.0;
         m_divCount.fill(0);
         m_pulseLeft.fill(0);
-        m_multRemaining.fill(0);
-        m_multTimer.fill(0.0);
+        m_ledLeft.fill(0);
     }
 
 private:
     int m_pulseWidth;
+    int m_ledHold;
     bool m_lastClk = false;
     bool m_hasSeenClock = false;
     int m_samplesSinceClock = 0;
-    double m_clockPeriod = 12000.0;
+    double m_clockPeriod = 48000.0;
+    double m_inputPulseHeight = 10.0;
     std::array<int, 2> m_divCount{};
     std::array<int, 2> m_pulseLeft{};
-    std::array<int, 2> m_multRemaining{};
-    std::array<double, 2> m_multTimer{};
+    std::array<int, 2> m_ledLeft{};
 };
 
 // ---------------------------------------------------------------------------

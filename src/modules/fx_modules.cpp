@@ -73,14 +73,18 @@ private:
 // ---------------------------------------------------------------------------
 class TapeModule : public CoreModuleBase {
 public:
+    static constexpr double kMinDelayMs = 50.0;
+    static constexpr double kMaxDelayMs = 2500.0;
+    static constexpr double kOutputLimit = 5.0;
+
     TapeModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("tape"), ui, false, sr, bs),
-          m_bufL(static_cast<size_t>(std::max(8192, sr * 2)), 0.0f),
-          m_bufR(static_cast<size_t>(std::max(8192, sr * 2)), 0.0f),
+          m_bufL(static_cast<size_t>(std::max(16384, sr * 4)), 0.0f),
+          m_bufR(static_cast<size_t>(std::max(16384, sr * 4)), 0.0f),
           m_rng(201),
-          m_timeSlew(sr, 35.0),
+          m_timeSlew(sr, 40.0),
           m_clockPulseWidth(std::max(4, static_cast<int>(sr * 0.01))) {
-        m_timeSlew.reset(0.45);
+        m_timeSlew.reset(expMap(0.45, kMinDelayMs, kMaxDelayMs));
     }
 
     void onInputConnected(const QString &port) override {
@@ -93,11 +97,22 @@ public:
             m_inRConnected = false;
     }
 
+    static double softSaturateVolts(double input, double drive) {
+        const double gain = 1.0 + clampVal(drive, 0.0, 1.0) * 8.0;
+        const double driven = std::tanh((input / kOutputLimit) * gain) / std::tanh(gain) * kOutputLimit;
+        return input * (1.0 - drive * 0.35) + driven * drive * 0.35;
+    }
+
+    static double feedbackSaturate(double value) {
+        static const double kNorm = std::tanh(1.5);
+        return std::tanh((value / kOutputLimit) * 1.5) / kNorm * kOutputLimit;
+    }
+
     void process() override {
         const double timeKnob = clampVal(param(QStringLiteral("time")), 0.0, 1.0);
         const double fbKnob = clampVal(param(QStringLiteral("feedback")), 0.0, 1.0);
         const double mixKnob = clampVal(param(QStringLiteral("mix")), 0.0, 1.0);
-        const double drive = 1.0 + clampVal(param(QStringLiteral("drive")), 0.0, 1.0) * 4.5;
+        const double drive = clampVal(param(QStringLiteral("drive")), 0.0, 1.0);
         const double age = clampVal(param(QStringLiteral("age")), 0.0, 1.0);
         const double lowCut = clampVal(param(QStringLiteral("lowCut")), 0.0, 1.0);
         const double wow = clampVal(param(QStringLiteral("wow")), 0.0, 1.0);
@@ -122,80 +137,121 @@ public:
 
         const int bufLen = static_cast<int>(m_bufL.size());
         const double sr = static_cast<double>(m_sampleRate);
-        const double lpHz = expMap(1.0 - age, 1600.0, 14000.0);
-        const double hpHz = expMap(lowCut, 25.0, 650.0);
+        const double hpCut = clampVal(20.0 * std::pow(50.0, lowCut), 1.0, sr * 0.45);
+        const double lpCut = clampVal(18000.0 * std::pow(1200.0 / 18000.0, age), 1.0, sr * 0.45);
+        const double hpAlpha = clampVal(std::exp(-kTwoPi * hpCut / sr), 0.0, 1.0);
+        const double lpCoeff = clampVal(1.0 - std::exp(-kTwoPi * lpCut / sr), 0.0, 1.0);
+        const double recordHiss = std::max(0.0, age - 0.5) * std::max(0.0, crinkle - 0.2) * 0.015;
+        const double playbackHiss = hiss * 5.0 * std::sqrt(3.0) * std::pow(10.0, -55.0 / 20.0);
+
+        // Exact eurorack-js HEAD_CONFIGS
+        static constexpr double kMultiRatios[4] = {0.25, 0.5, 0.75, 1.0};
+        static constexpr double kMultiGains[4] = {0.35 / 2.45, 0.45 / 2.45, 0.65 / 2.45, 1.0 / 2.45};
+        static constexpr double kTripRatios[4] = {1.0 / 6.0, 1.0 / 3.0, 2.0 / 3.0, 1.0};
+        static constexpr double kTripGains[4] = {0.35 / 2.60, 0.50 / 2.60, 0.75 / 2.60, 1.0 / 2.60};
+
         double peak = 0.0;
         bool frozen = false;
         bool dropout = false;
 
         for (int i = 0; i < m_blockSize; ++i) {
             ++m_sinceTap;
-            const bool tHigh = std::isfinite(tap[i]) && tap[i] >= 1.0f;
+            const bool tHigh = std::isfinite(tap[i]) && tap[i] >= 2.5f;
             if (tHigh && !m_lastTap) {
                 if (m_hasTap && m_sinceTap > 200 && m_sinceTap < bufLen - 64)
-                    m_tapSamples = static_cast<double>(m_sinceTap);
+                    m_tapDelayMs = clampVal(static_cast<double>(m_sinceTap) * 1000.0 / sr, kMinDelayMs, kMaxDelayMs);
                 m_sinceTap = 0;
                 m_hasTap = true;
             }
             m_lastTap = tHigh;
 
             frozen = freezeSw || (std::isfinite(frzGate[i]) && frzGate[i] >= 1.0f);
-            const double tSmooth = m_timeSlew.process(clampVal(timeKnob + finiteOr(timeCv[i]) * 0.1, 0.0, 1.0));
-            double baseDelay = m_hasTap ? m_tapSamples : (expMap(tSmooth, 0.025, 1.25) * sr);
+            const double targetMs = m_hasTap
+                                        ? m_tapDelayMs
+                                        : expMap(clampVal(timeKnob + finiteOr(timeCv[i]) / 10.0, 0.0, 1.0),
+                                                 kMinDelayMs, kMaxDelayMs);
+            if (!m_delayInitialized) {
+                m_timeSlew.reset(targetMs);
+                m_delayInitialized = true;
+            }
+            double baseDelay = (m_timeSlew.process(targetMs) * 0.001) * sr;
             const double speedMod = std::pow(2.0, clampVal(finiteOr(speedCv[i]) * 0.2, -1.0, 1.0));
             if (transport == 1)
-                baseDelay *= 2.0; // half speed doubles tape time
+                baseDelay *= 2.0;
             baseDelay = clampVal(baseDelay / speedMod, 16.0, static_cast<double>(bufLen - 32));
 
-            m_wowPhase = wrapPhase(m_wowPhase + 0.65 / sr);
-            m_flutterPhase = wrapPhase(m_flutterPhase + 6.3 / sr);
-            const double modOffset = (std::sin(kTwoPi * m_wowPhase) * wow * 0.004
-                                      + std::sin(kTwoPi * m_flutterPhase) * crinkle * 0.0012) * sr;
+            m_wowPhase = wrapPhase(m_wowPhase + 0.55 / sr);
+            m_flutterPhase = wrapPhase(m_flutterPhase + 5.8 / sr);
+            const double modOffset = (std::sin(kTwoPi * m_wowPhase) * wow * 0.0035
+                                      + std::sin(kTwoPi * m_flutterPhase) * crinkle * 0.001) * sr;
 
-            // Echo clock pulse at delay repeat period
             m_clockCounter += 1.0;
             if (m_clockCounter >= baseDelay) {
                 m_clockCounter -= baseDelay;
                 m_clockLeft = m_clockPulseWidth;
             }
 
-            const double d1 = clampVal(baseDelay + modOffset, 8.0, static_cast<double>(bufLen - 8));
-            const double d2 = clampVal(d1 * 0.666, 8.0, static_cast<double>(bufLen - 8));
-
-            double wetL = linearCircularRead(m_bufL.data(), bufLen, static_cast<double>(m_write) - d1);
-            double wetR = linearCircularRead(m_bufR.data(), bufLen, static_cast<double>(m_write) - d1 * 1.015);
-            if (headMode == 1 || headMode == 2) {
-                wetL = (wetL + linearCircularRead(m_bufL.data(), bufLen, static_cast<double>(m_write) - d2) * 0.65) * 0.72;
-                wetR = (wetR + linearCircularRead(m_bufR.data(), bufLen, static_cast<double>(m_write) - d2 * 0.98) * 0.65) * 0.72;
+            double headL = 0.0;
+            double headR = 0.0;
+            if (headMode == 0) {
+                const double d = clampVal(baseDelay + modOffset, 8.0, static_cast<double>(bufLen - 8));
+                headL = linearCircularRead(m_bufL.data(), bufLen, static_cast<double>(m_write) - d);
+                headR = linearCircularRead(m_bufR.data(), bufLen, static_cast<double>(m_write) - d);
+            } else {
+                const double *ratios = (headMode == 1) ? kMultiRatios : kTripRatios;
+                const double *gains = (headMode == 1) ? kMultiGains : kTripGains;
+                for (int h = 0; h < 4; ++h) {
+                    const double d = clampVal(baseDelay * ratios[h] + modOffset * ratios[h], 8.0,
+                                              static_cast<double>(bufLen - 8));
+                    headL += linearCircularRead(m_bufL.data(), bufLen, static_cast<double>(m_write) - d) * gains[h];
+                    headR += linearCircularRead(m_bufR.data(), bufLen, static_cast<double>(m_write) - d) * gains[h];
+                }
             }
 
-            // Crinkle micro-dropout simulation
-            if (crinkle > 0.1 && m_rng.nextUnit() < crinkle * 0.0005)
-                m_dropoutEnv = 0.25;
+            if (crinkle > 0.15 && m_rng.nextUnit() < crinkle * 0.0003)
+                m_dropoutEnv = 0.35;
             m_dropoutEnv = std::min(1.0, m_dropoutEnv + 1.0 / (0.04 * sr));
             if (m_dropoutEnv < 0.85)
                 dropout = true;
+            headL *= m_dropoutEnv;
+            headR *= m_dropoutEnv;
 
-            wetL = m_lpL.process(m_hpL.process(wetL, hpHz, 0.71, sr).hp, lpHz, 0.71, sr).lp * m_dropoutEnv;
-            wetR = m_lpR.process(m_hpR.process(wetR, hpHz, 0.71, sr).hp, lpHz, 0.71, sr).lp * m_dropoutEnv;
+            // Exact eurorack-js 1-pole HPF -> 1-pole LPF
+            m_hpOutL = quietVal(hpAlpha * (m_hpOutL + headL - m_hpInL));
+            m_hpInL = headL;
+            m_lpStateL = quietVal(m_lpStateL + lpCoeff * (m_hpOutL - m_lpStateL));
+
+            m_hpOutR = quietVal(hpAlpha * (m_hpOutR + headR - m_hpInR));
+            m_hpInR = headR;
+            m_lpStateR = quietVal(m_lpStateR + lpCoeff * (m_hpOutR - m_lpStateR));
 
             const double dryL = finiteOr(inL[i]);
             const double dryR = finiteOr(inR[i]);
-            const double fb = frozen ? 0.995 : clampVal(fbKnob + finiteOr(fbCv[i]) * 0.1, 0.0, 0.96);
-            const double noiseL = m_rng.nextBipolar() * hiss * 0.12;
-            const double noiseR = m_rng.nextBipolar() * hiss * 0.12;
+            const double fb = clampVal(fbKnob + finiteOr(fbCv[i]) / 10.0, 0.0, 0.99);
+            const double recNoiseL = m_rng.nextBipolar() * recordHiss;
+            const double recNoiseR = m_rng.nextBipolar() * recordHiss;
+            const double pbNoiseL = m_rng.nextBipolar() * playbackHiss;
+            const double pbNoiseR = m_rng.nextBipolar() * playbackHiss;
 
             if (transport != 2) {
-                const double writeL = std::tanh(((frozen ? 0.0 : dryL) + wetL * fb + noiseL) / 5.0 * drive) * 5.0;
-                const double writeR = std::tanh(((frozen ? 0.0 : dryR) + wetR * fb + noiseR) / 5.0 * drive) * 5.0;
-                m_bufL[static_cast<size_t>(m_write)] = static_cast<float>(writeL);
-                m_bufR[static_cast<size_t>(m_write)] = static_cast<float>(writeR);
+                if (!frozen) {
+                    const double recL = clampVal(softSaturateVolts(dryL, drive) + feedbackSaturate(m_lpStateL) * fb + recNoiseL,
+                                                 -kOutputLimit, kOutputLimit);
+                    const double recR = clampVal(softSaturateVolts(dryR, drive) + feedbackSaturate(m_lpStateR) * fb + recNoiseR,
+                                                 -kOutputLimit, kOutputLimit);
+                    m_bufL[static_cast<size_t>(m_write)] = static_cast<float>(recL);
+                    m_bufR[static_cast<size_t>(m_write)] = static_cast<float>(recR);
+                }
                 m_write = (m_write + 1) % bufLen;
             }
 
-            const double mix = clampVal(mixKnob + finiteOr(mixCv[i]) * 0.1, 0.0, 1.0);
-            const double yL = softLimitVoltage(linearInterpolate(dryL, wetL, mix), 5.0);
-            const double yR = softLimitVoltage(linearInterpolate(dryR, wetR, mix), 5.0);
+            const double headroom = 1.0 - std::max(0.0, fb - 0.68);
+            const double audibleL = clampVal(m_lpStateL * headroom + pbNoiseL, -kOutputLimit, kOutputLimit);
+            const double audibleR = clampVal(m_lpStateR * headroom + pbNoiseR, -kOutputLimit, kOutputLimit);
+            const double mix = clampVal(mixKnob + finiteOr(mixCv[i]) / 10.0, 0.0, 1.0);
+            const double yL = clampVal(dryL * (1.0 - mix) + audibleL * mix, -kOutputLimit, kOutputLimit);
+            const double yR = clampVal(dryR * (1.0 - mix) + audibleR * mix, -kOutputLimit, kOutputLimit);
+
             outL[i] = static_cast<float>(yL);
             outR[i] = static_cast<float>(yR);
             clkOut[i] = m_clockLeft > 0 ? 10.0f : 0.0f;
@@ -217,13 +273,12 @@ public:
         m_write = 0;
         m_hasTap = false;
         m_lastTap = false;
+        m_delayInitialized = false;
         m_clockLeft = 0;
         m_clockCounter = 0.0;
         m_dropoutEnv = 1.0;
-        m_lpL.reset();
-        m_lpR.reset();
-        m_hpL.reset();
-        m_hpR.reset();
+        m_hpInL = m_hpOutL = m_lpStateL = 0.0;
+        m_hpInR = m_hpOutR = m_lpStateR = 0.0;
     }
 
 private:
@@ -231,18 +286,20 @@ private:
     std::vector<float> m_bufR;
     Pcg32 m_rng;
     SlewFilter m_timeSlew;
-    DrumSvf m_lpL, m_lpR, m_hpL, m_hpR;
     int m_clockPulseWidth;
     int m_write = 0;
     int m_sinceTap = 0;
     int m_clockLeft = 0;
-    double m_tapSamples = 18000.0;
+    double m_tapDelayMs = 400.0;
     double m_clockCounter = 0.0;
     double m_wowPhase = 0.0;
     double m_flutterPhase = 0.0;
     double m_dropoutEnv = 1.0;
+    double m_hpInL = 0.0, m_hpOutL = 0.0, m_lpStateL = 0.0;
+    double m_hpInR = 0.0, m_hpOutR = 0.0, m_lpStateR = 0.0;
     bool m_hasTap = false;
     bool m_lastTap = false;
+    bool m_delayInitialized = false;
     bool m_inRConnected = false;
 };
 
@@ -467,19 +524,56 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// VERB - Stereo 4-Channel Hadamard FDN Algorithmic Reverb (Hall/Small/Dirty)
+// VERB - Stereo Freeverb (8 Parallel Combs + 4 Series Allpass + 6-Tap Early Reflections)
 // ---------------------------------------------------------------------------
 class VerbModule : public CoreModuleBase {
 public:
+    static constexpr int kCombCount = 8;
+    static constexpr int kAllpassCount = 4;
+    static constexpr int kEarlyCount = 6;
+    static constexpr int kStereoSpread = 23;
+
+    struct Comb {
+        std::vector<float> buffer;
+        int index = 0;
+        double filterStore = 0.0;
+    };
+
+    struct Allpass {
+        std::vector<float> buffer;
+        int index = 0;
+    };
+
     VerbModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("verb"), ui, false, sr, bs),
-          m_preL(static_cast<size_t>(std::max(1024, sr / 5)), 0.0f),
-          m_preR(static_cast<size_t>(std::max(1024, sr / 5)), 0.0f),
-          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))) {
-        static constexpr int kPrimeMs[4] = {37, 43, 53, 67};
-        for (int k = 0; k < 4; ++k) {
-            const int len = std::max(256, static_cast<int>(sr * (kPrimeMs[k] * 0.001)));
-            m_lines[static_cast<size_t>(k)].assign(static_cast<size_t>(len), 0.0f);
+          m_preL(static_cast<size_t>(static_cast<int>(std::ceil(sr * 0.12)) + 2), 0.0f),
+          m_preR(static_cast<size_t>(static_cast<int>(std::ceil(sr * 0.12)) + 2), 0.0f),
+          m_smooth(1.0 - std::exp(-1.0 / (0.015 * sr))),
+          m_phaseStep(kTwoPi * 0.31 / sr) {
+        static constexpr int kCombDelays[kCombCount] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
+        static constexpr int kAllpassDelays[kAllpassCount] = {556, 441, 341, 225};
+        static constexpr double kEarlyL[kEarlyCount] = {0.011, 0.017, 0.023, 0.031, 0.041, 0.053};
+        static constexpr double kEarlyR[kEarlyCount] = {0.013, 0.019, 0.029, 0.037, 0.047, 0.059};
+
+        const double rateScale = static_cast<double>(sr) / 44100.0;
+        for (int c = 0; c < kCombCount; ++c) {
+            m_combsL[static_cast<size_t>(c)].buffer.assign(
+                static_cast<size_t>(static_cast<int>(std::floor(kCombDelays[c] * rateScale)) + 1), 0.0f);
+            m_combsR[static_cast<size_t>(c)].buffer.assign(
+                static_cast<size_t>(static_cast<int>(std::floor((kCombDelays[c] + kStereoSpread) * rateScale)) + 1), 0.0f);
+        }
+        for (int a = 0; a < kAllpassCount; ++a) {
+            m_allpassL[static_cast<size_t>(a)].buffer.assign(
+                static_cast<size_t>(static_cast<int>(std::floor(kAllpassDelays[a] * rateScale)) + 1), 0.0f);
+            m_allpassR[static_cast<size_t>(a)].buffer.assign(
+                static_cast<size_t>(static_cast<int>(std::floor((kAllpassDelays[a] + kStereoSpread) * rateScale)) + 1), 0.0f);
+        }
+        const int earlyBufLen = static_cast<int>(std::floor(0.059 * sr)) + 2;
+        m_earlyL.assign(static_cast<size_t>(earlyBufLen), 0.0f);
+        m_earlyR.assign(static_cast<size_t>(earlyBufLen), 0.0f);
+        for (int t = 0; t < kEarlyCount; ++t) {
+            m_earlyTapL[static_cast<size_t>(t)] = static_cast<int>(std::floor(kEarlyL[t] * sr));
+            m_earlyTapR[static_cast<size_t>(t)] = static_cast<int>(std::floor(kEarlyR[t] * sr));
         }
     }
 
@@ -494,9 +588,11 @@ public:
     }
 
     void process() override {
-        const double time = clampVal(param(QStringLiteral("time")), 0.0, 1.0);
-        const double damp = clampVal(param(QStringLiteral("damp")), 0.0, 1.0);
-        const double lowCut = clampVal(param(QStringLiteral("lowCut")), 0.0, 400.0);
+        static constexpr double kEarlyGains[kEarlyCount] = {0.35, 0.30, 0.25, 0.20, 0.15, 0.10};
+
+        const double timeKnob = clampVal(param(QStringLiteral("time")), 0.0, 1.0);
+        const double dampKnob = clampVal(param(QStringLiteral("damp")), 0.0, 1.0);
+        const double lowCut = std::max(8.0, clampVal(param(QStringLiteral("lowCut")), 0.0, 400.0));
         const double preMs = clampVal(param(QStringLiteral("preDelay")), 0.0, 120.0);
         const double modDepth = clampVal(param(QStringLiteral("modDepth")), 0.0, 1.0);
         const double mixKnob = clampVal(param(QStringLiteral("mix")), 0.0, 1.0);
@@ -509,93 +605,153 @@ public:
         float *outR = m_outputs[QStringLiteral("outR")].data();
 
         const double sr = static_cast<double>(m_sampleRate);
-        const int preLen = static_cast<int>(m_preL.size());
-        const double preSamples = clampVal(preMs * 0.001 * sr, 1.0, static_cast<double>(preLen - 4));
-        const double fb = (mode == 1 ? 0.55 : 0.65) + time * (mode == 1 ? 0.30 : 0.32);
-        const double lpAlpha = 0.08 + (1.0 - damp) * 0.85;
-        double peak = 0.0;
-
-        for (int i = 0; i < m_blockSize; ++i) {
-            const double dryL = finiteOr(inL[i]);
-            const double dryR = finiteOr(inR[i]);
-
-            m_preL[static_cast<size_t>(m_preWrite)] = static_cast<float>(dryL);
-            m_preR[static_cast<size_t>(m_preWrite)] = static_cast<float>(dryR);
-            double pL = linearCircularRead(m_preL.data(), preLen, static_cast<double>(m_preWrite) - preSamples);
-            double pR = linearCircularRead(m_preR.data(), preLen, static_cast<double>(m_preWrite) - preSamples);
-            m_preWrite = (m_preWrite + 1) % preLen;
-
-            if (lowCut > 2.0) {
-                pL = m_hpL.process(pL, lowCut, 0.71, sr).hp;
-                pR = m_hpR.process(pR, lowCut, 0.71, sr).hp;
-            }
-
-            m_modPhase = wrapPhase(m_modPhase + 0.7 / sr);
-            const double modOffset = std::sin(kTwoPi * m_modPhase) * modDepth * 14.0;
-
-            double tap[4];
-            for (int k = 0; k < 4; ++k) {
-                auto &line = m_lines[static_cast<size_t>(k)];
-                const int len = static_cast<int>(line.size());
-                const double scale = (mode == 1) ? 0.55 : 1.0;
-                const double d = clampVal(len * 0.85 * scale + ((k & 1) ? modOffset : -modOffset), 8.0, len - 4.0);
-                const double raw = linearCircularRead(line.data(), len, static_cast<double>(m_idx[k]) - d);
-                m_lp[k] += lpAlpha * (raw - m_lp[k]);
-                tap[k] = quietVal(m_lp[k]);
-            }
-
-            // Orthonormal 4x4 Hadamard feedback matrix
-            const double h0 = 0.5 * (tap[0] + tap[1] + tap[2] + tap[3]);
-            const double h1 = 0.5 * (tap[0] - tap[1] + tap[2] - tap[3]);
-            const double h2 = 0.5 * (tap[0] + tap[1] - tap[2] - tap[3]);
-            const double h3 = 0.5 * (tap[0] - tap[1] - tap[2] + tap[3]);
-            const double feed[4] = {h0 * fb + pL * 0.5, h1 * fb + pR * 0.5, h2 * fb + pL * 0.5, h3 * fb + pR * 0.5};
-
-            for (int k = 0; k < 4; ++k) {
-                auto &line = m_lines[static_cast<size_t>(k)];
-                double w = feed[k];
-                if (mode == 2)
-                    w = std::tanh(w * 0.35) * 4.5;
-                line[static_cast<size_t>(m_idx[k])] = static_cast<float>(softLimitVoltage(w, 8.0));
-                m_idx[k] = (m_idx[k] + 1) % static_cast<int>(line.size());
-            }
-
-            const double wetL = (tap[0] + tap[2]) * 0.7;
-            const double wetR = (tap[1] + tap[3]) * 0.7;
-            const double mix = clampVal(mixKnob + finiteOr(mixCv[i]) * 0.1, 0.0, 1.0);
-            const double yL = softLimitVoltage(linearInterpolate(dryL, wetL, mix), 5.0);
-            const double yR = softLimitVoltage(linearInterpolate(dryR, wetR, mix), 5.0);
-            outL[i] = static_cast<float>(yL);
-            outR[i] = static_cast<float>(yR);
-            peak = std::max(peak, std::max(std::abs(wetL), std::abs(wetR)));
+        const double targetLowCoeff = 1.0 - std::exp(-kTwoPi * lowCut / sr);
+        const double targetPre = preMs * sr / 1000.0;
+        const double targetDepth = modDepth * sr * 0.0006;
+        if (m_firstBlock) {
+            m_lowCoeff = targetLowCoeff;
+            m_preSamples = targetPre;
+            m_depth = targetDepth;
+            m_timeSmooth = timeKnob;
+            m_dampSmooth = dampKnob;
+            m_mixSmooth = mixKnob;
+            m_firstBlock = false;
         }
 
-        m_leds[QStringLiteral("active")] =
-            clampVal(std::max(peak / 5.0, m_leds[QStringLiteral("active")] * m_ledDecay), 0.0, 1.0);
+        const int preLen = static_cast<int>(m_preL.size());
+        const int earlyLen = static_cast<int>(m_earlyL.size());
+        double peakLevel = 0.0;
+
+        for (int i = 0; i < m_blockSize; ++i) {
+            const double inputL = finiteOr(inL[i]);
+            const double inputR = finiteOr(inR[i]);
+
+            m_timeSmooth += m_smooth * (timeKnob - m_timeSmooth);
+            m_dampSmooth += m_smooth * (dampKnob - m_dampSmooth);
+            m_mixSmooth += m_smooth * (mixKnob - m_mixSmooth);
+            m_lowCoeff += m_smooth * (targetLowCoeff - m_lowCoeff);
+            m_preSamples += m_smooth * (targetPre - m_preSamples);
+            m_depth += m_smooth * (targetDepth - m_depth);
+
+            const double feedbackScale = (mode == 1) ? 0.22 : 0.28;
+            const double feedbackBase = (mode == 1) ? 0.62 : 0.70;
+            const double feedback = feedbackBase + m_timeSmooth * feedbackScale;
+            const double damp1 = m_dampSmooth * 0.4;
+            const double damp2 = 1.0 - damp1;
+            const double modulatedMix = clampVal(m_mixSmooth + finiteOr(mixCv[i]) / 10.0, 0.0, 1.0);
+
+            m_dcL = quietVal(m_dcL + m_lowCoeff * (inputL - m_dcL));
+            m_dcR = quietVal(m_dcR + m_lowCoeff * (inputR - m_dcR));
+            m_preL[static_cast<size_t>(m_preIndex)] = static_cast<float>(quietVal(inputL - m_dcL));
+            m_preR[static_cast<size_t>(m_preIndex)] = static_cast<float>(quietVal(inputR - m_dcR));
+            const double sendL = linearCircularRead(m_preL.data(), preLen, static_cast<double>(m_preIndex) - m_preSamples);
+            const double sendR = linearCircularRead(m_preR.data(), preLen, static_cast<double>(m_preIndex) - m_preSamples);
+            m_preIndex = (m_preIndex + 1) % preLen;
+
+            m_earlyL[static_cast<size_t>(m_earlyWrite)] = static_cast<float>(sendL);
+            m_earlyR[static_cast<size_t>(m_earlyWrite)] = static_cast<float>(sendR);
+            double earlyL = 0.0;
+            double earlyR = 0.0;
+            for (int t = 0; t < kEarlyCount; ++t) {
+                const int idxL = (m_earlyWrite - m_earlyTapL[static_cast<size_t>(t)] + earlyLen) % earlyLen;
+                const int idxR = (m_earlyWrite - m_earlyTapR[static_cast<size_t>(t)] + earlyLen) % earlyLen;
+                earlyL += static_cast<double>(m_earlyL[static_cast<size_t>(idxL)]) * kEarlyGains[t];
+                earlyR += static_cast<double>(m_earlyR[static_cast<size_t>(idxR)]) * kEarlyGains[t];
+            }
+            m_earlyWrite = (m_earlyWrite + 1) % earlyLen;
+
+            double inputScaled = ((sendL + sendR) * 0.5 + (earlyL + earlyR) * 0.3) * 0.015;
+            if (mode == 2)
+                inputScaled = std::tanh(inputScaled * 8.0) / 8.0;
+
+            double wetL = 0.0;
+            double wetR = 0.0;
+            const bool moving = m_depth > 1e-5;
+            const double offsetL = moving ? m_depth * (1.0 + std::sin(m_phase)) : 0.0;
+            const double offsetR = moving ? m_depth * (1.0 + std::cos(m_phase)) : 0.0;
+            m_phase += m_phaseStep;
+            if (m_phase >= kTwoPi)
+                m_phase -= kTwoPi;
+
+            for (int c = 0; c < kCombCount; ++c) {
+                Comb &cL = m_combsL[static_cast<size_t>(c)];
+                const int lenL = static_cast<int>(cL.buffer.size());
+                const double oL = moving ? linearCircularRead(cL.buffer.data(), lenL, cL.index + offsetL)
+                                         : static_cast<double>(cL.buffer[static_cast<size_t>(cL.index)]);
+                cL.filterStore = quietVal(oL * damp2 + cL.filterStore * damp1);
+                cL.buffer[static_cast<size_t>(cL.index)] = static_cast<float>(quietVal(inputScaled + cL.filterStore * feedback));
+                cL.index = (cL.index + 1) % lenL;
+                wetL += oL;
+
+                Comb &cR = m_combsR[static_cast<size_t>(c)];
+                const int lenR = static_cast<int>(cR.buffer.size());
+                const double oR = moving ? linearCircularRead(cR.buffer.data(), lenR, cR.index + offsetR)
+                                         : static_cast<double>(cR.buffer[static_cast<size_t>(cR.index)]);
+                cR.filterStore = quietVal(oR * damp2 + cR.filterStore * damp1);
+                cR.buffer[static_cast<size_t>(cR.index)] = static_cast<float>(quietVal(inputScaled + cR.filterStore * feedback));
+                cR.index = (cR.index + 1) % lenR;
+                wetR += oR;
+            }
+
+            for (int a = 0; a < kAllpassCount; ++a) {
+                Allpass &apL = m_allpassL[static_cast<size_t>(a)];
+                const int lenL = static_cast<int>(apL.buffer.size());
+                const double bufL = static_cast<double>(apL.buffer[static_cast<size_t>(apL.index)]);
+                apL.buffer[static_cast<size_t>(apL.index)] = static_cast<float>(quietVal(wetL + bufL * 0.5));
+                wetL = quietVal(bufL - wetL);
+                apL.index = (apL.index + 1) % lenL;
+
+                Allpass &apR = m_allpassR[static_cast<size_t>(a)];
+                const int lenR = static_cast<int>(apR.buffer.size());
+                const double bufR = static_cast<double>(apR.buffer[static_cast<size_t>(apR.index)]);
+                apR.buffer[static_cast<size_t>(apR.index)] = static_cast<float>(quietVal(wetR + bufR * 0.5));
+                wetR = quietVal(bufR - wetR);
+                apR.index = (apR.index + 1) % lenR;
+            }
+
+            const double fullWetL = earlyL + wetL * 1.5;
+            const double fullWetR = earlyR + wetR * 1.5;
+            const double yL = softLimitVoltage(inputL * (1.0 - modulatedMix) + fullWetL * modulatedMix, 5.0);
+            const double yR = softLimitVoltage(inputR * (1.0 - modulatedMix) + fullWetR * modulatedMix, 5.0);
+            outL[i] = static_cast<float>(yL);
+            outR[i] = static_cast<float>(yR);
+            peakLevel = std::max(peakLevel, std::max(std::abs(yL), std::abs(yR)));
+        }
+
+        m_leds[QStringLiteral("active")] = clampVal(peakLevel / 5.0, 0.0, 1.0);
     }
 
     void reset() override {
         resetBaseBuffers();
         std::fill(m_preL.begin(), m_preL.end(), 0.0f);
         std::fill(m_preR.begin(), m_preR.end(), 0.0f);
-        for (auto &l : m_lines)
-            std::fill(l.begin(), l.end(), 0.0f);
-        m_idx.fill(0);
-        m_lp.fill(0.0);
-        m_preWrite = 0;
-        m_hpL.reset();
-        m_hpR.reset();
+        std::fill(m_earlyL.begin(), m_earlyL.end(), 0.0f);
+        std::fill(m_earlyR.begin(), m_earlyR.end(), 0.0f);
+        for (auto &c : m_combsL) { std::fill(c.buffer.begin(), c.buffer.end(), 0.0f); c.index = 0; c.filterStore = 0.0; }
+        for (auto &c : m_combsR) { std::fill(c.buffer.begin(), c.buffer.end(), 0.0f); c.index = 0; c.filterStore = 0.0; }
+        for (auto &a : m_allpassL) { std::fill(a.buffer.begin(), a.buffer.end(), 0.0f); a.index = 0; }
+        for (auto &a : m_allpassR) { std::fill(a.buffer.begin(), a.buffer.end(), 0.0f); a.index = 0; }
+        m_preIndex = 0;
+        m_earlyWrite = 0;
+        m_dcL = m_dcR = 0.0;
+        m_phase = 0.0;
+        m_firstBlock = true;
     }
 
 private:
     std::vector<float> m_preL, m_preR;
-    std::array<std::vector<float>, 4> m_lines;
-    std::array<int, 4> m_idx{};
-    std::array<double, 4> m_lp{};
-    DrumSvf m_hpL, m_hpR;
-    double m_ledDecay;
-    int m_preWrite = 0;
-    double m_modPhase = 0.0;
+    std::vector<float> m_earlyL, m_earlyR;
+    std::array<int, kEarlyCount> m_earlyTapL{}, m_earlyTapR{};
+    std::array<Comb, kCombCount> m_combsL, m_combsR;
+    std::array<Allpass, kAllpassCount> m_allpassL, m_allpassR;
+    double m_smooth;
+    double m_phaseStep;
+    int m_preIndex = 0;
+    int m_earlyWrite = 0;
+    double m_dcL = 0.0, m_dcR = 0.0;
+    double m_lowCoeff = 0.0, m_preSamples = 0.0, m_depth = 0.0, m_phase = 0.0;
+    double m_timeSmooth = 0.5, m_dampSmooth = 0.5, m_mixSmooth = 0.5;
+    bool m_firstBlock = true;
     bool m_inRConnected = false;
 };
 

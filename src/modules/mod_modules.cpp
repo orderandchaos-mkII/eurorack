@@ -260,7 +260,9 @@ public:
     }
 
     void process() override {
-        static constexpr std::array<double, 8> kRatios{1.0, 0.713, 0.517, 0.369, 0.257, 0.173, 0.111, 0.067};
+        static constexpr std::array<double, 8> kRatios{1.0, 0.54, 0.29, 0.16, 0.087, 0.047, 0.026, 0.014};
+        static constexpr double kMinBaseFreq = 1.0 / (1500.0 * 0.014);
+        static constexpr double kMaxBaseFreq = 160.0;
         const double rate = clampVal(param(QStringLiteral("rate")), 0.0, 1.0);
         const double cvAmt = clampVal(param(QStringLiteral("rateCvAmt")), -1.0, 1.0);
         const float *cvIn = m_inputs[QStringLiteral("rateCV")].data();
@@ -271,11 +273,14 @@ public:
 
         std::array<double, 8> lastVal{};
         for (int i = 0; i < m_blockSize; ++i) {
-            const double mod = (clampVal(finiteOr(cvIn[i]), -5.0, 5.0) / 5.0) * cvAmt;
-            const double baseHz = expMap(clampVal(rate + mod * 0.5, 0.0, 1.0), 0.04, 18.0);
+            const double rawRate = rate + (clampVal(finiteOr(cvIn[i]), -5.0, 5.0) / 5.0) * cvAmt;
+            const bool stalled = rawRate < 0.0;
+            const double effRate = clampVal(rawRate, 0.0, 1.0);
+            const double baseHz = kMinBaseFreq * std::pow(kMaxBaseFreq / kMinBaseFreq, effRate);
             for (int c = 0; c < 8; ++c) {
                 double &ph = m_phases[static_cast<size_t>(c)];
-                ph = wrapPhase(ph + (baseHz * kRatios[static_cast<size_t>(c)]) / m_sampleRate);
+                if (!stalled)
+                    ph = wrapPhase(ph + (baseHz * kRatios[static_cast<size_t>(c)]) / m_sampleRate);
                 const double tri = (4.0 * std::abs(ph - 0.5) - 1.0) * 5.0;
                 outs[static_cast<size_t>(c)][i] = static_cast<float>(tri);
                 lastVal[static_cast<size_t>(c)] = tri;

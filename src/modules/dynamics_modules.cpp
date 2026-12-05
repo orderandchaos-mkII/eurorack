@@ -533,7 +533,11 @@ public:
         float *grOut = m_outputs[QStringLiteral("gr")].data();
 
         const double sr = static_cast<double>(m_sampleRate);
-        const double ratio = (mode == 1) ? 20.0 : expMap(ratioKnob, 1.2, 16.0);
+        const bool isLimitMode = (mode == 1);
+        const bool isVariMu = (mode == 2);
+        const double ratio = isLimitMode ? 20.0 : expMap(ratioKnob, 1.0, 20.0);
+        const double kneeDb = isLimitMode ? 0.0 : 6.0;
+        const double rmsCoef = std::exp(-1.0 / (sr * 0.01));
         double peakOut = 0.0;
         double peakGr = 0.0;
 
@@ -548,61 +552,78 @@ public:
             else if (filtMode == 2)
                 scSig = m_scSvf.process(scSig, scHz, 0.707, sr).lp;
 
-            const double detIn = std::abs(scSig * detTrimGain) / 5.0;
-            const double detVal = peakDet ? detIn : (detIn * detIn);
+            const double detMag = std::abs(scSig * detTrimGain);
+            double detLevel = detMag;
+            if (!peakDet) {
+                m_env = rmsCoef * m_env + (1.0 - rmsCoef) * (detMag * detMag);
+                detLevel = std::sqrt(std::max(0.0, m_env));
+            }
+            const double levelDb = 20.0 * std::log10(std::max(detLevel, 1e-5) / 5.0);
+            const double thrDb = clampVal((-36.0 + threshKnob * 36.0) + finiteOr(thrCv[i]) * 6.0, -48.0, 6.0);
 
-            const double atkSec = expMap(clampVal(atkKnob + finiteOr(atkCv[i]) * 0.1, 0.0, 1.0), 0.0005, 0.12);
-            const double relSec = expMap(clampVal(relKnob + finiteOr(relCv[i]) * 0.1, 0.0, 1.0), 0.02, 1.2);
-            const double aCoeff = 1.0 - std::exp(-1.0 / (atkSec * sr));
-            const double rCoeff = 1.0 - std::exp(-1.0 / (relSec * sr));
-            m_env += (detVal - m_env) * (detVal > m_env ? aCoeff : rCoeff);
-
-            const double envLin = peakDet ? m_env : std::sqrt(std::max(0.0, m_env));
-            const double envDb = 20.0 * std::log10(std::max(1e-5, envLin));
-            const double thrDb = -48.0 + clampVal(threshKnob + finiteOr(thrCv[i]) * 0.1, 0.0, 1.0) * 48.0;
-
-            double grDb = 0.0;
-            if (envDb > thrDb) {
-                const double over = envDb - thrDb;
-                const double effRatio = (mode == 2) ? (1.0 + over * 0.18) : ratio;
-                grDb = over * (1.0 - 1.0 / std::max(1.0, effRatio));
+            double targetGrDb = 0.0;
+            const double ratioFactor = 1.0 - 1.0 / std::max(1.0, ratio);
+            if (ratioFactor > 0.0) {
+                const double over = levelDb - thrDb;
+                if (isVariMu) {
+                    const double posOver = std::max(0.0, over);
+                    targetGrDb = ratioFactor * (posOver + 9.0 * std::expm1(-posOver / 9.0));
+                } else if (kneeDb <= 0.0) {
+                    targetGrDb = over > 0.0 ? over * ratioFactor : 0.0;
+                } else if (over > -kneeDb * 0.5) {
+                    if (over >= kneeDb * 0.5) {
+                        targetGrDb = over * ratioFactor;
+                    } else {
+                        const double kp = over + kneeDb * 0.5;
+                        targetGrDb = (kp * kp / (2.0 * kneeDb)) * ratioFactor;
+                    }
+                }
             }
 
-            const double grLin = dbToLinear(-grDb);
-            const double makeupDb = (clampVal(makeupKnob + finiteOr(makCv[i]) * 0.1, 0.0, 1.0) - 0.4) * 30.0;
-            const double totalGain = grLin * dbToLinear(makeupDb);
+            double atkMs = expMap(clampVal(atkKnob + finiteOr(atkCv[i]) / 10.0, 0.0, 1.0), 0.1, 100.0);
+            if (isLimitMode)
+                atkMs = std::min(atkMs, 1.0);
+            const double relMs = expMap(clampVal(relKnob + finiteOr(relCv[i]) / 10.0, 0.0, 1.0), 10.0, 4000.0);
+            const double aCoeff = std::exp(-1.0 / (std::max(0.0001, atkMs * 0.001) * sr));
+            const double rCoeff = std::exp(-1.0 / (std::max(0.001, relMs * 0.001) * sr));
+            const double grCoeff = targetGrDb > m_grDb ? aCoeff : rCoeff;
+            m_grDb = grCoeff * m_grDb + (1.0 - grCoeff) * targetGrDb;
+
+            const double makeupDb = clampVal((-12.0 + makeupKnob * 30.0) + finiteOr(makCv[i]) * 6.0, -24.0, 24.0);
+            const double totalGain = dbToLinear(makeupDb - m_grDb);
 
             double yL = xL;
             double yR = xR;
             if (!bypass) {
                 double wetL = xL * totalGain;
                 double wetR = xR * totalGain;
-                if (color == 2 || color == 3 || mode == 2) {
-                    const double sat = (color == 3 || mode == 2) ? 0.35 : 0.2;
+                if (color == 2 || color == 3 || isVariMu) {
+                    const double sat = (color == 3 || isVariMu) ? 0.35 : 0.2;
                     wetL = std::tanh((wetL / 5.0) * (1.0 + sat)) * 5.0 / (1.0 + sat * 0.6);
                     wetR = std::tanh((wetR / 5.0) * (1.0 + sat)) * 5.0 / (1.0 + sat * 0.6);
                 }
-                yL = softLimitVoltage(linearInterpolate(xL, wetL, mix), 10.0);
-                yR = softLimitVoltage(linearInterpolate(xR, wetR, mix), 10.0);
+                yL = softLimitVoltage(linearInterpolate(xL, wetL, mix), 5.0);
+                yR = softLimitVoltage(linearInterpolate(xR, wetR, mix), 5.0);
             }
 
             outL[i] = static_cast<float>(yL);
             outR[i] = static_cast<float>(yR);
-            envOut[i] = static_cast<float>(clampVal(envLin * 10.0, 0.0, 10.0));
-            grOut[i] = static_cast<float>(clampVal((grDb / 24.0) * 10.0, 0.0, 10.0));
+            envOut[i] = static_cast<float>(clampVal(detLevel / 5.0, 0.0, 1.0) * 10.0);
+            grOut[i] = static_cast<float>(clampVal(m_grDb / 24.0, 0.0, 1.0) * 10.0);
             peakOut = std::max(peakOut, std::max(std::abs(yL), std::abs(yR)));
-            peakGr = std::max(peakGr, grDb);
+            peakGr = std::max(peakGr, m_grDb);
         }
 
         m_leds[QStringLiteral("level")] =
             clampVal(std::max(peakOut / 5.0, m_leds[QStringLiteral("level")] * m_ledDecay), 0.0, 1.0);
-        m_leds[QStringLiteral("gainReduction")] = clampVal(peakGr / 18.0, 0.0, 1.0);
+        m_leds[QStringLiteral("gainReduction")] = bypass ? 0.0 : clampVal(peakGr / 24.0, 0.0, 1.0);
         m_leds[QStringLiteral("limit")] = peakGr > 10.0 ? 1.0 : 0.0;
     }
 
     void reset() override {
         resetBaseBuffers();
         m_env = 0.0;
+        m_grDb = 0.0;
         m_scSvf.reset();
     }
 
@@ -610,6 +631,7 @@ private:
     DrumSvf m_scSvf;
     double m_ledDecay;
     double m_env = 0.0;
+    double m_grDb = 0.0;
     bool m_inRConnected = false;
     bool m_scConnected = false;
 };

@@ -599,11 +599,52 @@ private:
 // ---------------------------------------------------------------------------
 class PluckModule : public CoreModuleBase {
 public:
+    static constexpr int kVoiceCount = 4;
+    static constexpr double kPitchMinHz = 55.0;
+    static constexpr double kPitchOctaves = 5.0;
+    static constexpr double kMinFreqHz = 20.0;
+    static constexpr double kQuietThreshold = 1e-5;
+    static constexpr double kRefSampleRate = 44100.0;
+
+    struct Voice {
+        std::vector<float> buffer;
+        std::vector<float> bridge;
+        bool active = false;
+        bool bowed = false;
+        int writeIndex = 0;
+        int bowWrite = 0;
+        double delaySamples = 0.0;
+        double frequency = 0.0;
+        double decay = 0.0;
+        double decaySeconds = 0.0;
+        double damp = 0.0;
+        double position = 0.5;
+        double loopGain = 0.0;
+        double dampingCoeff = 0.0;
+        double dampingState = 0.0;
+        double bridgeLoss = 0.0;
+        double bowSpeed = 0.0;
+        double energy = 0.0;
+        int quietSamples = 0;
+        int ageSamples = 0;
+    };
+
     PluckModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("pluck"), ui, false, sr, bs),
-          m_delay(static_cast<size_t>(std::max(2048, sr / 12)), 0.0f),
-          m_rng(9123),
-          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.1))) {}
+          m_delayBufferSize(nextPow2(static_cast<int>(std::ceil(2.0 * sr / kMinFreqHz)) + 8)),
+          m_delayMask(m_delayBufferSize - 1),
+          m_pressureSlew(sr, 8.0),
+          m_bowAttack(1.0 - std::exp(-1.0 / (2.0 * sr * 0.012))),
+          m_bowDcStep(1.0 - std::exp(-kTwoPi * 7.0 / sr)),
+          m_ledDecay(std::exp(-static_cast<double>(bs) / (sr * 0.18))),
+          m_dcBlockPole(std::pow(0.995, kRefSampleRate / sr)),
+          m_energyRelease(std::pow(0.9995, kRefSampleRate / sr)),
+          m_quietSamplesReq(static_cast<int>(std::lround(sr * (4096.0 / 44100.0)))) {
+        for (Voice &v : m_voices) {
+            v.buffer.assign(static_cast<size_t>(m_delayBufferSize), 0.0f);
+            v.bridge.assign(static_cast<size_t>(m_delayBufferSize), 0.0f);
+        }
+    }
 
     void process() override {
         const double pitchKnob = clampVal(param(QStringLiteral("pitch")), 0.0, 1.0);
@@ -621,65 +662,58 @@ public:
         const float *prsCv = m_inputs[QStringLiteral("pressureCV")].data();
         float *out = m_outputs[QStringLiteral("out")].data();
 
-        const int bufLen = static_cast<int>(m_delay.size());
-        const double sr = static_cast<double>(m_sampleRate);
-        const double baseHz = expMap(pitchKnob, 32.7, 1046.5);
         double peak = 0.0;
-
         for (int i = 0; i < m_blockSize; ++i) {
-            const double freq = clampVal(baseHz * std::pow(2.0, clampVal(finiteOr(vOct[i]), -6.0, 6.0)),
-                                         20.0, sr * 0.25);
-            const double period = clampVal(sr / freq, 4.0, static_cast<double>(bufLen - 4));
-
-            const bool tHigh = std::isfinite(trig[i]) && trig[i] >= 1.0f;
-            if (tHigh && !m_lastTrig && !bowMode) {
-                m_exciteRemaining = std::max(8, static_cast<int>(period));
-                m_exciteTotal = m_exciteRemaining;
+            const double tVal = finiteOr(trig[i]);
+            if (tVal >= 1.0 && m_lastTrig < 1.0) {
+                triggerVoice(pitchKnob, decayKnob, dampKnob, posKnob,
+                             finiteOr(vOct[i]), finiteOr(dcyCv[i]), finiteOr(dmpCv[i]),
+                             finiteOr(posCv[i]), bowMode);
             }
-            m_lastTrig = tHigh;
+            m_lastTrig = tVal;
 
-            const double decay = clampVal(decayKnob + finiteOr(dcyCv[i]) * 0.1, 0.0, 1.0);
-            const double damp = clampVal(dampKnob + finiteOr(dmpCv[i]) * 0.1, 0.0, 1.0);
-            const double pos = clampVal(posKnob + finiteOr(posCv[i]) * 0.1, 0.05, 0.95);
-            const double press = clampVal(pressKnob + finiteOr(prsCv[i]) * 0.1, 0.0, 1.0);
+            const double pressure = m_pressureSlew.process(clampVal(pressKnob + finiteOr(prsCv[i]) / 5.0, 0.0, 1.0));
+            double even = 0.0;
+            double odd = 0.0;
+            double mix = 0.0;
 
-            const double readPos = static_cast<double>(m_writeIdx) - period;
-            const double delayed = linearCircularRead(m_delay.data(), bufLen, readPos);
-
-            // One-pole lowpass damping in loop
-            const double lpAlpha = 0.12 + damp * 0.85;
-            m_lpState += lpAlpha * (delayed - m_lpState);
-            // Frequency-dependent decay feedback
-            const double fb = 0.90 + decay * 0.0975;
-            double next = m_lpState * fb;
-
-            if (bowMode) {
-                // Continuous bow friction excitation gated by trigger or pressure
-                const double bowVel = 0.15 + press * 0.65;
-                const double diff = bowVel - delayed;
-                const double friction = diff * std::exp(-std::abs(diff) * 2.5) * (0.04 + press * 0.12);
-                next += friction + m_rng.nextBipolar() * 0.002 * press;
-            } else if (m_exciteRemaining > 0) {
-                const double env = static_cast<double>(m_exciteRemaining) / std::max(1, m_exciteTotal);
-                const double burst = m_rng.nextBipolar() * env * (0.4 + press * 0.6);
-                // Pluck-position comb notch
-                const double pickPos = static_cast<double>(m_writeIdx) - period * pos;
-                const double pickEcho = linearCircularRead(m_delay.data(), bufLen, pickPos);
-                next += burst - pickEcho * 0.25;
-                --m_exciteRemaining;
+            for (int vi = 0; vi < kVoiceCount; ++vi) {
+                Voice &v = m_voices[static_cast<size_t>(vi)];
+                if (!v.active)
+                    continue;
+                if (!v.bowed) {
+                    mix += processPluckVoice(v, vi, pitchKnob, finiteOr(vOct[i]));
+                    continue;
+                }
+                const bool newest = (vi == m_latestVoiceIndex);
+                const bool touching = newest && bowMode && tVal >= 1.0 && pressure > 1e-5;
+                if (newest)
+                    setVoicePitch(v, pitchToFreq(pitchKnob, finiteOr(vOct[i])));
+                even += bowSample(v, pressure, touching);
+                const double s = bowSample(v, pressure, touching);
+                odd += s;
+                v.energy = std::max(std::abs(s), v.energy * m_energyRelease);
+                v.quietSamples = (!touching && v.energy < kQuietThreshold) ? (v.quietSamples + 1) : 0;
+                if (v.quietSamples > m_quietSamplesReq)
+                    deactivateVoice(v);
             }
 
-            // Gentle DC blocker inside string loop
-            const double dcOut = next - m_dcIn + 0.995 * m_dcOut;
-            m_dcIn = next;
-            m_dcOut = quietVal(dcOut);
+            double bow = 0.0;
+            if (even != 0.0 || odd != 0.0)
+                m_bowFilterSamples = 32;
+            if (m_bowFilterSamples > 0) {
+                bow = m_bowOutput.down(4.75 * std::tanh(0.72 * even), 4.75 * std::tanh(0.72 * odd));
+                --m_bowFilterSamples;
+            }
+            m_bowDc += m_bowDcStep * (bow - m_bowDc);
 
-            m_delay[static_cast<size_t>(m_writeIdx)] = static_cast<float>(softLimitVoltage(m_dcOut, 2.5));
-            m_writeIdx = (m_writeIdx + 1) % bufLen;
+            const double dcBlocked = mix - m_dcX1 + m_dcBlockPole * m_dcY1;
+            m_dcX1 = mix;
+            m_dcY1 = quietVal(dcBlocked);
 
-            const double y = softLimitVoltage(m_dcOut * 4.5, 5.0);
-            out[i] = static_cast<float>(y);
-            peak = std::max(peak, std::abs(y));
+            const double sample = clampVal(5.0 * std::tanh(dcBlocked * 0.72) + bow - m_bowDc, -5.0, 5.0);
+            out[i] = static_cast<float>(std::isfinite(sample) ? sample : 0.0);
+            peak = std::max(peak, static_cast<double>(std::abs(out[i])));
         }
 
         m_leds[QStringLiteral("active")] =
@@ -688,26 +722,192 @@ public:
 
     void reset() override {
         resetBaseBuffers();
-        std::fill(m_delay.begin(), m_delay.end(), 0.0f);
-        m_writeIdx = 0;
-        m_lpState = 0.0;
-        m_dcIn = 0.0;
-        m_dcOut = 0.0;
-        m_exciteRemaining = 0;
-        m_lastTrig = false;
+        for (Voice &v : m_voices)
+            deactivateVoice(v);
+        m_bowOutput.reset();
+        m_pressureSlew.reset();
+        m_lastTrig = 0.0;
+        m_nextVoiceIndex = 0;
+        m_latestVoiceIndex = -1;
+        m_noiseSeed = 0x1234abcdu;
+        m_bowDc = 0.0;
+        m_bowFilterSamples = 0;
+        m_dcX1 = 0.0;
+        m_dcY1 = 0.0;
     }
 
 private:
-    std::vector<float> m_delay;
-    Pcg32 m_rng;
+    static int nextPow2(int v) {
+        int s = 1;
+        while (s < v)
+            s <<= 1;
+        return s;
+    }
+
+    double randomBipolar() {
+        m_noiseSeed = m_noiseSeed * 1664525u + 1013904223u;
+        return static_cast<double>(m_noiseSeed) / 2147483648.0 - 1.0;
+    }
+
+    double pitchToFreq(double pitch, double vOct) const {
+        const double base = kPitchMinHz * std::pow(2.0, clampVal(pitch, 0.0, 1.0) * kPitchOctaves);
+        const double octaveOffset = clampVal(vOct, -8.0, 8.0);
+        return clampVal(base * std::pow(2.0, octaveOffset), kMinFreqHz, m_sampleRate * 0.25);
+    }
+
+    double coeffAtSr(double refCoeff) const {
+        return 1.0 - std::pow(1.0 - refCoeff, kRefSampleRate / static_cast<double>(m_sampleRate));
+    }
+
+    double readCircular(const std::vector<float> &buf, double pos) const {
+        const double wrapped = std::fmod(pos, static_cast<double>(m_delayBufferSize));
+        const double p = wrapped < 0.0 ? wrapped + m_delayBufferSize : wrapped;
+        const int i0 = static_cast<int>(p) & m_delayMask;
+        const int i1 = (i0 + 1) & m_delayMask;
+        const double frac = p - std::floor(p);
+        return static_cast<double>(buf[static_cast<size_t>(i0)]) * (1.0 - frac)
+               + static_cast<double>(buf[static_cast<size_t>(i1)]) * frac;
+    }
+
+    void setVoicePitch(Voice &v, double freq) const {
+        v.frequency = clampVal(freq, kMinFreqHz, m_sampleRate * 0.25);
+        v.delaySamples = clampVal(static_cast<double>(m_sampleRate) / v.frequency, 2.5,
+                                  static_cast<double>(m_delayBufferSize - 4));
+        v.loopGain = clampVal(std::exp(-v.delaySamples / (v.decaySeconds * static_cast<double>(m_sampleRate))),
+                              0.0, 0.99995);
+    }
+
+    void deactivateVoice(Voice &v) {
+        v.active = false;
+        v.bowed = false;
+        std::fill(v.buffer.begin(), v.buffer.end(), 0.0f);
+        std::fill(v.bridge.begin(), v.bridge.end(), 0.0f);
+        v.writeIndex = 0;
+        v.bowWrite = 0;
+        v.delaySamples = 0.0;
+        v.frequency = 0.0;
+        v.energy = 0.0;
+        v.quietSamples = 0;
+        v.ageSamples = 0;
+        v.dampingState = 0.0;
+        v.bridgeLoss = 0.0;
+        v.bowSpeed = 0.0;
+    }
+
+    void triggerVoice(double pitchKnob, double decayKnob, double dampKnob, double posKnob,
+                      double vOct, double decayCv, double dampCv, double posCv, bool bowed) {
+        Voice &v = m_voices[static_cast<size_t>(m_nextVoiceIndex)];
+        std::fill(v.buffer.begin(), v.buffer.end(), 0.0f);
+        v.bowed = bowed;
+        if (bowed) {
+            std::fill(v.bridge.begin(), v.bridge.end(), 0.0f);
+            v.bridgeLoss = 0.0;
+            v.bowWrite = 0;
+            v.bowSpeed = 0.0;
+        }
+        v.active = true;
+        v.decay = clampVal(decayKnob + decayCv / 5.0, 0.0, 1.0);
+        v.decaySeconds = 0.04 * std::pow(300.0, v.decay);
+        v.damp = clampVal(dampKnob + dampCv / 5.0, 0.0, 1.0);
+        v.position = clampVal(posKnob + posCv / 5.0, 0.02, 0.98);
+        const double refDamp = 0.035 + std::pow(v.damp, 1.45) * 0.89;
+        v.dampingCoeff = coeffAtSr(refDamp);
+        v.dampingState = 0.0;
+        v.energy = 1.0;
+        v.quietSamples = 0;
+        v.ageSamples = 0;
+
+        setVoicePitch(v, pitchToFreq(pitchKnob, vOct));
+
+        const int excitationLen = std::min(m_delayBufferSize - 4, static_cast<int>(std::ceil(v.delaySamples)) + 2);
+        const int pickOffset = std::max(1, static_cast<int>(std::floor(excitationLen * v.position)));
+        const double refExc = 0.045 + std::pow(v.damp, 1.35) * 0.82;
+        const double excCoeff = coeffAtSr(refExc);
+        const double amplitude = 0.42 + v.damp * 0.16;
+        double excState = 0.0;
+
+        for (int i = 0; !bowed && i < excitationLen; ++i) {
+            excState += excCoeff * (randomBipolar() - excState);
+            const double pickTap = (i >= pickOffset) ? static_cast<double>(v.buffer[static_cast<size_t>(i - pickOffset)]) : 0.0;
+            const double env = std::sin(kPi * (i + 0.5) / static_cast<double>(excitationLen));
+            v.buffer[static_cast<size_t>(i)] = static_cast<float>((excState - pickTap * 0.55) * env * amplitude);
+        }
+
+        v.writeIndex = excitationLen & m_delayMask;
+        m_latestVoiceIndex = m_nextVoiceIndex;
+        m_nextVoiceIndex = (m_nextVoiceIndex + 1) % kVoiceCount;
+    }
+
+    double bowSample(Voice &v, double pressure, bool touching) const {
+        const double bridgeLength = v.delaySamples * v.position;
+        const double loss = 0.33 + v.damp * 0.55;
+        const double filterDelay = (1.0 - loss) / loss;
+        const double bridgeWave = readCircular(v.bridge, v.bowWrite - std::max(1.0, bridgeLength * 2.0 - filterDelay));
+        v.bridgeLoss += loss * (bridgeWave - v.bridgeLoss);
+        const double fromBridge = -v.bridgeLoss;
+        const double fromNut = -readCircular(v.buffer, v.bowWrite - std::max(1.0, (v.delaySamples - bridgeLength) * 2.0));
+        v.bowSpeed += m_bowAttack * ((touching ? (0.05 + pressure * 0.28) : 0.0) - v.bowSpeed);
+        const double relative = v.bowSpeed - (fromNut + fromBridge);
+        const double slope = 14.0 - 10.0 * pressure;
+        const double scaled = 0.75 + std::abs(relative) * slope;
+        const double s2 = scaled * scaled;
+        const double friction = (touching && pressure > 0.0) ? std::min(1.0, 1.0 / (s2 * s2)) : 0.0;
+        const double force = relative * friction;
+        const double lossPerLeg = touching ? 0.996 : std::sqrt(v.loopGain);
+        v.buffer[static_cast<size_t>(v.bowWrite)] = static_cast<float>((fromBridge + force) * lossPerLeg);
+        v.bridge[static_cast<size_t>(v.bowWrite)] = static_cast<float>((fromNut + force) * lossPerLeg);
+        v.bowWrite = (v.bowWrite + 1) & m_delayMask;
+        return v.bridgeLoss * 1.6;
+    }
+
+    double processPluckVoice(Voice &v, int voiceIdx, double pitchKnob, double vOct) {
+        if (!v.active)
+            return 0.0;
+        if (voiceIdx == m_latestVoiceIndex)
+            setVoicePitch(v, pitchToFreq(pitchKnob, vOct));
+
+        const double main = readCircular(v.buffer, static_cast<double>(v.writeIndex) - v.delaySamples);
+        const double tapDelay = clampVal(v.delaySamples * v.position, 1.5, v.delaySamples - 1.0);
+        const double positionTap = readCircular(v.buffer, static_cast<double>(v.writeIndex) - tapDelay);
+        const double bridgeTap = readCircular(v.buffer, static_cast<double>(v.writeIndex)
+                                                            - clampVal(v.delaySamples * 0.5, 1.5, v.delaySamples - 1.0));
+
+        v.dampingState += v.dampingCoeff * (main - v.dampingState);
+        const double feedback = quietVal(v.dampingState * v.loopGain);
+        v.buffer[static_cast<size_t>(v.writeIndex)] = static_cast<float>(std::isfinite(feedback) ? feedback : 0.0);
+        v.writeIndex = (v.writeIndex + 1) & m_delayMask;
+
+        const double positionColor = main - positionTap * 0.42;
+        const double sample = finiteOr(positionColor * 0.82 + bridgeTap * 0.18);
+
+        v.energy = std::max(std::abs(sample), v.energy * m_energyRelease);
+        v.quietSamples = (v.energy < kQuietThreshold) ? (v.quietSamples + 1) : 0;
+        ++v.ageSamples;
+
+        if (v.quietSamples > m_quietSamplesReq || v.ageSamples > m_sampleRate * 30)
+            deactivateVoice(v);
+        return sample;
+    }
+
+    int m_delayBufferSize;
+    int m_delayMask;
+    std::array<Voice, kVoiceCount> m_voices;
+    Oversampler2x m_bowOutput;
+    SlewFilter m_pressureSlew;
+    double m_bowAttack;
+    double m_bowDcStep;
     double m_ledDecay;
-    int m_writeIdx = 0;
-    double m_lpState = 0.0;
-    double m_dcIn = 0.0;
-    double m_dcOut = 0.0;
-    int m_exciteRemaining = 0;
-    int m_exciteTotal = 1;
-    bool m_lastTrig = false;
+    double m_dcBlockPole;
+    double m_energyRelease;
+    int m_quietSamplesReq;
+    double m_lastTrig = 0.0;
+    int m_nextVoiceIndex = 0;
+    int m_latestVoiceIndex = -1;
+    uint32_t m_noiseSeed = 0x1234abcdu;
+    double m_bowDc = 0.0;
+    int m_bowFilterSamples = 0;
+    double m_dcX1 = 0.0;
+    double m_dcY1 = 0.0;
 };
 
 // ---------------------------------------------------------------------------
