@@ -50,7 +50,7 @@ Item {
             item = ghostJackItems[key]
         else
             item = jackItems[key]
-        if (!item)
+        if (!item || !item.parent || !overlay.parent)
             return null
         return item.mapToItem(overlay, item.width * 0.5, item.height * 0.5)
     }

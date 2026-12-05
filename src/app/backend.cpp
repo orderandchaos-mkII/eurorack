@@ -2079,9 +2079,10 @@ void Backend::clearCables() {
 }
 
 void Backend::newRack() {
+    clearHoveredJack();
     eurorack::RackTopology empty;
     QString err;
-    if (!m_engine.applyTopology(empty, &err)) {
+    if (!m_engine.applyTopology(empty, &err, true)) {
         setError(err);
         return;
     }
@@ -2106,9 +2107,10 @@ void Backend::newRack() {
 bool Backend::loadFactoryPatch(int index) {
     if (index < 0 || index >= m_factoryPatches.size())
         return false;
+    clearHoveredJack();
     const FactoryPatch &patch = m_factoryPatches[index];
     QString err;
-    if (!m_engine.applyTopology(patch.topology, &err)) {
+    if (!m_engine.applyTopology(patch.topology, &err, true)) {
         setError(err);
         return false;
     }
@@ -2374,8 +2376,9 @@ bool Backend::loadPatchJson(const QByteArray &jsonBytes, const QString &displayN
     if (!parsePatchStateObject(doc.object(), &topo, &parseErr))
         return fail(parseErr);
 
+    clearHoveredJack();
     QString engineErr;
-    if (!m_engine.applyTopology(topo, &engineErr))
+    if (!m_engine.applyTopology(topo, &engineErr, true))
         return fail(engineErr);
 
     int maxRow = 2;

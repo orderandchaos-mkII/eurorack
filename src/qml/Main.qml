@@ -41,7 +41,11 @@ ApplicationWindow {
 
     Connections {
         target: backend
-        function onRackChanged() { jackSyncTimer.restart() }
+        function onRackChanged() {
+            win.cancelPendingCable()
+            win.hoveredJackInfo = ""
+            jackSyncTimer.restart()
+        }
     }
     onRackScaleChanged: jackSyncTimer.restart()
 
@@ -1964,11 +1968,16 @@ ApplicationWindow {
         function activatePatchItem(item) {
             if (!item)
                 return
-            if (item.source === "library")
-                backend.loadPatchFromFile(item.filePath)
-            else
-                backend.loadFactoryPatch(item.index)
+            const isLib = item.source === "library"
+            const fp = item.filePath || ""
+            const idx = item.index
             patchDialog.close()
+            Qt.callLater(function() {
+                if (isLib)
+                    backend.loadPatchFromFile(fp)
+                else
+                    backend.loadFactoryPatch(idx)
+            })
         }
 
         onOpened: {

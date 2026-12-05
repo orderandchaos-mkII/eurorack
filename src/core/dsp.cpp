@@ -286,17 +286,24 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error, boo
 
         const auto resolved = resolveOctoSource(cable.fromModule, cable.fromPort);
         auto dstIt = nextGraph->instances.find(cable.toModule);
+        if (dstIt == nextGraph->instances.end() || !dstIt->second)
+            continue;
         float *dstBuf = dstIt->second->inputBuffer(cable.toPort);
+        if (!dstBuf)
+            continue;
 
         if (resolved.first.isEmpty()) {
             // Unconnected or looped OCTO lane feeds zero silence.
-            if (dstBuf)
-                std::fill(dstBuf, dstBuf + m_blockSize, 0.0f);
+            std::fill(dstBuf, dstBuf + m_blockSize, 0.0f);
             continue;
         }
 
         auto srcIt = nextGraph->instances.find(resolved.first);
+        if (srcIt == nextGraph->instances.end() || !srcIt->second)
+            continue;
         const float *srcBuf = srcIt->second->outputBuffer(resolved.second);
+        if (!srcBuf)
+            continue;
 
         Route route;
         route.fromModule = resolved.first;
@@ -519,8 +526,15 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error, boo
     m_guiProcessOrder = nextGraph->order;
 
     m_graph = std::move(nextGraph);
-    if (forceRecreate)
+    if (forceRecreate) {
+        std::fill(m_mixL.begin(), m_mixL.end(), 0.0);
+        std::fill(m_mixR.begin(), m_mixR.end(), 0.0);
         m_blockReadPos = m_blockSize;
+        m_peakL = 0.0;
+        m_peakR = 0.0;
+        m_pubPeakL.store(0.0, std::memory_order_relaxed);
+        m_pubPeakR.store(0.0, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -623,7 +637,8 @@ void RackEngine::processBlock(Graph *graph) {
         const int end = step.routeStart + step.routeCount;
         for (int ri = step.routeStart; ri < end; ++ri) {
             const FlatRoute &fr = graph->flatRoutes[static_cast<size_t>(ri)];
-            std::memcpy(fr.dst, fr.src, blockBytes);
+            if (fr.dst && fr.src)
+                std::memcpy(fr.dst, fr.src, blockBytes);
         }
         step.mod->process();
     }
@@ -634,7 +649,8 @@ void RackEngine::processBlock(Graph *graph) {
         const int end = out.routeStart + out.routeCount;
         for (int ri = out.routeStart; ri < end; ++ri) {
             const FlatRoute &fr = graph->flatRoutes[static_cast<size_t>(ri)];
-            std::memcpy(fr.dst, fr.src, blockBytes);
+            if (fr.dst && fr.src)
+                std::memcpy(fr.dst, fr.src, blockBytes);
         }
         out.sink->process();
 
@@ -656,10 +672,14 @@ void RackEngine::processBlock(Graph *graph) {
     }
 
     // Commit 1-block feedback delay buffers and OCTO lane probe mirrors.
-    for (const FeedbackCommit &fc : graph->feedbackCommits)
-        std::memcpy(fc.dst, fc.src, blockBytes);
-    for (const FeedbackCommit &om : graph->octoMirrors)
-        std::memcpy(om.dst, om.src, blockBytes);
+    for (const FeedbackCommit &fc : graph->feedbackCommits) {
+        if (fc.dst && fc.src)
+            std::memcpy(fc.dst, fc.src, blockBytes);
+    }
+    for (const FeedbackCommit &om : graph->octoMirrors) {
+        if (om.dst && om.src)
+            std::memcpy(om.dst, om.src, blockBytes);
+    }
 
     if (m_midi)
         m_midi->endBlock();
@@ -828,16 +848,17 @@ void RackEngine::flushBackgroundIo() {
 }
 
 void RackEngine::setHoverProbe(const QString &moduleId, const QString &portId, bool isOutput) {
-    if (!m_graph || moduleId.isEmpty() || portId.isEmpty()) {
-        clearHoverProbe();
+    // Disarm the RT probe reader before touching m_probeReadings so the audio thread
+    // never races on the double-buffered reading slots.
+    m_probeBuffer.store(nullptr, std::memory_order_release);
+    if (!m_graph || moduleId.isEmpty() || portId.isEmpty())
         return;
-    }
     auto it = m_graph->instances.find(moduleId);
-    if (it == m_graph->instances.end() || !it->second) {
-        clearHoverProbe();
+    if (it == m_graph->instances.end() || !it->second)
         return;
-    }
     const float *buf = isOutput ? it->second->outputBuffer(portId) : it->second->inputBuffer(portId);
+    if (!buf)
+        return;
     m_probeReadings[0] = {};
     m_probeReadings[1] = {};
     m_probeBuffer.store(buf, std::memory_order_release);

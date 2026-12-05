@@ -2775,6 +2775,88 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void livePatchSwitchingWhileAudioPlayingNeverCrashes() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        Backend backend(nullptr, true, nullptr, tempDir.filePath(QStringLiteral("settings.json")));
+
+        Theme theme(tempDir.path(), nullptr, QStringLiteral("/nonexistent/hyprctl"));
+        Translator translator(tempDir.filePath(QStringLiteral("language")));
+        QCoreApplication::installTranslator(&translator);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [&](const QList<QQmlError> &errs) {
+            for (const QQmlError &e : errs)
+                warnings.append(e.toString());
+        });
+        engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
+        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window);
+        window->resize(1280, 800);
+        QTest::qWait(50);
+
+        // Simulate PipeWire's real-time audio thread rendering continuously during rapid patch switches.
+        std::atomic<bool> stopAudio{false};
+        std::atomic<int> blocksRendered{0};
+        std::atomic<int> nonFiniteCount{0};
+        std::thread audioThread([&]() {
+            std::array<float, 512> stereo{};
+            while (!stopAudio.load(std::memory_order_acquire)) {
+                backend.engine().renderInterleaved(stereo.data(), 256);
+                for (float s : stereo) {
+                    if (!std::isfinite(s))
+                        nonFiniteCount.fetch_add(1, std::memory_order_relaxed);
+                }
+                blocksRendered.fetch_add(1, std::memory_order_relaxed);
+                QThread::usleep(600);
+            }
+        });
+
+        const int totalFactory = backend.factoryPatches().size();
+        const QList<int> switchSeq = {0, 5, 6, 2, 1, 4, 3, 5, 0, totalFactory > 20 ? 20 : 0, 5, 0};
+        for (int idx : switchSeq) {
+            if (idx < 0 || idx >= totalFactory)
+                continue;
+            QVERIFY(backend.loadFactoryPatch(idx));
+            backend.refreshTelemetryNow();
+            const QVariantList mods = backend.modules();
+            if (!mods.isEmpty()) {
+                const QString firstId = mods.first().toMap().value(QStringLiteral("id")).toString();
+                backend.setHoveredJack(firstId, QStringLiteral("out"), true);
+                backend.refreshTelemetryNow();
+            }
+            QTest::qWait(25);
+        }
+
+        // Also stress-switch across real user library patches if present locally (including huge 100+ module patches).
+        const QString userPatchesDir = QDir::homePath() + QStringLiteral("/Music/Eurorack/Patches");
+        if (QDir(userPatchesDir).exists()) {
+            const QStringList files = QDir(userPatchesDir).entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+            int checked = 0;
+            for (const QString &fn : files) {
+                if (checked >= 8)
+                    break;
+                backend.loadPatchFromFile(userPatchesDir + QLatin1Char('/') + fn);
+                backend.refreshTelemetryNow();
+                QTest::qWait(20);
+                ++checked;
+            }
+        }
+
+        stopAudio.store(true, std::memory_order_release);
+        audioThread.join();
+
+        QVERIFY(blocksRendered.load() > 20);
+        QCOMPARE(nonFiniteCount.load(), 0);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 };
 
 QTEST_MAIN(EurorackTests)
