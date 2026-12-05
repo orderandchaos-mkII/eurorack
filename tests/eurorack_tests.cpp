@@ -179,7 +179,7 @@ private slots:
         eurorack::PluginRegistry registry;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(registry, &err), qPrintable(err));
-        QCOMPARE(registry.allModuleIds().size(), 53);
+        QCOMPARE(registry.allModuleIds().size(), 62);
         QCOMPARE(registry.pluginForModule("vco"), QString("core"));
         QCOMPARE(registry.pluginForModule("midi-cv"), QString("core"));
 
@@ -906,7 +906,7 @@ private slots:
             "mix", "atten", "slew", "mult", "mutes", "sh", "logic",
             "pwm", "ring", "quant", "octo-send", "octo-receive"
         };
-        QCOMPARE(reg.allModuleDefinitions().size(), 53);
+        QCOMPARE(reg.allModuleDefinitions().size(), 62);
         for (const QString &id : wave1Ids) {
             const auto *def = reg.moduleDefinition(id);
             QVERIFY2(def != nullptr, qPrintable("Missing Wave 1 module: " + id));
@@ -1086,7 +1086,7 @@ private slots:
         eurorack::PluginRegistry reg;
         QString err;
         QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
-        QCOMPARE(reg.allModuleDefinitions().size(), 53);
+        QCOMPARE(reg.allModuleDefinitions().size(), 62);
 
         const QStringList wave3Ids = {
             "div", "swing", "burst", "gate-delay", "cascade",
@@ -1152,6 +1152,41 @@ private slots:
             const QJsonObject result = resp.value("result").toObject();
             QVERIFY(!result.value("isError").toBool());
             QCOMPARE(result.value("structuredContent").toObject().value("velocity").toDouble(), 6.5);
+        }
+    }
+
+    void wave4DrumAndPercussionVoicesWork() {
+        eurorack::PluginRegistry reg;
+        QString err;
+        QVERIFY2(eurorack::registerCorePlugin(reg, &err), qPrintable(err));
+        QCOMPARE(reg.allModuleDefinitions().size(), 62);
+
+        const QList<QPair<QString, QString>> drumTrigPorts = {
+            {"kick", "trigger"}, {"bd9", "trig"}, {"snare", "trigger"}, {"snare-pro", "trig"},
+            {"hat", "trigOpen"}, {"clap", "trig"}, {"anvil", "trig"}, {"fold-perc", "trigger"},
+            {"slice-sampler", "trigA"}
+        };
+        for (const auto &pair : drumTrigPorts) {
+            const auto *def = reg.moduleDefinition(pair.first);
+            QVERIFY2(def != nullptr, qPrintable("Missing drum module: " + pair.first));
+            auto dsp = def->createDsp(48000, eurorack::kBlockSize);
+            QVERIFY(dsp != nullptr);
+            float *trig = dsp->inputBuffer(pair.second);
+            QVERIFY(trig != nullptr);
+            trig[0] = 10.0f;
+            dsp->process();
+            trig[0] = 0.0f;
+            double peak = 0.0;
+            for (int b = 0; b < 6; ++b) {
+                dsp->process();
+                const float *outBuf = dsp->outputBuffer(def->ui.outputs.first().port);
+                QVERIFY(outBuf != nullptr);
+                for (int i = 0; i < eurorack::kBlockSize; ++i) {
+                    QVERIFY(std::isfinite(outBuf[i]));
+                    peak = std::max(peak, std::abs(static_cast<double>(outBuf[i])));
+                }
+            }
+            QVERIFY2(peak > 0.05, qPrintable("Drum voice stayed silent on trigger: " + pair.first));
         }
     }
 

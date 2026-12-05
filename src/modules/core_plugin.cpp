@@ -14,6 +14,7 @@ PluginManifest corePluginManifest() {
     appendClockSeqModules(manifest.modules);
     appendSequencerModules(manifest.modules);
     appendSourceModules(manifest.modules);
+    appendDrumModules(manifest.modules);
     appendFilterModules(manifest.modules);
     appendModulationModules(manifest.modules);
     appendMidiModules(manifest.modules);
