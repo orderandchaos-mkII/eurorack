@@ -231,6 +231,9 @@ public:
           m_bankSmooth(1.0 - std::exp(-1.0 / (0.004 * sr))),
           m_studioSmooth(1.0 - std::exp(-1.0 / (0.008 * sr))),
           m_dcStep(1.0 - std::exp(-kTwoPi * 7.0 / sr)) {
+        // Pre-warm shared octave-bandlimited wavetable banks on the non-RT GUI thread
+        // so Block 0 on PipeWire's RT thread never trips RLIMIT_RTTIME (200 ms SIGKILL).
+        (void)wavetables();
         m_bankWeights.fill(0.0);
         m_bankWeights[0] = 1.0;
     }
@@ -414,7 +417,14 @@ private:
     static const BankStorage &wavetables() {
         static const BankStorage kStorage = []() {
             static constexpr int kLimits[kMipLevels] = {256, 128, 64, 32, 16, 8, 4, 2, 1};
-            // Precompute sin/cos lookup for harmonic synthesis (1..256)
+            // Precompute exact 2048-point unit circle sin/cos tables (eliminates serial phasor dependency)
+            std::array<double, kTableSize> sinLut{};
+            std::array<double, kTableSize> cosLut{};
+            for (int n = 0; n < kTableSize; ++n) {
+                const double ang = kTwoPi * static_cast<double>(n) / static_cast<double>(kTableSize);
+                sinLut[static_cast<size_t>(n)] = std::sin(ang);
+                cosLut[static_cast<size_t>(n)] = std::cos(ang);
+            }
             BankStorage st;
             st.data.resize(kTotalBanks);
             std::vector<double> sinC(kMaxHarmonics + 1), cosC(kMaxHarmonics + 1);
@@ -537,16 +547,12 @@ private:
                         const double sc = sinC[static_cast<size_t>(h)];
                         const double cc = cosC[static_cast<size_t>(h)];
                         if (sc != 0.0 || cc != 0.0) {
-                            const double step = kTwoPi * static_cast<double>(h) / static_cast<double>(kTableSize);
-                            const double cStep = std::cos(step);
-                            const double sStep = std::sin(step);
-                            double cosN = 1.0;
-                            double sinN = 0.0;
+                            int phaseIdx = 0;
                             for (int n = 0; n < kTableSize; ++n) {
-                                accum[static_cast<size_t>(n)] += sc * sinN + cc * cosN;
-                                const double nextCos = cosN * cStep - sinN * sStep;
-                                sinN = sinN * cStep + cosN * sStep;
-                                cosN = nextCos;
+                                accum[static_cast<size_t>(n)] +=
+                                    sc * sinLut[static_cast<size_t>(phaseIdx)]
+                                    + cc * cosLut[static_cast<size_t>(phaseIdx)];
+                                phaseIdx = (phaseIdx + h) & kTableMask;
                             }
                         }
                         if (nextMip >= 0 && h == kLimits[nextMip]) {

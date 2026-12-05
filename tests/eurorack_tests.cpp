@@ -2931,6 +2931,33 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void everyModuleHasBoundedBlock0Latency() {
+        // Guards against lazy first-block table initialization on PipeWire's RT thread,
+        // which would trip Linux rtkit's RLIMIT_RTTIME (200 ms SIGKILL).
+        Backend backend(nullptr, true);
+        const auto defs = backend.pluginRegistry().allModuleDefinitions();
+        QVERIFY(defs.size() >= 94);
+
+        for (const eurorack::ModuleDefinition *def : defs) {
+            auto dsp = def->createDsp(48000, eurorack::kBlockSize);
+            QVERIFY2(dsp != nullptr, qPrintable(def->id));
+            for (const eurorack::PortDef &p : def->ui.inputs) {
+                if (float *buf = dsp->inputBuffer(p.port)) {
+                    for (int i = 0; i < eurorack::kBlockSize; ++i)
+                        buf[i] = static_cast<float>(2.0 * std::sin(0.11 * i));
+                }
+            }
+            QElapsedTimer t;
+            t.start();
+            dsp->process();
+            const qint64 elapsedUs = t.nsecsElapsed() / 1000;
+            QVERIFY2(elapsedUs < 5000,
+                     qPrintable(QStringLiteral("Module %1 Block-0 took %2 us (must stay < 5000 us for RT safety)")
+                                    .arg(def->id)
+                                    .arg(elapsedUs)));
+        }
+    }
 };
 
 QTEST_MAIN(EurorackTests)

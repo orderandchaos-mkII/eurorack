@@ -8,7 +8,7 @@ Every contributor and coding agent MUST follow the established patterns below ac
 
 ## 1. Real-Time Audio Thread & Graph Engine (`src/core/dsp.h`, `src/core/dsp.cpp`, `src/core/audiobackend.cpp`)
 
-**Golden Rule**: The PipeWire RT audio thread (`AudioOutputBackend::onPipeWireProcess()` → `RackEngine::renderInterleaved()` → `processBlock()`) MUST execute with **zero locks**, **zero heap allocations**, **zero `QString` operations**, and **zero blocking syscalls**.
+**Golden Rule**: The PipeWire RT audio thread (`AudioOutputBackend::onPipeWireProcess()` → `RackEngine::renderInterleaved()` → `processBlock()`) MUST execute with **zero locks**, **zero heap allocations**, **zero `QString` operations**, **zero lazy Block-0 table builds** (`rtkit-daemon` enforces Linux `RLIMIT_RTTIME = 200 ms`, sending an immediate unlogged `SIGKILL` if any RT callback stalls!), and **zero blocking syscalls**.
 
 ### Established Patterns
 - **Non-blocking graph swap**: `renderInterleaved()` uses `m_swapMutex.tryLock()`. If the GUI thread is mid-swap (`applyTopology()`), the RT thread immediately writes silence rather than priority-inverting or stalling PipeWire.
