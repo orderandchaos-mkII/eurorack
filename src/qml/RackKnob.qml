@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import QtQuick.Shapes
 
 Item {
     id: root
@@ -23,14 +24,14 @@ Item {
     signal dragFinished()
     signal learnSelected()
 
-    readonly property int dialSize: compact ? 20 : (small ? 23 : 30)
+    readonly property int dialSize: compact ? 21 : (small ? 24 : 31)
     readonly property real norm: maxValue > minValue
         ? Math.max(0.0, Math.min(1.0, (value - minValue) / (maxValue - minValue)))
         : 0.0
-    readonly property real angleDeg: -135.0 + norm * 270.0
+    readonly property real valueAngleRad: (135.0 + norm * 270.0) * Math.PI / 180.0
 
     implicitWidth: compact ? 24 : (small ? 27 : 36)
-    implicitHeight: dialSize + 12
+    implicitHeight: dialSize + 11
 
     function snap(raw) {
         let clamped = Math.max(minValue, Math.min(maxValue, raw))
@@ -64,109 +65,123 @@ Item {
             height: root.dialSize + 2
             anchors.horizontalCenter: parent.horizontalCenter
 
-            // 3x supersampled antialiased vector knob (halo track, value arc, cap, pointer mark)
-            Canvas {
-                id: knobCanvas
-                readonly property int ssaa: 3
-                anchors.centerIn: parent
-                width: Math.max(3, Math.round(parent.width * ssaa))
-                height: Math.max(3, Math.round(parent.height * ssaa))
-                scale: 1.0 / ssaa
+            // Analytical GPU-antialiased vector Eurorack knob (resolution-independent at any rackScale/DPI)
+            Shape {
+                id: knobShape
+                anchors.fill: parent
+                preferredRendererType: Shape.CurveRenderer
                 antialiasing: true
-                smooth: true
-                renderTarget: Canvas.Image
 
-                property real pNorm: root.norm
-                property bool pHovered: root.hovered
-                property bool pLearning: root.midiLearning
-                property bool pMapped: root.midiMapped
-                property color pFg: theme.foreground
-                property color pBg: theme.background
-                property color pAccent: theme.accent
-                property color pLearnCol: theme.colors.yellow || "#c9a227"
+                readonly property real cx: width * 0.5
+                readonly property real cy: height * 0.5
+                readonly property real rArc: Math.min(width, height) * 0.5 - 1.35
+                readonly property real rCap: Math.max(4.0, rArc - (root.compact ? 2.7 : 3.2))
+                readonly property real dx: Math.cos(root.valueAngleRad)
+                readonly property real dy: Math.sin(root.valueAngleRad)
+                readonly property color learnColor: theme.colors.yellow || "#c9a227"
+                readonly property color capColor: theme.light
+                    ? Qt.lighter(theme.foreground, 1.25)
+                    : Qt.darker(theme.background, 1.45)
 
-                onPNormChanged: requestPaint()
-                onPHoveredChanged: requestPaint()
-                onPLearningChanged: requestPaint()
-                onPMappedChanged: requestPaint()
-                onPFgChanged: requestPaint()
-                onPBgChanged: requestPaint()
-                onPAccentChanged: requestPaint()
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-
-                onPaint: {
-                    const ctx = getContext("2d")
-                    const w = parent.width
-                    const h = parent.height
-                    ctx.save()
-                    ctx.setTransform(ssaa, 0, 0, ssaa, 0, 0)
-                    ctx.clearRect(0, 0, w, h)
-
-                    const cx = w * 0.5
-                    const cy = h * 0.5
-                    const outerR = Math.min(w, h) * 0.5 - 1.25
-                    const capR = outerR - (root.compact ? 2.1 : 2.6)
-                    const startAng = (135.0) * Math.PI / 180.0
-                    const sweepSpan = (270.0) * Math.PI / 180.0
-                    const endAng = startAng + sweepSpan
-                    const valAng = startAng + pNorm * sweepSpan
-
-                    // Background arc track
-                    ctx.lineCap = "round"
-                    ctx.lineWidth = root.compact ? 1.3 : 1.6
-                    ctx.strokeStyle = Qt.alpha(pFg, 0.24)
-                    ctx.beginPath()
-                    ctx.arc(cx, cy, outerR, startAng, endAng, false)
-                    ctx.stroke()
-
-                    // Active value arc (accent or MIDI-learn highlight)
-                    ctx.lineWidth = (pHovered || pLearning) ? (root.compact ? 1.9 : 2.2) : (root.compact ? 1.45 : 1.75)
-                    ctx.strokeStyle = pLearning ? pLearnCol : pAccent
-                    if (pNorm > 0.002 || pHovered || pLearning) {
-                        ctx.beginPath()
-                        ctx.arc(cx, cy, outerR, startAng, Math.max(startAng + 0.04, valAng), false)
-                        ctx.stroke()
+                // 1. Background 270-degree track arc
+                ShapePath {
+                    fillColor: "transparent"
+                    strokeColor: Qt.alpha(theme.foreground, 0.24)
+                    strokeWidth: root.compact ? 1.55 : 1.85
+                    capStyle: ShapePath.RoundCap
+                    PathAngleArc {
+                        centerX: knobShape.cx
+                        centerY: knobShape.cy
+                        radiusX: knobShape.rArc
+                        radiusY: knobShape.rArc
+                        startAngle: 135
+                        sweepAngle: 270
                     }
+                }
 
-                    // Matte knob body
-                    ctx.fillStyle = pFg
-                    ctx.beginPath()
-                    ctx.arc(cx, cy, capR, 0, Math.PI * 2)
-                    ctx.fill()
-
-                    // Crisp inset skirt ring
-                    ctx.lineWidth = 1.0
-                    ctx.strokeStyle = Qt.alpha(pBg, 0.7)
-                    ctx.beginPath()
-                    ctx.arc(cx, cy, Math.max(1.0, capR - 0.8), 0, Math.PI * 2)
-                    ctx.stroke()
-
-                    // Anti-aliased rotated pointer mark
-                    const dx = Math.cos(valAng)
-                    const dy = Math.sin(valAng)
-                    const rInner = capR * 0.22
-                    const rOuter = capR * 0.84
-                    ctx.lineCap = "round"
-                    ctx.lineWidth = root.compact ? 1.7 : (root.small ? 2.0 : 2.4)
-                    ctx.strokeStyle = pHovered ? pAccent : pBg
-                    ctx.beginPath()
-                    ctx.moveTo(cx + dx * rInner, cy + dy * rInner)
-                    ctx.lineTo(cx + dx * rOuter, cy + dy * rOuter)
-                    ctx.stroke()
-
-                    // MIDI mapped corner indicator
-                    if (pMapped) {
-                        ctx.fillStyle = pLearnCol
-                        ctx.beginPath()
-                        ctx.arc(w - 3.0, 3.0, 2.5, 0, Math.PI * 2)
-                        ctx.fill()
-                        ctx.lineWidth = 0.8
-                        ctx.strokeStyle = pBg
-                        ctx.stroke()
+                // 2. Active value sweep arc
+                ShapePath {
+                    fillColor: "transparent"
+                    strokeColor: (root.norm > 0.002 || root.hovered || root.midiLearning)
+                        ? (root.midiLearning ? knobShape.learnColor : theme.accent)
+                        : "transparent"
+                    strokeWidth: (root.hovered || root.midiLearning)
+                        ? (root.compact ? 2.0 : 2.3)
+                        : (root.compact ? 1.65 : 1.95)
+                    capStyle: ShapePath.RoundCap
+                    PathAngleArc {
+                        centerX: knobShape.cx
+                        centerY: knobShape.cy
+                        radiusX: knobShape.rArc
+                        radiusY: knobShape.rArc
+                        startAngle: 135
+                        sweepAngle: Math.max(1.0, root.norm * 270.0)
                     }
+                }
 
-                    ctx.restore()
+                // 3. Matte anodized hardware knob body with single crisp rim
+                ShapePath {
+                    fillColor: knobShape.capColor
+                    strokeColor: root.midiLearning
+                        ? knobShape.learnColor
+                        : (root.hovered ? theme.accent : Qt.alpha(theme.foreground, 0.62))
+                    strokeWidth: root.hovered ? 1.35 : 1.1
+                    PathAngleArc {
+                        centerX: knobShape.cx
+                        centerY: knobShape.cy
+                        radiusX: knobShape.rCap
+                        radiusY: knobShape.rCap
+                        startAngle: 0
+                        sweepAngle: 360
+                    }
+                }
+
+                // 4. Subtle top-face machined cap shading (no stroke, zero ring clutter)
+                ShapePath {
+                    fillColor: theme.light
+                        ? Qt.alpha("#ffffff", 0.08)
+                        : Qt.alpha(theme.foreground, 0.08)
+                    strokeColor: "transparent"
+                    strokeWidth: 0
+                    PathAngleArc {
+                        centerX: knobShape.cx
+                        centerY: knobShape.cy - 0.35
+                        radiusX: Math.max(2.0, knobShape.rCap - 1.8)
+                        radiusY: Math.max(2.0, knobShape.rCap - 1.8)
+                        startAngle: 0
+                        sweepAngle: 360
+                    }
+                }
+
+                // 5. Crisp high-contrast pointer notch
+                ShapePath {
+                    fillColor: "transparent"
+                    strokeColor: root.hovered
+                        ? theme.accent
+                        : (theme.light ? theme.background : theme.foreground)
+                    strokeWidth: root.compact ? 1.7 : (root.small ? 1.95 : 2.2)
+                    capStyle: ShapePath.RoundCap
+                    startX: knobShape.cx + knobShape.dx * (knobShape.rCap * 0.22)
+                    startY: knobShape.cy + knobShape.dy * (knobShape.rCap * 0.22)
+                    PathLine {
+                        x: knobShape.cx + knobShape.dx * (knobShape.rCap * 0.88)
+                        y: knobShape.cy + knobShape.dy * (knobShape.rCap * 0.88)
+                    }
+                }
+
+                // 6. MIDI mapped corner indicator dot
+                ShapePath {
+                    fillColor: root.midiMapped ? knobShape.learnColor : "transparent"
+                    strokeColor: root.midiMapped ? theme.background : "transparent"
+                    strokeWidth: root.midiMapped ? 0.8 : 0
+                    PathAngleArc {
+                        centerX: knobShape.width - 2.6
+                        centerY: 2.6
+                        radiusX: 2.2
+                        radiusY: 2.2
+                        startAngle: 0
+                        sweepAngle: 360
+                    }
                 }
             }
 
@@ -207,44 +222,58 @@ Item {
                 }
 
                 onReleased: {
-                    if (!root.midiLearnMode && changedDuringDrag)
+                    if (changedDuringDrag)
                         root.dragFinished()
                     changedDuringDrag = false
                 }
 
                 onDoubleClicked: {
                     if (!root.midiLearnMode)
-                        root.valueEdited(root.snap(root.defaultValue), true)
+                        root.valueEdited(root.defaultValue, true)
                 }
 
                 onWheel: function(wheel) {
                     if (root.midiLearnMode)
                         return
-                    const range = root.maxValue - root.minValue
-                    const deltaStep = root.stepSize > 0 ? root.stepSize : range / 40.0
                     const dir = wheel.angleDelta.y > 0 ? 1 : -1
-                    const next = root.snap(root.value + dir * deltaStep)
-                    if (Math.abs(next - root.value) > 1e-6)
-                        root.valueEdited(next, true)
+                    const step = root.stepSize > 0 ? root.stepSize : (root.maxValue - root.minValue) * 0.03
+                    root.valueEdited(root.snap(root.value + dir * step), true)
                     wheel.accepted = true
                 }
             }
 
-            ToolTip.visible: dragArea.pressed || dragArea.containsMouse
-            ToolTip.delay: dragArea.pressed ? 0 : 400
-            ToolTip.text: root.label.toUpperCase() + ": " + root.formattedValue()
+            ToolTip {
+                id: knobTip
+                visible: dragArea.containsMouse || dragArea.pressed
+                delay: dragArea.pressed ? 0 : 250
+                text: root.label + ": " + root.formattedValue()
+                padding: 5
+                contentItem: Label {
+                    text: knobTip.text
+                    font.family: "monospace"
+                    font.pixelSize: 10
+                    font.weight: Font.DemiBold
+                    color: theme.foreground
+                }
+                background: Rectangle {
+                    color: theme.background
+                    border.width: 1
+                    border.color: theme.accent
+                    radius: Math.min(3, theme.radius)
+                }
+            }
         }
 
         Label {
-            width: root.implicitWidth + 2
-            anchors.horizontalCenter: parent.horizontalCenter
+            width: root.implicitWidth
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
             text: root.label.toUpperCase()
-            font.family: "monospace"
+            font.family: "sans-serif"
             font.pixelSize: 7
-            font.weight: Font.Black
-            color: root.hovered ? theme.accent : theme.foreground
+            font.weight: Font.DemiBold
+            font.letterSpacing: 0.25
+            color: Qt.alpha(theme.foreground, 0.88)
         }
     }
 }

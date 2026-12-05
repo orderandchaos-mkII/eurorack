@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import QtQuick.Shapes
 
 Item {
     id: root
@@ -51,89 +52,66 @@ Item {
             height: root.socketSize
             anchors.horizontalCenter: parent.horizontalCenter
 
-            // 3x supersampled antialiased Eurorack 3.5mm jack socket
-            Canvas {
-                id: jackCanvas
-                readonly property int ssaa: 3
-                anchors.centerIn: parent
-                width: Math.max(3, Math.round(parent.width * ssaa))
-                height: Math.max(3, Math.round(parent.height * ssaa))
-                scale: 1.0 / ssaa
+            // Analytical GPU-antialiased 3.5mm Eurorack jack socket
+            Shape {
+                id: jackShape
+                anchors.fill: parent
+                preferredRendererType: Shape.CurveRenderer
                 antialiasing: true
-                smooth: true
-                renderTarget: Canvas.Image
 
-                property bool pIsOut: root.isOutput
-                property bool pConnected: root.connected
-                property bool pActive: root.activeSource
-                property bool pCompat: root.compatibleTarget
-                property bool pDrop: root.dropTarget
-                property bool pHovered: jackMouse.containsMouse
-                property color pFg: theme.foreground
-                property color pBg: theme.background
-                property color pAccent: theme.accent
-                property color pOk: theme.colors.green || theme.accent
+                readonly property real cx: width * 0.5
+                readonly property real cy: height * 0.5
+                readonly property real rOuter: Math.min(width, height) * 0.5 - 1.0
+                readonly property real rNut: rOuter - 1.9
+                readonly property real rHole: rNut * 0.48
+                readonly property color okColor: theme.colors.green || theme.accent
+                readonly property bool showHalo: root.isOutput || root.activeSource || root.compatibleTarget || root.dropTarget || jackMouse.containsMouse
 
-                onPIsOutChanged: requestPaint()
-                onPConnectedChanged: requestPaint()
-                onPActiveChanged: requestPaint()
-                onPCompatChanged: requestPaint()
-                onPDropChanged: requestPaint()
-                onPHoveredChanged: requestPaint()
-                onPFgChanged: requestPaint()
-                onPBgChanged: requestPaint()
-                onPAccentChanged: requestPaint()
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-
-                onPaint: {
-                    const ctx = getContext("2d")
-                    const w = parent.width
-                    const h = parent.height
-                    ctx.save()
-                    ctx.setTransform(ssaa, 0, 0, ssaa, 0, 0)
-                    ctx.clearRect(0, 0, w, h)
-
-                    const cx = w * 0.5
-                    const cy = h * 0.5
-                    const rOuter = Math.min(w, h) * 0.5 - 1.0
-                    const rNut = rOuter - 1.8
-                    const rHole = rNut * 0.48
-
-                    // Outer halo ring (output indicator / hover / compatible target / drop target)
-                    if (pDrop) {
-                        ctx.fillStyle = Qt.alpha(pOk, 0.28)
-                        ctx.beginPath()
-                        ctx.arc(cx, cy, rOuter, 0, Math.PI * 2)
-                        ctx.fill()
+                // Outer halo ring (output ring / hover / drop / compatible target)
+                ShapePath {
+                    fillColor: root.dropTarget ? Qt.alpha(jackShape.okColor, 0.28) : "transparent"
+                    strokeColor: jackShape.showHalo
+                        ? ((root.compatibleTarget || root.dropTarget) ? jackShape.okColor : theme.accent)
+                        : "transparent"
+                    strokeWidth: (root.dropTarget || root.activeSource || jackMouse.containsMouse) ? 1.7 : 1.25
+                    PathAngleArc {
+                        centerX: jackShape.cx
+                        centerY: jackShape.cy
+                        radiusX: jackShape.rOuter
+                        radiusY: jackShape.rOuter
+                        startAngle: 0
+                        sweepAngle: 360
                     }
-                    if (pIsOut || pActive || pCompat || pDrop || pHovered) {
-                        ctx.lineWidth = (pDrop || pActive || pHovered) ? 1.8 : 1.3
-                        ctx.strokeStyle = (pCompat || pDrop) ? pOk : pAccent
-                        ctx.beginPath()
-                        ctx.arc(cx, cy, rOuter, 0, Math.PI * 2)
-                        ctx.stroke()
+                }
+
+                // Socket sleeve / hex-nut face
+                ShapePath {
+                    fillColor: (root.connected || root.activeSource) ? theme.accent : theme.background
+                    strokeColor: Qt.alpha(theme.foreground, 0.88)
+                    strokeWidth: 1.3
+                    PathAngleArc {
+                        centerX: jackShape.cx
+                        centerY: jackShape.cy
+                        radiusX: jackShape.rNut
+                        radiusY: jackShape.rNut
+                        startAngle: 0
+                        sweepAngle: 360
                     }
+                }
 
-                    // Socket sleeve / nut face
-                    ctx.fillStyle = (pConnected || pActive) ? pAccent : pBg
-                    ctx.beginPath()
-                    ctx.arc(cx, cy, rNut, 0, Math.PI * 2)
-                    ctx.fill()
-
-                    ctx.lineWidth = 1.4
-                    ctx.strokeStyle = pFg
-                    ctx.beginPath()
-                    ctx.arc(cx, cy, rNut, 0, Math.PI * 2)
-                    ctx.stroke()
-
-                    // Center 3.5mm jack bore
-                    ctx.fillStyle = pFg
-                    ctx.beginPath()
-                    ctx.arc(cx, cy, rHole, 0, Math.PI * 2)
-                    ctx.fill()
-
-                    ctx.restore()
+                // Center 3.5mm jack bore
+                ShapePath {
+                    fillColor: theme.foreground
+                    strokeColor: "transparent"
+                    strokeWidth: 0
+                    PathAngleArc {
+                        centerX: jackShape.cx
+                        centerY: jackShape.cy
+                        radiusX: jackShape.rHole
+                        radiusY: jackShape.rHole
+                        startAngle: 0
+                        sweepAngle: 360
+                    }
                 }
             }
 
@@ -179,23 +157,21 @@ Item {
                         const dy = mouse.y - pressY
                         if (dx * dx + dy * dy >= 16) {
                             didDrag = true
-                            root.dragStarted(root.moduleId, root.portId, root.isOutput, shiftDown, ctrlDown, jackMouse, mouse.x, mouse.y)
+                            root.dragStarted(root.moduleId, root.portId, root.isOutput,
+                                             shiftDown, ctrlDown, jackMouse, mouse.x, mouse.y)
                         }
                     }
-                    if (didDrag) {
+                    if (didDrag)
                         root.dragMoved(jackMouse, mouse.x, mouse.y)
-                    }
                 }
 
                 onReleased: function(mouse) {
-                    if (mouse.button !== Qt.LeftButton || !leftPressed)
+                    if (!leftPressed)
                         return
                     leftPressed = false
                     if (didDrag) {
                         didDrag = false
                         root.dragEnded(jackMouse, mouse.x, mouse.y)
-                    } else if (shiftDown) {
-                        root.disconnectRequested(root.moduleId, root.portId, root.isOutput)
                     } else {
                         root.clickedJack(root.moduleId, root.portId, root.isOutput)
                     }
@@ -203,24 +179,25 @@ Item {
                 }
 
                 onCanceled: {
-                    if (didDrag)
-                        root.dragEnded(jackMouse, pressX, pressY)
+                    if (didDrag) {
+                        didDrag = false
+                        root.dragEnded(jackMouse, -10000, -10000)
+                    }
                     leftPressed = false
-                    didDrag = false
                 }
             }
         }
 
         Label {
-            width: root.implicitWidth + 2
-            anchors.horizontalCenter: parent.horizontalCenter
+            width: root.implicitWidth
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
             text: root.label.toUpperCase()
-            font.family: "monospace"
+            font.family: "sans-serif"
             font.pixelSize: 7
-            font.weight: Font.Black
-            color: jackMouse.containsMouse ? theme.accent : theme.foreground
+            font.weight: Font.DemiBold
+            font.letterSpacing: 0.2
+            color: Qt.alpha(theme.foreground, 0.85)
         }
     }
 }

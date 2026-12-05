@@ -1,9 +1,9 @@
 import QtQuick
+import QtQuick.Shapes
 
-Canvas {
-    id: canvas
-    antialiasing: true
-    smooth: true
+// Analytical GPU-rendered Eurorack patch cables (resolution-independent at any rackScale/DPI)
+Item {
+    id: overlay
 
     property var cables: []
     property var jackItems: ({})
@@ -26,25 +26,21 @@ Canvas {
     property color c4: theme.colors.yellow || "#fdcb6e"
     property color c5: theme.colors.blue || "#6c5ce7"
 
-    onCablesChanged: requestPaint()
-    onLayoutRevisionChanged: requestPaint()
-    onModuleDragActiveChanged: requestPaint()
-    onDimmedChanged: requestPaint()
-    onPendingKeyChanged: requestPaint()
-    onDetachedCableIdChanged: requestPaint()
-    onPointerXChanged: if (pendingKey !== "") requestPaint()
-    onPointerYChanged: if (pendingKey !== "") requestPaint()
-    onC0Changed: requestPaint()
-    onC1Changed: requestPaint()
-    onWidthChanged: requestPaint()
-    onHeightChanged: requestPaint()
+    // No-op compatibility method for callers expecting Canvas.requestPaint()
+    function requestPaint() {
+        layoutRevision += 1
+    }
+
+    onWidthChanged: layoutRevision += 1
+    onHeightChanged: layoutRevision += 1
 
     function cableColor(idx) {
         const palette = [c0, c1, c2, c3, c4, c5]
         return palette[idx % palette.length]
     }
 
-    function jackCenter(key) {
+    function jackCenter(key, rev) {
+        void rev
         let item = null
         if (moduleDragActive && ghostJackItems && ghostJackItems[key])
             item = ghostJackItems[key]
@@ -52,74 +48,164 @@ Canvas {
             item = jackItems[key]
         if (!item)
             return null
-        return item.mapToItem(canvas, item.width * 0.5, item.height * 0.5)
+        return item.mapToItem(overlay, item.width * 0.5, item.height * 0.5)
     }
 
-    function drawCatenary(ctx, x1, y1, x2, y2, color, isPreview) {
-        const sag = Math.min(96.0, Math.abs(x2 - x1) * 0.28 + 28.0)
-        const cp1y = y1 + sag
-        const cp2y = y2 + sag
+    Repeater {
+        model: overlay.cables
 
-        ctx.save()
-        ctx.lineCap = "round"
+        delegate: Shape {
+            id: cableShape
+            required property var modelData
+            anchors.fill: parent
+            preferredRendererType: Shape.CurveRenderer
+            antialiasing: true
+            opacity: overlay.dimmed ? 0.32 : 1.0
 
-        if (!isPreview) {
-            // Subtle drop shadow for hardware depth
-            ctx.beginPath()
-            ctx.moveTo(x1, y1 + 2)
-            ctx.bezierCurveTo(x1, cp1y + 3, x2, cp2y + 3, x2, y2 + 2)
-            ctx.strokeStyle = "rgba(0, 0, 0, 0.28)"
-            ctx.lineWidth = 5.5
-            ctx.stroke()
+            readonly property bool isDetached: overlay.detachedCableId !== "" && modelData.id === overlay.detachedCableId
+            readonly property var p1: overlay.jackCenter("out:" + modelData.fromModule + "." + modelData.fromPort, overlay.layoutRevision)
+            readonly property var p2: overlay.jackCenter("in:" + modelData.toModule + "." + modelData.toPort, overlay.layoutRevision)
+            readonly property bool valid: !isDetached && p1 !== null && p2 !== null
+            readonly property real x1: valid ? p1.x : 0
+            readonly property real y1: valid ? p1.y : 0
+            readonly property real x2: valid ? p2.x : 0
+            readonly property real y2: valid ? p2.y : 0
+            readonly property real sag: Math.min(96.0, Math.abs(x2 - x1) * 0.28 + 28.0)
+            readonly property color col: overlay.cableColor(modelData.colorIndex)
+            visible: valid
+
+            // Soft drop shadow
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: Qt.rgba(0, 0, 0, 0.30)
+                strokeWidth: 5.4
+                capStyle: ShapePath.RoundCap
+                startX: cableShape.x1
+                startY: cableShape.y1 + 2.2
+                PathCubic {
+                    control1X: cableShape.x1
+                    control1Y: cableShape.y1 + cableShape.sag + 3.2
+                    control2X: cableShape.x2
+                    control2Y: cableShape.y2 + cableShape.sag + 3.2
+                    x: cableShape.x2
+                    y: cableShape.y2 + 2.2
+                }
+            }
+
+            // Main silicone patch cable body
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: cableShape.col
+                strokeWidth: 3.8
+                capStyle: ShapePath.RoundCap
+                startX: cableShape.x1
+                startY: cableShape.y1
+                PathCubic {
+                    control1X: cableShape.x1
+                    control1Y: cableShape.y1 + cableShape.sag
+                    control2X: cableShape.x2
+                    control2Y: cableShape.y2 + cableShape.sag
+                    x: cableShape.x2
+                    y: cableShape.y2
+                }
+            }
+
+            // Subtle specular jacket highlight
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: Qt.rgba(1, 1, 1, 0.22)
+                strokeWidth: 1.0
+                capStyle: ShapePath.RoundCap
+                startX: cableShape.x1
+                startY: cableShape.y1 - 0.8
+                PathCubic {
+                    control1X: cableShape.x1
+                    control1Y: cableShape.y1 + cableShape.sag - 0.9
+                    control2X: cableShape.x2
+                    control2Y: cableShape.y2 + cableShape.sag - 0.9
+                    x: cableShape.x2
+                    y: cableShape.y2 - 0.8
+                }
+            }
+
+            // Output plug collar
+            ShapePath {
+                fillColor: cableShape.col
+                strokeColor: Qt.rgba(0, 0, 0, 0.45)
+                strokeWidth: 0.9
+                PathAngleArc {
+                    centerX: cableShape.x1
+                    centerY: cableShape.y1
+                    radiusX: 4.0
+                    radiusY: 4.0
+                    startAngle: 0
+                    sweepAngle: 360
+                }
+            }
+
+            // Input plug collar
+            ShapePath {
+                fillColor: cableShape.col
+                strokeColor: Qt.rgba(0, 0, 0, 0.45)
+                strokeWidth: 0.9
+                PathAngleArc {
+                    centerX: cableShape.x2
+                    centerY: cableShape.y2
+                    radiusX: 4.0
+                    radiusY: 4.0
+                    startAngle: 0
+                    sweepAngle: 360
+                }
+            }
         }
-
-        ctx.beginPath()
-        ctx.moveTo(x1, y1)
-        ctx.bezierCurveTo(x1, cp1y, x2, cp2y, x2, y2)
-        if (isPreview)
-            ctx.setLineDash([7, 4])
-        ctx.strokeStyle = color
-        ctx.lineWidth = isPreview ? 3.2 : 4.2
-        ctx.stroke()
-        ctx.setLineDash([])
-
-        // Subtle plug collars at jack ends
-        ctx.fillStyle = color
-        ctx.beginPath()
-        ctx.arc(x1, y1, 3.8, 0, Math.PI * 2)
-        ctx.fill()
-        if (!isPreview) {
-            ctx.beginPath()
-            ctx.arc(x2, y2, 3.8, 0, Math.PI * 2)
-            ctx.fill()
-        }
-        ctx.restore()
     }
 
-    onPaint: {
-        const ctx = getContext("2d")
-        ctx.clearRect(0, 0, width, height)
+    // Active drag / click-to-patch dashed preview cable
+    Shape {
+        id: previewCable
+        anchors.fill: parent
+        preferredRendererType: Shape.CurveRenderer
+        antialiasing: true
+        readonly property var startPt: overlay.pendingKey !== "" ? overlay.jackCenter(overlay.pendingKey, overlay.layoutRevision) : null
+        readonly property bool active: overlay.pendingKey !== "" && overlay.pointerActive && startPt !== null
+        readonly property real x1: active ? startPt.x : 0
+        readonly property real y1: active ? startPt.y : 0
+        readonly property real x2: active ? overlay.pointerX : 0
+        readonly property real y2: active ? overlay.pointerY : 0
+        readonly property real sag: Math.min(96.0, Math.abs(x2 - x1) * 0.28 + 28.0)
+        readonly property color col: overlay.detachedCableId !== "" ? overlay.cableColor(overlay.detachedColorIndex) : theme.accent
+        visible: active
 
-        const baseAlpha = (dimmed || pendingKey !== "") ? 0.22 : 0.92
-        ctx.save()
-        ctx.globalAlpha = baseAlpha
-        for (let i = 0; i < cables.length; ++i) {
-            const cable = cables[i]
-            if (detachedCableId !== "" && cable.id === detachedCableId)
-                continue
-            const fromPt = jackCenter("out:" + cable.fromModule + "." + cable.fromPort)
-            const toPt = jackCenter("in:" + cable.toModule + "." + cable.toPort)
-            if (!fromPt || !toPt)
-                continue
-            drawCatenary(ctx, fromPt.x, fromPt.y, toPt.x, toPt.y, cableColor(cable.colorIndex), false)
+        ShapePath {
+            fillColor: "transparent"
+            strokeColor: previewCable.col
+            strokeWidth: 3.2
+            strokeStyle: ShapePath.DashLine
+            dashPattern: [6, 4]
+            capStyle: ShapePath.RoundCap
+            startX: previewCable.x1
+            startY: previewCable.y1
+            PathCubic {
+                control1X: previewCable.x1
+                control1Y: previewCable.y1 + previewCable.sag
+                control2X: previewCable.x2
+                control2Y: previewCable.y2 + previewCable.sag
+                x: previewCable.x2
+                y: previewCable.y2
+            }
         }
-        ctx.restore()
 
-        if (pendingKey !== "" && pointerActive) {
-            const startPt = jackCenter(pendingKey)
-            if (startPt) {
-                const previewCol = detachedCableId !== "" ? cableColor(detachedColorIndex) : c0
-                drawCatenary(ctx, startPt.x, startPt.y, pointerX, pointerY, previewCol, true)
+        ShapePath {
+            fillColor: previewCable.col
+            strokeColor: Qt.rgba(0, 0, 0, 0.4)
+            strokeWidth: 0.9
+            PathAngleArc {
+                centerX: previewCable.x1
+                centerY: previewCable.y1
+                radiusX: 4.0
+                radiusY: 4.0
+                startAngle: 0
+                sweepAngle: 360
             }
         }
     }

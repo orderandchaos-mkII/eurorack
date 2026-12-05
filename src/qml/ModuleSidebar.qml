@@ -209,9 +209,9 @@ Rectangle {
                         Label {
                             Layout.fillWidth: true
                             text: modelData.kind === "module" ? modelData.data.name : ""
-                            font.family: "monospace"
+                            font.family: "sans-serif"
                             font.pixelSize: 11
-                            font.weight: Font.Bold
+                            font.weight: Font.DemiBold
                             color: sideMouse.containsMouse ? theme.accentForeground : theme.foreground
                             elide: Text.ElideRight
                         }
@@ -220,8 +220,8 @@ Rectangle {
                             text: modelData.kind === "module" ? (modelData.data.hp + "HP") : ""
                             font.family: "monospace"
                             font.pixelSize: 9
-                            font.weight: Font.Bold
-                            color: sideMouse.containsMouse ? theme.accentForeground : Qt.alpha(theme.foreground, 0.65)
+                            font.weight: Font.Medium
+                            color: sideMouse.containsMouse ? theme.accentForeground : Qt.alpha(theme.foreground, 0.6)
                         }
                     }
 

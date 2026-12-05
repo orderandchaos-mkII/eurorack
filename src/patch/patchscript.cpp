@@ -94,13 +94,30 @@ bool mapSpacerStyleString(const QString &styleStr, double *outVal) {
         *outVal = 0.0;
         return true;
     }
-    if (s == QStringLiteral("grid") || s == QStringLiteral("blueprint") || s == QStringLiteral("dots")) {
+    if (s == QStringLiteral("orbit")) {
         *outVal = 1.0;
         return true;
     }
-    if (s == QStringLiteral("flat") || s == QStringLiteral("plain") || s == QStringLiteral("solid")
-        || !s.isEmpty()) {
+    if (s == QStringLiteral("weave") || s == QStringLiteral("grid") || s == QStringLiteral("blueprint")
+        || s == QStringLiteral("dots")) {
         *outVal = 2.0;
+        return true;
+    }
+    if (s == QStringLiteral("dunes") || s == QStringLiteral("flat") || s == QStringLiteral("plain")
+        || s == QStringLiteral("solid")) {
+        *outVal = 3.0;
+        return true;
+    }
+    if (s == QStringLiteral("prism")) {
+        *outVal = 4.0;
+        return true;
+    }
+    if (s == QStringLiteral("pulse")) {
+        *outVal = 5.0;
+        return true;
+    }
+    if (!s.isEmpty()) {
+        *outVal = 0.0;
         return true;
     }
     return false;

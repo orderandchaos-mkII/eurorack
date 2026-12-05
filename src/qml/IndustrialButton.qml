@@ -20,10 +20,10 @@ Rectangle {
             return ibtnMouse.containsMouse ? Qt.darker(theme.accent, 1.08) : theme.accent
         return ibtnMouse.containsMouse ? Qt.alpha(theme.foreground, 0.1) : theme.background
     }
-    border.width: 1.5
+    border.width: 1
     border.color: (ibtn.primary || ibtn.active)
         ? theme.accent
-        : (ibtn.danger ? (theme.colors.red || "#c44") : Qt.alpha(theme.foreground, ibtnMouse.containsMouse ? 0.9 : 0.55))
+        : (ibtn.danger ? (theme.colors.red || "#c44") : Qt.alpha(theme.foreground, ibtnMouse.containsMouse ? 0.85 : 0.45))
 
     Behavior on color { ColorAnimation { duration: 80 } }
 
@@ -31,10 +31,10 @@ Rectangle {
         id: ibtnLabel
         anchors.centerIn: parent
         text: ibtn.text.toUpperCase()
-        font.family: "monospace"
+        font.family: "sans-serif"
         font.pixelSize: 10
-        font.weight: Font.Bold
-        font.letterSpacing: 0.4
+        font.weight: Font.DemiBold
+        font.letterSpacing: 0.55
         color: (ibtn.primary || ibtn.active)
             ? theme.accentForeground
             : (ibtn.danger ? "white" : theme.foreground)

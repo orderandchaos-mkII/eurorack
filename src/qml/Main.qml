@@ -23,13 +23,27 @@ ApplicationWindow {
     readonly property bool typing: modalOpen || patchNameInput.activeFocus || codeEditor.activeFocus || sidebar.searchFocused
 
     // Authentic 3U Eurorack proportions (1 HP = 20px, 3U height = 380px -> 19:1 ratio)
-    // Scaled proportionally to fit full 84HP rack width on any laptop screen; scrolls on tiny windows.
+    // Edge-to-edge full-width 84HP rack scaling; touching stacked rows; modules sit OVER the rack rails.
     readonly property int hpUnit: 20
     readonly property int rackMaxHp: 84
     readonly property int panelHeight: 380
-    readonly property int rackRowHeight: panelHeight + 12
-    readonly property int rackRowWidth: rackMaxHp * hpUnit + 10
-    readonly property real rackScale: Math.max(0.58, Math.min(1.08, Math.max(100, rackFlick.width - 8) / rackRowWidth))
+    readonly property int rackRowHeight: panelHeight
+    readonly property int rackRowWidth: rackMaxHp * hpUnit
+    readonly property real rackScale: Math.max(0.58, Math.max(100, rackFlick.width) / rackRowWidth)
+
+    Timer {
+        id: jackSyncTimer
+        interval: 120
+        repeat: false
+        running: true
+        onTriggered: win.jackLayoutRevision += 1
+    }
+
+    Connections {
+        target: backend
+        function onRackChanged() { jackSyncTimer.restart() }
+    }
+    onRackScaleChanged: jackSyncTimer.restart()
 
     property bool codeDrawerOpen: false
     property bool debugDrawerOpen: false
@@ -170,7 +184,7 @@ ApplicationWindow {
     }
 
     function computeGhostDropSlot(stageX, stageY) {
-        const rawRow = Math.floor(stageY / (rackRowHeight + 14)) + 1
+        const rawRow = Math.floor(stageY / rackRowHeight) + 1
         const candidateRow = Math.max(1, Math.min(backend.rowCount, rawRow))
         const modHp = draggedModuleData ? draggedModuleData.hp : 0
         let targetRow = dragGhostRow
@@ -178,7 +192,7 @@ ApplicationWindow {
             targetRow = candidateRow
 
         const list = modulesInRow(targetRow)
-        let x = 2
+        let x = 0
         let slot = 0
         for (let i = 0; i < list.length; ++i) {
             const m = list[i]
@@ -469,7 +483,8 @@ ApplicationWindow {
     }
 
     function registerJackItem(key, item) {
-        jackItems[key] = item
+        if (key !== "__layout__")
+            jackItems[key] = item
         jackLayoutRevision += 1
     }
 
@@ -908,7 +923,7 @@ ApplicationWindow {
                     Flickable {
                         id: rackFlick
                         anchors.fill: parent
-                        anchors.margins: 12
+                        anchors.margins: 0
                         clip: true
                         contentWidth: Math.max(width, rackScaledHost.width)
                         contentHeight: Math.max(height, rackScaledHost.height)
@@ -924,8 +939,8 @@ ApplicationWindow {
 
                             Item {
                                 id: rackStage
-                                width: Math.max(win.rackRowWidth + 4, rackRowsColumn.implicitWidth + 4)
-                                height: Math.max(Math.ceil(rackFlick.height / win.rackScale), rackRowsColumn.implicitHeight + 36)
+                                width: Math.max(win.rackRowWidth, rackRowsColumn.implicitWidth)
+                                height: Math.max(Math.ceil(rackFlick.height / win.rackScale), rackRowsColumn.implicitHeight)
                                 scale: win.rackScale
                                 transformOrigin: Item.TopLeft
 
@@ -945,7 +960,7 @@ ApplicationWindow {
                                     id: rackRowsColumn
                                     anchors.top: parent.top
                                     anchors.left: parent.left
-                                    spacing: 14
+                                    spacing: 0
                                     // Keep hardware skiff rows left-to-right across all languages.
                                     LayoutMirroring.enabled: false
                                     LayoutMirroring.childrenInherit: true
@@ -959,14 +974,15 @@ ApplicationWindow {
                                             readonly property int rowNumber: index + 1
                                             readonly property var rowModules: win.modulesInRow(rowNumber)
 
-                                            width: Math.max(win.rackRowWidth, rowPanels.width + 10)
+                                            width: Math.max(win.rackRowWidth, rowPanels.width)
                                             height: win.rackRowHeight
-                                            radius: Math.min(3, theme.radius)
+                                            onYChanged: win.jackLayoutRevision += 1
+                                            onHeightChanged: win.jackLayoutRevision += 1
+                                            radius: 0
                                             color: theme.light
-                                                ? Qt.darker(theme.background, 1.05)
-                                                : Qt.darker(theme.background, 1.18)
-                                            border.width: 2
-                                            border.color: Qt.alpha(theme.foreground, 0.7)
+                                                ? Qt.darker(theme.background, 1.07)
+                                                : Qt.darker(theme.background, 1.24)
+                                            border.width: 0
 
                                             // Clicking empty space in a row deselects modules and targets this row for Ctrl+V paste
                                             MouseArea {
@@ -979,57 +995,86 @@ ApplicationWindow {
                                                 }
                                             }
 
-                                            // Top 6px anodized rack rail
+                                            // Thick top anodized Eurorack mounting rail (sits BEHIND modules; exposed in empty slots)
                                             Rectangle {
                                                 anchors.top: parent.top
                                                 anchors.left: parent.left
                                                 anchors.right: parent.right
-                                                height: 6
-                                                color: Qt.alpha(theme.foreground, 0.82)
+                                                height: 16
+                                                z: 0
+                                                color: Qt.alpha(theme.foreground, 0.78)
+                                                Rectangle {
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    height: 4
+                                                    color: Qt.alpha(theme.background, 0.42)
+                                                }
                                                 Rectangle {
                                                     anchors.left: parent.left
                                                     anchors.right: parent.right
                                                     anchors.bottom: parent.bottom
                                                     height: 1
-                                                    color: Qt.alpha(theme.background, 0.3)
+                                                    color: Qt.alpha(theme.background, 0.55)
                                                 }
                                             }
 
-                                            // Bottom 6px anodized rack rail
+                                            // Thick bottom anodized Eurorack mounting rail (sits BEHIND modules; exposed in empty slots)
                                             Rectangle {
                                                 anchors.bottom: parent.bottom
                                                 anchors.left: parent.left
                                                 anchors.right: parent.right
-                                                height: 6
-                                                color: Qt.alpha(theme.foreground, 0.82)
+                                                height: 16
+                                                z: 0
+                                                color: Qt.alpha(theme.foreground, 0.78)
+                                                Rectangle {
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    height: 4
+                                                    color: Qt.alpha(theme.background, 0.42)
+                                                }
                                                 Rectangle {
                                                     anchors.left: parent.left
                                                     anchors.right: parent.right
                                                     anchors.top: parent.top
                                                     height: 1
-                                                    color: Qt.alpha(theme.background, 0.3)
+                                                    color: Qt.alpha(theme.background, 0.55)
                                                 }
+                                            }
+
+                                            // Crisp seam separating touching stacked 3U rows
+                                            Rectangle {
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.bottom: parent.bottom
+                                                height: 1
+                                                z: 4
+                                                color: Qt.alpha(theme.background, 0.75)
                                             }
 
                                             // Subtle HP capacity readout on right edge of empty skiff space
                                             Label {
                                                 anchors.right: parent.right
-                                                anchors.rightMargin: 10
+                                                anchors.rightMargin: 12
                                                 anchors.bottom: parent.bottom
-                                                anchors.bottomMargin: 10
+                                                anchors.bottomMargin: 22
+                                                z: 1
                                                 visible: rowPanels.width < parent.width - 72
                                                 font.family: "monospace"
                                                 font.pixelSize: 10
                                                 font.bold: true
-                                                color: Qt.alpha(theme.foreground, 0.35)
+                                                color: Qt.alpha(theme.foreground, 0.38)
                                                 text: backend.rowUsedHp(rackRowFrame.rowNumber) + " / " + win.rackMaxHp + " HP"
                                             }
 
                                             Item {
                                                 id: rowPanels
                                                 anchors.left: parent.left
-                                                anchors.leftMargin: 2
-                                                anchors.verticalCenter: parent.verticalCenter
+                                                anchors.leftMargin: 0
+                                                anchors.top: parent.top
+                                                anchors.bottom: parent.bottom
+                                                z: 2
                                                 width: win.rowDisplayWidth(rackRowFrame.rowNumber)
                                                 height: win.panelHeight
 
@@ -1127,29 +1172,6 @@ ApplicationWindow {
                                                 opacity: 0.65
                                                 text: qsTr("Row %1 — click a module in the sidebar or press A to quick-add").arg(rackRowFrame.rowNumber)
                                             }
-                                        }
-                                    }
-
-                                    // Concise hardware hints below the racks
-                                    Column {
-                                        objectName: "cableHintsBlock"
-                                        spacing: 3
-                                        topPadding: 4
-                                        leftPadding: 2
-
-                                        Label {
-                                            font.family: "monospace"
-                                            font.pixelSize: 11
-                                            color: theme.colors.muted || theme.foreground
-                                            opacity: 0.72
-                                            text: qsTr("Drag panels to reorder · Drag jacks to patch (Shift: stack · Ctrl: cycle · Right-click: unplug) · Click outside to deselect")
-                                        }
-                                        Label {
-                                            font.family: "monospace"
-                                            font.pixelSize: 11
-                                            color: theme.colors.muted || theme.foreground
-                                            opacity: 0.72
-                                            text: qsTr("Shift-click / Ctrl-click multi-select · Ctrl+C / V copy & paste · C dim cables · Ctrl+` Patch Code · A quick-add · ? shortcuts")
                                         }
                                     }
                                 }

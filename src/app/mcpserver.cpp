@@ -776,8 +776,11 @@ QJsonObject McpServer::toolEditSpacer(const QJsonObject &args, bool *isError) {
     if (styleVal.isString()) {
         const QString s = styleVal.toString().trimmed().toLower();
         if (s == QStringLiteral("contour")) style = 0;
-        else if (s == QStringLiteral("grid")) style = 1;
-        else if (s == QStringLiteral("flat")) style = 2;
+        else if (s == QStringLiteral("orbit")) style = 1;
+        else if (s == QStringLiteral("weave") || s == QStringLiteral("grid")) style = 2;
+        else if (s == QStringLiteral("dunes") || s == QStringLiteral("flat")) style = 3;
+        else if (s == QStringLiteral("prism")) style = 4;
+        else if (s == QStringLiteral("pulse")) style = 5;
     } else if (styleVal.isDouble()) {
         style = styleVal.toInt(-1);
     }

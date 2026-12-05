@@ -33,6 +33,10 @@ int main(int argc, char *argv[]) {
     surfaceFormat.setSamples(4);
     QSurfaceFormat::setDefaultFormat(surfaceFormat);
 
+    // Analytical GPU curve text rendering keeps scaled faceplate silkscreen
+    // and UI fonts razor-sharp at every window size, rackScale, and HiDPI factor.
+    QQuickWindow::setTextRenderType(QQuickWindow::CurveTextRendering);
+
     QGuiApplication app(argc, argv);
     app.setApplicationName("eurorack");
     app.setApplicationVersion("0.1.0");

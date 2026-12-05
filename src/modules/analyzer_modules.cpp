@@ -1149,15 +1149,17 @@ void appendAnalyzerModules(QList<ModuleDefinition> &out) {
         out.append(def);
     }
 
-    // Spacer
+    // Spacer (decorative Eurorack blind panel with 6 eurorack-js generative prints)
     {
         UiContract ui;
         ui.knobs = {
             makeKnob(QStringLiteral("hp"), QStringLiteral("HP"), 1.0, 84.0, 4.0, 1.0, true),
         };
         ui.switches = {
-            makeSwitch(QStringLiteral("style"), QStringLiteral("Style"), 0.0, {0.0, 1.0, 2.0},
-                       {QStringLiteral("Cntr"), QStringLiteral("Grid"), QStringLiteral("Flat")}),
+            makeSwitch(QStringLiteral("style"), QStringLiteral("Style"), 0.0,
+                       {0.0, 1.0, 2.0, 3.0, 4.0, 5.0},
+                       {QStringLiteral("Contour"), QStringLiteral("Orbit"), QStringLiteral("Weave"),
+                        QStringLiteral("Dunes"), QStringLiteral("Prism"), QStringLiteral("Pulse")}),
         };
 
         ModuleDefinition def;

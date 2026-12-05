@@ -1993,8 +1993,13 @@ bool Backend::parsePatchStateObject(const QJsonObject &rootObj, eurorack::RackTo
             }
             if (p.type == QStringLiteral("spacer") && pit.key() == QStringLiteral("style") && pit.value().isString()) {
                 const QString s = pit.value().toString().trimmed().toLower();
-                p.params.insert(pit.key(), s == QStringLiteral("contour") ? 0.0
-                                            : (s == QStringLiteral("grid") ? 1.0 : 2.0));
+                double styleIdx = 0.0;
+                if (s == QStringLiteral("orbit")) styleIdx = 1.0;
+                else if (s == QStringLiteral("weave") || s == QStringLiteral("grid")) styleIdx = 2.0;
+                else if (s == QStringLiteral("dunes") || s == QStringLiteral("flat")) styleIdx = 3.0;
+                else if (s == QStringLiteral("prism")) styleIdx = 4.0;
+                else if (s == QStringLiteral("pulse")) styleIdx = 5.0;
+                p.params.insert(pit.key(), styleIdx);
                 continue;
             }
             if (!pit.value().isDouble())
@@ -2243,7 +2248,7 @@ QVariantMap Backend::editSpacer(const QString &action, const QString &moduleId,
             return res;
         }
         setModuleParam(created, QStringLiteral("hp"), static_cast<double>(desiredHp), true);
-        if (style >= 0 && style <= 2)
+        if (style >= 0 && style <= 5)
             setModuleParam(created, QStringLiteral("style"), static_cast<double>(style), true);
         res.insert(QStringLiteral("action"), action);
         res.insert(QStringLiteral("moduleId"), created);
@@ -2275,7 +2280,7 @@ QVariantMap Backend::editSpacer(const QString &action, const QString &moduleId,
         setModuleParam(moduleId, QStringLiteral("hp"), static_cast<double>(desiredHp), true);
         res.insert(QStringLiteral("hp"), desiredHp);
     }
-    if (style >= 0 && style <= 2) {
+    if (style >= 0 && style <= 5) {
         setModuleParam(moduleId, QStringLiteral("style"), static_cast<double>(style), true);
         res.insert(QStringLiteral("style"), style);
     }

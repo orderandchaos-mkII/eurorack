@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
+import QtQuick.Shapes
 
 Rectangle {
     id: panel
@@ -254,13 +255,13 @@ Rectangle {
         }
     }
 
-    // Crisp hairline panel seams (flush side-by-side in a hardware Eurorack skiff)
+    // Subtle hardware hairline panel seams (flush side-by-side in a Eurorack skiff)
     Rectangle {
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: 1
-        color: Qt.alpha(theme.foreground, 0.55)
+        color: Qt.alpha(theme.background, 0.78)
         z: 10
     }
     Rectangle {
@@ -268,7 +269,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: 1
-        color: Qt.alpha(theme.foreground, 0.18)
+        color: Qt.alpha(theme.foreground, 0.14)
         z: 10
     }
 
@@ -290,29 +291,37 @@ Rectangle {
         }
 
         // Subtle left & right Eurorack mounting screws on wider faceplates (>= 4HP)
-        Rectangle {
+        Shape {
             visible: panel.effectiveHp >= 4
-            width: 5
-            height: 5
-            radius: 2.5
+            width: 6
+            height: 6
             anchors.left: parent.left
             anchors.leftMargin: 4
             anchors.verticalCenter: parent.verticalCenter
-            color: "transparent"
-            border.width: 1
-            border.color: Qt.alpha(theme.foreground, 0.35)
+            preferredRendererType: Shape.CurveRenderer
+            antialiasing: true
+            ShapePath {
+                fillColor: Qt.alpha(theme.background, 0.35)
+                strokeColor: Qt.alpha(theme.foreground, 0.38)
+                strokeWidth: 0.9
+                PathAngleArc { centerX: 3; centerY: 3; radiusX: 2.2; radiusY: 2.2; startAngle: 0; sweepAngle: 360 }
+            }
         }
-        Rectangle {
+        Shape {
             visible: panel.effectiveHp >= 4 && !closeBadge.visible
-            width: 5
-            height: 5
-            radius: 2.5
+            width: 6
+            height: 6
             anchors.right: parent.right
             anchors.rightMargin: 4
             anchors.verticalCenter: parent.verticalCenter
-            color: "transparent"
-            border.width: 1
-            border.color: Qt.alpha(theme.foreground, 0.35)
+            preferredRendererType: Shape.CurveRenderer
+            antialiasing: true
+            ShapePath {
+                fillColor: Qt.alpha(theme.background, 0.35)
+                strokeColor: Qt.alpha(theme.foreground, 0.38)
+                strokeWidth: 0.9
+                PathAngleArc { centerX: 3; centerY: 3; radiusX: 2.2; radiusY: 2.2; startAngle: 0; sweepAngle: 360 }
+            }
         }
 
         Label {
@@ -322,11 +331,12 @@ Rectangle {
             width: Math.max(16, parent.width - (panel.effectiveHp >= 4 ? 24 : (closeBadge.visible ? 16 : 6)))
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
+            visible: !(panel.moduleData.type === "spacer" && panel.effectiveHp < 4)
             text: panel.moduleData.name.toUpperCase()
-            font.family: "monospace"
+            font.family: "sans-serif"
             font.pixelSize: panel.effectiveHp <= 2 ? 8 : 9
-            font.weight: Font.Black
-            font.letterSpacing: panel.effectiveHp <= 2 ? 0.2 : 0.8
+            font.weight: Font.Bold
+            font.letterSpacing: panel.effectiveHp <= 2 ? 0.3 : 0.85
             color: theme.foreground
         }
 
@@ -360,6 +370,44 @@ Rectangle {
         }
     }
 
+    // Bottom Eurorack rail mounting screws on wider faceplates (>= 4HP)
+    Shape {
+        visible: panel.effectiveHp >= 4
+        width: 6
+        height: 6
+        anchors.left: parent.left
+        anchors.leftMargin: 4
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 4
+        z: 12
+        preferredRendererType: Shape.CurveRenderer
+        antialiasing: true
+        ShapePath {
+            fillColor: Qt.alpha(theme.background, 0.35)
+            strokeColor: Qt.alpha(theme.foreground, 0.35)
+            strokeWidth: 0.9
+            PathAngleArc { centerX: 3; centerY: 3; radiusX: 2.2; radiusY: 2.2; startAngle: 0; sweepAngle: 360 }
+        }
+    }
+    Shape {
+        visible: panel.effectiveHp >= 4
+        width: 6
+        height: 6
+        anchors.right: parent.right
+        anchors.rightMargin: 4
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 4
+        z: 12
+        preferredRendererType: Shape.CurveRenderer
+        antialiasing: true
+        ShapePath {
+            fillColor: Qt.alpha(theme.background, 0.35)
+            strokeColor: Qt.alpha(theme.foreground, 0.35)
+            strokeWidth: 0.9
+            PathAngleArc { centerX: 3; centerY: 3; radiusX: 2.2; radiusY: 2.2; startAngle: 0; sweepAngle: 360 }
+        }
+    }
+
     // 2px accent selection ring / ghost outline over the whole panel (non-intercepting)
     Rectangle {
         anchors.fill: parent
@@ -369,6 +417,327 @@ Rectangle {
         border.color: theme.accent
     }
 
+    // Authentic eurorack-js decorative blind-panel artwork for Spacer module (all 6 prints, full height)
+    Item {
+        id: spacerPanelBody
+        anchors.top: headerStrip.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.leftMargin: 1
+        anchors.rightMargin: 1
+        visible: panel.moduleData.type === "spacer"
+        z: 1
+
+        readonly property int styleMode: Math.max(0, Math.min(5, Math.round(panel.paramValue("style", 0))))
+        readonly property var styleNames: ["CONTOUR", "ORBIT", "WEAVE", "DUNES", "PRISM", "PULSE"]
+        readonly property string styleName: styleNames[styleMode] || "CONTOUR"
+
+        Canvas {
+            id: spacerArtCanvas
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: spacerLegend.top
+            antialiasing: true
+            smooth: true
+
+            property int pStyle: spacerPanelBody.styleMode
+            property color pBg: panel.panelSurfaceColor()
+            property color pFg: theme.foreground
+            property color pAccent: theme.accent
+            onPStyleChanged: requestPaint()
+            onPBgChanged: requestPaint()
+            onPFgChanged: requestPaint()
+            onPAccentChanged: requestPaint()
+            onWidthChanged: requestPaint()
+            onHeightChanged: requestPaint()
+
+            onPaint: {
+                const ctx = getContext("2d")
+                const w = width
+                const h = height
+                if (w <= 1 || h <= 1) return
+                ctx.save()
+                ctx.clearRect(0, 0, w, h)
+
+                const tau = Math.PI * 2
+                const paper = pBg
+                const ink = Qt.alpha(pFg, 0.72)
+                const muted = Qt.alpha(pFg, 0.28)
+                const rule = Qt.alpha(pFg, 0.42)
+                const gridCol = Qt.alpha(pFg, 0.14)
+                const accent = pAccent
+
+                function drawLine(x1, y1, x2, y2, col, lw) {
+                    ctx.beginPath()
+                    ctx.moveTo(x1, y1)
+                    ctx.lineTo(x2, y2)
+                    ctx.strokeStyle = col
+                    ctx.lineWidth = lw
+                    ctx.stroke()
+                }
+                function drawDisc(x, y, r, col) {
+                    ctx.beginPath()
+                    ctx.arc(x, y, r, 0, tau)
+                    ctx.fillStyle = col
+                    ctx.fill()
+                }
+                function drawPoly(pts, col) {
+                    ctx.beginPath()
+                    ctx.moveTo(pts[0][0], pts[0][1])
+                    for (let i = 1; i < pts.length; ++i)
+                        ctx.lineTo(pts[i][0], pts[i][1])
+                    ctx.closePath()
+                    ctx.fillStyle = col
+                    ctx.fill()
+                }
+
+                if (pStyle === 0) {
+                    // CONTOUR: marching-squares topographic field + datum crosshairs
+                    const step = 6
+                    const cols = Math.ceil(w / step) + 1
+                    const rows = Math.ceil(h / step) + 1
+                    const field = new Array(cols * rows)
+                    for (let r = 0; r < rows; ++r) {
+                        for (let c = 0; c < cols; ++c) {
+                            const x = c * step - w * 0.5 + 38
+                            const y = r * step
+                            field[r * cols + c] = Math.sin(x / 48 + 0.8 * Math.sin(y / 69))
+                                + 0.83 * Math.cos(y / 40 + 0.7 * Math.cos(x / 51))
+                                + 0.3 * Math.sin((x + y) / 29)
+                        }
+                    }
+                    for (let level = -14; level <= 14; ++level) {
+                        const elev = level * 0.14
+                        ctx.beginPath()
+                        for (let r = 0; r < rows - 1; ++r) {
+                            for (let c = 0; c < cols - 1; ++c) {
+                                const i = r * cols + c
+                                const a = field[i], b = field[i + 1], cc = field[i + cols + 1], d = field[i + cols]
+                                const x = c * step, y = r * step
+                                let hits = 0
+                                const vxFn = function(vx, vy) {
+                                    if (hits++ % 2 === 0) ctx.moveTo(vx, vy)
+                                    else ctx.lineTo(vx, vy)
+                                }
+                                if ((a < elev) !== (b < elev)) vxFn(x + step * (elev - a) / (b - a), y)
+                                if ((b < elev) !== (cc < elev)) vxFn(x + step, y + step * (elev - b) / (cc - b))
+                                if ((d < elev) !== (cc < elev)) vxFn(x + step * (elev - d) / (cc - d), y + step)
+                                if ((a < elev) !== (d < elev)) vxFn(x, y + step * (elev - a) / (d - a))
+                            }
+                        }
+                        ctx.strokeStyle = level === 0 ? accent : (level % 4 === 0 ? ink : muted)
+                        ctx.lineWidth = level % 4 === 0 ? 1.45 : 0.85
+                        ctx.stroke()
+                    }
+                    for (let x = (w * 0.5) % 128; x < w; x += 128) {
+                        const y = h * 0.39
+                        drawDisc(x, y, 5.5, paper)
+                        drawLine(x - 3.5, y, x + 3.5, y, accent, 1.8)
+                        drawLine(x, y - 3.5, x, y + 3.5, accent, 1.8)
+                    }
+                } else if (pStyle === 1) {
+                    // ORBIT: starfield + tilted elliptical orbits + accent sun
+                    const stars = Math.min(260, Math.floor((w * h) / 420))
+                    for (let i = 1; i <= stars; ++i) {
+                        const sx = (i * 77.31) % w
+                        const sy = (i * i * 17.27) % h
+                        drawDisc(sx, sy, i % 6 === 0 ? 1.4 : 0.7, i % 6 === 0 ? accent : muted)
+                    }
+                    const pitch = 220
+                    for (let cx = (w * 0.5) % pitch - pitch; cx < w + pitch; cx += pitch) {
+                        const cy = h * 0.49
+                        const track = function(rx, ry, t) {
+                            return [
+                                cx + rx * Math.cos(t) * 0.76 + ry * Math.sin(t) * 0.65,
+                                cy - rx * Math.cos(t) * 0.65 + ry * Math.sin(t) * 0.76
+                            ]
+                        }
+                        for (let i = 0; i < 9; ++i) {
+                            const rx = 34 + i * 17, ry = 9 + i * 6.0
+                            ctx.beginPath()
+                            for (let s = 0; s <= 96; ++s) {
+                                const pt = track(rx, ry, tau * s / 96)
+                                if (s === 0) ctx.moveTo(pt[0], pt[1])
+                                else ctx.lineTo(pt[0], pt[1])
+                            }
+                            ctx.strokeStyle = i % 3 === 0 ? ink : muted
+                            ctx.lineWidth = i % 3 === 0 ? 1.45 : 0.85
+                            ctx.stroke()
+                            if (i === 2 || i === 6) {
+                                const pt = track(rx, ry, i === 2 ? 1.27 : 4.45)
+                                drawDisc(pt[0], pt[1], 5.0, paper)
+                                drawDisc(pt[0], pt[1], 3.2, ink)
+                            }
+                        }
+                        drawDisc(cx, cy, 15.5, paper)
+                        drawDisc(cx, cy, 13, accent)
+                        drawDisc(cx - 4, cy - 5, 2.0, paper)
+                    }
+                } else if (pStyle === 2) {
+                    // WEAVE: interlaced diagonal woven ribbons
+                    const pitch = 52
+                    const ribbon = function(rx, ry, dir, len, col, thread) {
+                        const dx = len * dir
+                        drawLine(rx - dx, ry - len, rx + dx, ry + len, paper, 18)
+                        drawLine(rx - dx, ry - len, rx + dx, ry + len, col, 14)
+                        const offs = [-5, -1.7, 1.7, 5]
+                        for (let k = 0; k < offs.length; ++k)
+                            drawLine(rx - dx + offs[k], ry - len, rx + dx + offs[k], ry + len, thread, 0.8)
+                    }
+                    const iMin = -Math.ceil(h / pitch) - 1
+                    const iMax = Math.ceil((w + h) / pitch)
+                    for (let i = iMin; i <= iMax; ++i) {
+                        ribbon(i * pitch, 0, 1, h, ink, rule)
+                        ribbon(i * pitch, 0, -1, h, accent, paper)
+                    }
+                    for (let r = 0; r <= Math.ceil(h * 2 / pitch); ++r) {
+                        for (let c = r % 2; c <= Math.ceil(w * 2 / pitch); c += 2) {
+                            const over = r % 2 === 0
+                            ribbon(c * pitch * 0.5, r * pitch * 0.5, over ? 1 : -1, 13,
+                                   over ? ink : accent, over ? rule : paper)
+                        }
+                    }
+                } else if (pStyle === 3) {
+                    // DUNES: retro sliced sun over layered desert ridges
+                    const horizon = h * 0.49
+                    const sunX = w < 80 ? w * 0.46 : w * 0.61
+                    const sunY = horizon - 38
+                    drawDisc(sunX, sunY, 31, accent)
+                    for (let y = 4; y < 30; y += 5) {
+                        const hw = Math.sqrt(31 * 31 - y * y)
+                        drawLine(sunX - hw, sunY + y, sunX + hw, sunY + y, paper, y / 14)
+                    }
+                    const ridge = function(x, layer) {
+                        const dx = x - w * 0.5
+                        return horizon + 14 + layer * 28 + 16 * Math.sin(dx / (82 - layer * 6) + layer * 1.6)
+                            + 10 * Math.cos(dx / 43 - layer * 0.8)
+                    }
+                    const cols = [rule, muted, ink, muted]
+                    for (let layer = 0; layer < cols.length; ++layer) {
+                        const skyline = []
+                        for (let x = 0; x < w + 5; x += 4)
+                            skyline.push([x, ridge(x, layer)])
+                        const poly = skyline.slice()
+                        poly.push([w + 5, h], [0, h])
+                        drawPoly(poly, cols[layer])
+                        const bands = layer === 3 ? 7 : 3
+                        for (let b = 1; b <= bands; ++b) {
+                            ctx.beginPath()
+                            for (let k = 0; k < skyline.length; ++k) {
+                                const sx = skyline[k][0], sy = skyline[k][1]
+                                const depth = sy + 3 + b * (4 + layer) + b * 0.9 * Math.sin(sx / 71 + layer)
+                                if (k === 0) ctx.moveTo(sx, depth)
+                                else ctx.lineTo(sx, depth)
+                            }
+                            ctx.strokeStyle = layer === 3 ? ink : paper
+                            ctx.lineWidth = 0.75
+                            ctx.stroke()
+                        }
+                    }
+                } else if (pStyle === 4) {
+                    // PRISM: isometric faceted triangular pyramids
+                    const pitch = 110
+                    for (let r = -1; r * 84 < h; ++r) {
+                        const y = r * 84 + 12
+                        for (let x = (w * 0.5) % pitch - pitch + (r % 2) * 32; x < w; x += pitch) {
+                            const tip = [x + 56, y + 68]
+                            drawPoly([[x - 10, y + 7], [x + 36, y - 12], tip], muted)
+                            drawPoly([[x + 36, y - 12], [x + 86, y + 17], tip], (r % 2 !== 0) ? accent : rule)
+                            drawPoly([[x + 86, y + 17], [x + 98, y + 37], tip], ink)
+                            for (let i = 1; i < 8; ++i) {
+                                const t = i / 8
+                                drawLine(x - 10 + 46 * t, y + 7 - 19 * t, tip[0], tip[1], paper, 0.8)
+                            }
+                        }
+                    }
+                } else {
+                    // PULSE: stacked spectral ridgelines over fine technical grid
+                    for (let x = (w * 0.5) % 24; x < w; x += 24)
+                        drawLine(x, 0, x, h, gridCol, 0.7)
+                    for (let y = 0; y <= h; y += 24)
+                        drawLine(0, y, w, y, gridCol, 0.7)
+                    for (let r = 0; r < 38; ++r) {
+                        const baseline = h * 0.16 + r * h * 0.020
+                        ctx.beginPath()
+                        for (let x = -2; x <= w + 3; x += 2) {
+                            const phase = (x - w * 0.5) / 36
+                            const c1 = 0.5 + 0.5 * Math.cos(phase + r * 0.049)
+                            const env = c1 * c1 * c1
+                            const c2 = 0.5 + 0.5 * Math.cos(phase * 3.3 - r * 0.17)
+                            const peak = 14 + 32 * c2 * c2
+                            const py = baseline - env * peak - 2 * Math.sin(phase * 7 + r / 5)
+                            if (x === -2) ctx.moveTo(x, py)
+                            else ctx.lineTo(x, py)
+                        }
+                        ctx.lineTo(w + 3, h + 4)
+                        ctx.lineTo(-2, h + 4)
+                        ctx.closePath()
+                        ctx.fillStyle = paper
+                        ctx.fill()
+                        ctx.strokeStyle = (r % 11 === 3) ? accent : ink
+                        ctx.lineWidth = (r % 11 === 3) ? 1.8 : 1.15
+                        ctx.stroke()
+                    }
+                }
+                ctx.restore()
+            }
+        }
+
+        // Bottom legend strip: click to cycle print artwork, scroll wheel to adjust HP (1..84)
+        Rectangle {
+            id: spacerLegend
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: 22
+            color: panel.headerSurfaceColor()
+
+            Rectangle {
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                height: 1
+                color: Qt.alpha(theme.foreground, 0.35)
+            }
+
+            Label {
+                anchors.centerIn: parent
+                width: Math.max(12, parent.width - (panel.effectiveHp >= 4 ? 22 : 4))
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
+                text: panel.effectiveHp >= 4
+                    ? (spacerPanelBody.styleName + " · " + panel.effectiveHp + "HP")
+                    : (panel.effectiveHp + "H")
+                font.family: "sans-serif"
+                font.pixelSize: 7
+                font.weight: Font.Bold
+                font.letterSpacing: 0.4
+                color: legendMouse.containsMouse ? theme.accent : Qt.alpha(theme.foreground, 0.82)
+            }
+
+            MouseArea {
+                id: legendMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                preventStealing: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    const nextStyle = (spacerPanelBody.styleMode + 1) % 6
+                    panel.paramEdited(panel.moduleData.id, "style", nextStyle, true)
+                }
+                onWheel: function(wheel) {
+                    const delta = wheel.angleDelta.y > 0 ? 1 : -1
+                    const nextHp = Math.max(1, Math.min(84, panel.effectiveHp + delta))
+                    if (nextHp !== panel.effectiveHp)
+                        panel.paramEdited(panel.moduleData.id, "hp", nextHp, true)
+                    wheel.accepted = true
+                }
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.topMargin: 24
@@ -376,6 +745,7 @@ Rectangle {
         anchors.leftMargin: 3
         anchors.rightMargin: 3
         spacing: 3
+        visible: panel.moduleData.type !== "spacer"
 
         // Centered LED indicator strip (for non-SEQ, non-DB modules)
         Grid {
@@ -384,10 +754,10 @@ Rectangle {
             columns: {
                 const n = panel.moduleData.leds.length
                 if (n <= 1) return 1
-                const maxFit = Math.max(1, Math.floor((panel.innerWidth + 4) / 10))
+                const maxFit = Math.max(1, Math.floor((panel.innerWidth + 3) / 11))
                 return Math.min(n, maxFit)
             }
-            columnSpacing: 4
+            columnSpacing: 3
             rowSpacing: 3
             horizontalItemAlignment: Grid.AlignHCenter
             visible: panel.moduleData.type !== "seq" && panel.moduleData.type !== "db" && panel.moduleData.leds.length > 0
@@ -395,31 +765,35 @@ Rectangle {
             Repeater {
                 model: (panel.moduleData.type === "seq" || panel.moduleData.type === "db") ? [] : panel.moduleData.leds
                 delegate: Item {
+                    id: ledDot
                     required property string modelData
                     readonly property real level: panel.ledLevel(modelData)
                     readonly property bool lit: level > 0.08
                     width: 8
                     height: 8
 
-                    // Subtle halo when lit
-                    Rectangle {
+                    Shape {
                         anchors.centerIn: parent
-                        width: 10
-                        height: 10
-                        radius: 5
-                        visible: parent.lit
-                        color: Qt.alpha(theme.accent, 0.32 * parent.level)
-                    }
-
-                    Rectangle {
-                        anchors.centerIn: parent
-                        width: 6
-                        height: 6
-                        radius: 3
+                        width: 11
+                        height: 11
+                        preferredRendererType: Shape.CurveRenderer
                         antialiasing: true
-                        color: parent.lit ? theme.accent : Qt.alpha(theme.background, 0.9)
-                        border.width: 1
-                        border.color: parent.lit ? theme.accent : Qt.alpha(theme.foreground, 0.75)
+
+                        // Soft diffused LED glow when lit
+                        ShapePath {
+                            fillColor: ledDot.lit ? Qt.alpha(theme.accent, 0.34 * ledDot.level) : "transparent"
+                            strokeColor: "transparent"
+                            strokeWidth: 0
+                            PathAngleArc { centerX: 5.5; centerY: 5.5; radiusX: 5.0; radiusY: 5.0; startAngle: 0; sweepAngle: 360 }
+                        }
+
+                        // LED bezel + glass lens
+                        ShapePath {
+                            fillColor: ledDot.lit ? theme.accent : Qt.darker(theme.background, 1.35)
+                            strokeColor: ledDot.lit ? theme.accent : Qt.alpha(theme.foreground, 0.65)
+                            strokeWidth: 0.95
+                            PathAngleArc { centerX: 5.5; centerY: 5.5; radiusX: 2.7; radiusY: 2.7; startAngle: 0; sweepAngle: 360 }
+                        }
                     }
                 }
             }
@@ -596,37 +970,6 @@ Rectangle {
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        // Contour / Grid / Flat decorative panel art for Spacer module
-        Canvas {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            visible: panel.moduleData.type === "spacer"
-            antialiasing: true
-            property int styleMode: Math.round(panel.paramValue("style", 0))
-            onStyleModeChanged: requestPaint()
-            onWidthChanged: requestPaint()
-            onPaint: {
-                const ctx = getContext("2d")
-                ctx.clearRect(0, 0, width, height)
-                ctx.strokeStyle = Qt.alpha(theme.foreground, 0.22)
-                ctx.lineWidth = 1
-                if (styleMode === 1) {
-                    for (let x = 8; x < width; x += 12) {
-                        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke()
-                    }
-                    for (let y = 8; y < height; y += 12) {
-                        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke()
-                    }
-                } else if (styleMode === 0) {
-                    for (let r = 10; r < Math.max(width, height); r += 14) {
-                        ctx.beginPath()
-                        ctx.arc(width * 0.5, height * 0.5, r, 0, Math.PI * 2)
-                        ctx.stroke()
                     }
                 }
             }
@@ -834,7 +1177,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.alignment: Qt.AlignHCenter
             spacing: panel.compactKnobs ? 2 : 3
-            visible: panel.moduleData.type !== "seq"
+            visible: panel.moduleData.type !== "seq" && panel.moduleData.type !== "spacer"
 
             Grid {
                 Layout.alignment: Qt.AlignHCenter
@@ -845,7 +1188,7 @@ Rectangle {
                 visible: panel.moduleData.knobs.length > 0
 
                 Repeater {
-                    model: panel.moduleData.type === "seq" ? [] : panel.moduleData.knobs
+                    model: (panel.moduleData.type === "seq" || panel.moduleData.type === "spacer") ? [] : panel.moduleData.knobs
                     delegate: RackKnob {
                         required property var modelData
                         required property int index
@@ -879,7 +1222,7 @@ Rectangle {
                 visible: panel.moduleData.switches.length > 0
 
                 Repeater {
-                    model: panel.moduleData.type === "seq" ? [] : panel.moduleData.switches
+                    model: (panel.moduleData.type === "seq" || panel.moduleData.type === "spacer") ? [] : panel.moduleData.switches
                     delegate: Item {
                         id: swRoot
                         required property var modelData
@@ -930,10 +1273,11 @@ Rectangle {
                                 horizontalAlignment: Text.AlignHCenter
                                 elide: Text.ElideRight
                                 text: swRoot.modelData.label.toUpperCase()
-                                font.family: "monospace"
+                                font.family: "sans-serif"
                                 font.pixelSize: 7
-                                font.weight: Font.Black
-                                color: theme.foreground
+                                font.weight: Font.DemiBold
+                                font.letterSpacing: 0.2
+                                color: Qt.alpha(theme.foreground, 0.88)
                             }
                         }
 
@@ -995,9 +1339,9 @@ Rectangle {
                             horizontalAlignment: Text.AlignHCenter
                             elide: Text.ElideRight
                             text: btnRect.displayLabel.toUpperCase()
-                            font.family: "monospace"
+                            font.family: "sans-serif"
                             font.pixelSize: 7
-                            font.weight: Font.Black
+                            font.weight: Font.Bold
                             color: btnRect.activeBtn ? theme.accentForeground : theme.foreground
                         }
 
@@ -1030,12 +1374,15 @@ Rectangle {
             }
         }
 
-        Item { Layout.fillHeight: true }
+        Item { Layout.fillHeight: true; visible: panel.moduleData.type !== "spacer" }
 
         // Patchbay section (clean hairline rules + mathematically fitted OUT / IN socket grids)
         ColumnLayout {
+            id: patchbayCol
             Layout.fillWidth: true
             spacing: 2
+            onYChanged: panel.jackRegistered("__layout__", patchbayCol)
+            onXChanged: panel.jackRegistered("__layout__", patchbayCol)
 
             // OUT section
             ColumnLayout {
@@ -1052,10 +1399,11 @@ Rectangle {
                 Label {
                     Layout.alignment: Qt.AlignHCenter
                     text: "OUT"
-                    font.family: "monospace"
+                    font.family: "sans-serif"
                     font.pixelSize: 7
-                    font.weight: Font.Black
-                    color: Qt.alpha(theme.foreground, 0.78)
+                    font.weight: Font.Bold
+                    font.letterSpacing: 0.8
+                    color: Qt.alpha(theme.foreground, 0.68)
                 }
 
                 Grid {
@@ -1108,10 +1456,11 @@ Rectangle {
                 Label {
                     Layout.alignment: Qt.AlignHCenter
                     text: "IN"
-                    font.family: "monospace"
+                    font.family: "sans-serif"
                     font.pixelSize: 7
-                    font.weight: Font.Black
-                    color: Qt.alpha(theme.foreground, 0.78)
+                    font.weight: Font.Bold
+                    font.letterSpacing: 0.8
+                    color: Qt.alpha(theme.foreground, 0.68)
                 }
 
                 Grid {
