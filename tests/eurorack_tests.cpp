@@ -1619,6 +1619,100 @@ private slots:
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }
+
+    void structuredStateParamsAndProbSeqPatchScript() {
+        using namespace eurorack;
+        PluginRegistry registry(48000, kBlockSize);
+        QVERIFY(registerCorePlugin(registry));
+
+        const QString userPatch = QStringLiteral(R"JS(patch()
+  .module("clk", "pulse", { "rate": 0.301 }, { row: 1, index: 0 })
+  .module("seq", "roots", { "step1": 0.25, "step2": 0.417, "step3": 0.083, "step4": 0.667, "length": 4, "range": 0 }, { row: 1, index: 1 })
+  .module("pluck", "bass", { "pitch": 0, "decay": 0.78, "damp": 0.48, "position": 0.43 }, { row: 1, index: 2 })
+  .module("tape", "echo", { "time": 0.572, "feedback": 0.44, "mix": 0.36, "drive": 0.14, "age": 0.55, "lowCut": 0.35, "wow": 0.08, "crinkle": 0.02, "recordMode": 1, "headMode": 0 }, { row: 1, index: 3 })
+  .module("mix", "balance", { "lvl1": 0.94, "lvl3": 0, "lvl4": 0 }, { row: 1, index: 4 })
+  .module("verb", "space", { "time": 0.68, "damp": 0.56, "lowCut": 90, "preDelay": 14, "modDepth": 0.14, "mix": 0.3 }, { row: 1, index: 5 })
+  .module("comp", "lift", { "ratio": 0, "makeup": 0.96 }, { row: 1, index: 6 })
+  .module("out", "output", { "volume": 0.95 }, { row: 1, index: 7 })
+  .module("div", "bars", { "rate1": 0.063, "rate2": 0.313 }, { row: 1, index: 8 })
+  .module("seq", "melody", { "step1": 0.375, "step2": 0.083, "step3": 0.375, "step4": 0.5, "step5": 0.667, "step6": 0.708, "step7": 0.667, "length": 7 }, { row: 1, index: 9 })
+  .module("prob-seq", "gaps", { "seed": 17429, "fallbackBpm": 192, "steps": [{ "enabled": 1, "ratchets": 1, "condition": 0, "probability": 100 }, { "enabled": 1, "ratchets": 1, "condition": 0, "probability": 80 }, { "enabled": 1, "ratchets": 1, "condition": 0, "probability": 100 }, { "enabled": 1, "ratchets": 1, "condition": 0, "probability": 55 }, { "enabled": 1, "ratchets": 1, "condition": 0, "probability": 100 }, { "enabled": 1, "ratchets": 1, "condition": 0, "probability": 75 }, { "enabled": 1, "ratchets": 1, "condition": 0, "probability": 100 }, { "enabled": 1, "ratchets": 1, "condition": 0, "probability": 40 }] }, { row: 1, index: 10 })
+  .module("sh", "hold", {}, { row: 1, index: 11 })
+  .module("pluck", "glass", { "pitch": 0.45, "decay": 0.64, "damp": 0.58, "position": 0.3 }, { row: 1, index: 12 })
+  .module("ochd", "drift", { "rate": 0.22, "rateCvAmt": 0 }, { row: 1, index: 13 })
+  .module("atten", "depth", { "atten1": 0.54, "atten2": 0.52 }, { row: 1, index: 14 })
+  .connect("pulse.clock", "bars.clock")
+  .connect("pulse.clock", "melody.clock")
+  .connect("pulse.clock", "gaps.clock")
+  .connect("melody.cv", "hold.in1")
+  .connect("gaps.gate", "hold.trig1")
+  .connect("gaps.gate", "glass.trigger")
+  .connect("hold.out1", "glass.vOct")
+  .connect("bars.out1", "roots.clock")
+  .connect("roots.cv", "bass.vOct")
+  .connect("roots.gate", "bass.trigger")
+  .connect("drift.out4", "depth.in1")
+  .connect("drift.out6", "depth.in2")
+  .connect("depth.out1", "glass.positionCV")
+  .connect("depth.out2", "glass.dampCV")
+  .connect("glass.out", "echo.audio")
+  .connect("echo.out", "balance.in1")
+  .connect("bass.out", "balance.in2")
+  .connect("balance.out", "space.audioL")
+  .connect("space.outL", "lift.inL")
+  .connect("space.outR", "lift.inR")
+  .connect("lift.outL", "output.L")
+  .connect("lift.outR", "output.R"))JS");
+
+        const PatchScriptResult eval1 = evaluatePatchScript(userPatch, registry);
+        QVERIFY2(eval1.ok, qPrintable(eval1.error));
+        QCOMPARE(eval1.topology.modules.size(), 15);
+        QCOMPARE(eval1.topology.cables.size(), 22);
+
+        // Verify prob-seq structured `steps` survived parsing and round-trips through formatPatchScript.
+        bool foundGaps = false;
+        for (const ModulePlacement &m : eval1.topology.modules) {
+            if (m.id == QStringLiteral("gaps")) {
+                foundGaps = true;
+                QVERIFY(m.stateParams.contains(QStringLiteral("steps")));
+                QCOMPARE(m.stateParams.value(QStringLiteral("steps")).toArray().size(), 8);
+                QCOMPARE(m.stateParams.value(QStringLiteral("steps")).toArray().at(7).toObject()
+                             .value(QStringLiteral("probability")).toInt(), 40);
+            }
+        }
+        QVERIFY(foundGaps);
+
+        const QString formatted = formatPatchScript(eval1.topology, registry);
+        QVERIFY(formatted.contains(QStringLiteral("\"steps\":")));
+        const PatchScriptResult eval2 = evaluatePatchScript(formatted, registry);
+        QVERIFY2(eval2.ok, qPrintable(eval2.error));
+        QCOMPARE(eval2.topology.modules.size(), 15);
+        QCOMPARE(eval2.topology.cables.size(), 22);
+
+        // Apply topology and render 1.5s of studio audio: must produce clean, finite, audible plucks!
+        RackEngine engine(&registry, nullptr, 48000, kBlockSize);
+        QString err;
+        QVERIFY2(engine.applyTopology(eval1.topology, &err), qPrintable(err));
+        std::vector<float> buf(72000 * 2, 0.0f);
+        engine.renderInterleaved(buf.data(), 72000);
+        double peak = 0.0;
+        for (float s : buf) {
+            QVERIFY(std::isfinite(s));
+            peak = std::max(peak, static_cast<double>(std::abs(s)));
+        }
+        QVERIFY2(peak > 0.02, qPrintable(QStringLiteral("Expected audible pluck output, got peak=%1").arg(peak)));
+
+        // Verify Backend::applyPatchScript + JSON v3 save/load round-trip with structured stateParams!
+        Backend backend(nullptr);
+        QVERIFY2(backend.applyPatchScript(userPatch), qPrintable(backend.errorMessage()));
+        QCOMPARE(backend.moduleCount(), 15);
+        QCOMPARE(backend.cableCount(), 22);
+        const QByteArray json = backend.serializePatchJson();
+        QVERIFY(json.contains("\"steps\""));
+        QVERIFY2(backend.loadPatchJson(json, QStringLiteral("Roundtrip")), qPrintable(backend.errorMessage()));
+        QCOMPARE(backend.moduleCount(), 15);
+        QCOMPARE(backend.cableCount(), 22);
+    }
 };
 
 QTEST_MAIN(EurorackTests)

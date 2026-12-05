@@ -2,6 +2,8 @@
 #include "drum_synthesis.h"
 #include "module_base.h"
 
+#include <QJsonArray>
+
 #include <array>
 #include <vector>
 
@@ -1384,6 +1386,10 @@ void appendDrumModules(QList<ModuleDefinition> &out) {
         ui.outputs = {
             makePort(QStringLiteral("outA"), QStringLiteral("OutA"), SignalType::Audio, false, -5.0, 5.0),
             makePort(QStringLiteral("outB"), QStringLiteral("OutB"), SignalType::Audio, false, -5.0, 5.0),
+        };
+        ui.state = {
+            StateDef{QStringLiteral("markersA"), QJsonArray{}, {}},
+            StateDef{QStringLiteral("markersB"), QJsonArray{}, {}},
         };
 
         ModuleDefinition def;

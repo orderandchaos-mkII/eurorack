@@ -734,6 +734,8 @@ bool Backend::copySelectedModules() {
         QJsonObject mp;
         for (auto it = m.params.constBegin(); it != m.params.constEnd(); ++it)
             mp.insert(it.key(), it.value());
+        for (auto it = m.stateParams.constBegin(); it != m.stateParams.constEnd(); ++it)
+            mp.insert(it.key(), it.value());
         paramsObj.insert(m.id, mp);
     }
 
@@ -878,9 +880,13 @@ bool Backend::pasteModules() {
             placement.params.insert(s.param, s.defaultValue);
         for (const eurorack::ControlDef &b : def->ui.buttons)
             placement.params.insert(b.param, b.defaultValue);
+        for (const eurorack::StateDef &st : def->ui.state)
+            placement.stateParams.insert(st.param, st.defaultValue);
         const QJsonObject savedP = paramsObj.value(origId).toObject();
         for (auto it = savedP.constBegin(); it != savedP.constEnd(); ++it) {
-            if (it.value().isDouble())
+            if (m_registry.isStateParam(type, it.key()))
+                placement.stateParams.insert(it.key(), it.value());
+            else if (it.value().isDouble())
                 placement.params.insert(it.key(), it.value().toDouble());
         }
 
@@ -1811,6 +1817,10 @@ QByteArray Backend::serializePatchJson() const {
         std::sort(pKeys.begin(), pKeys.end());
         for (const QString &pk : pKeys)
             pObj.insert(pk, m.params.value(pk));
+        QStringList sKeys = m.stateParams.keys();
+        std::sort(sKeys.begin(), sKeys.end());
+        for (const QString &sk : sKeys)
+            pObj.insert(sk, m.stateParams.value(sk));
         paramsObj.insert(m.id, pObj);
     }
 
@@ -1908,10 +1918,25 @@ bool Backend::loadPatchJson(const QByteArray &jsonBytes, const QString &displayN
                 p.params.insert(s.param, s.defaultValue);
             for (const eurorack::ControlDef &b : def->ui.buttons)
                 p.params.insert(b.param, b.defaultValue);
+            for (const eurorack::StateDef &st : def->ui.state)
+                p.stateParams.insert(st.param, st.defaultValue);
         }
 
         const QJsonObject modParams = paramsObj.value(p.id).toObject();
         for (auto pit = modParams.begin(); pit != modParams.end(); ++pit) {
+            if (m_registry.isStateParam(p.type, pit.key())) {
+                QString sErr;
+                if (!m_registry.validateModuleStateParam(p.type, pit.key(), pit.value(), &sErr))
+                    return fail(sErr);
+                p.stateParams.insert(pit.key(), pit.value());
+                continue;
+            }
+            if (p.type == QStringLiteral("spacer") && pit.key() == QStringLiteral("style") && pit.value().isString()) {
+                const QString s = pit.value().toString().trimmed().toLower();
+                p.params.insert(pit.key(), s == QStringLiteral("contour") ? 0.0
+                                            : (s == QStringLiteral("grid") ? 1.0 : 2.0));
+                continue;
+            }
             if (!pit.value().isDouble())
                 return fail(tr("Invalid parameter value in patch."));
             const double val = pit.value().toDouble();

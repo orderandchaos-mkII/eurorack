@@ -34,6 +34,38 @@ QString formatNumber(double value) {
     return s;
 }
 
+QString formatJsonInline(const QJsonValue &val) {
+    if (val.isDouble())
+        return formatNumber(val.toDouble());
+    if (val.isBool())
+        return val.toBool() ? QStringLiteral("true") : QStringLiteral("false");
+    if (val.isNull() || val.isUndefined())
+        return QStringLiteral("null");
+    if (val.isString())
+        return quoteJson(val.toString());
+    if (val.isArray()) {
+        const QJsonArray arr = val.toArray();
+        QStringList items;
+        items.reserve(arr.size());
+        for (const QJsonValue &item : arr)
+            items.append(formatJsonInline(item));
+        return QStringLiteral("[%1]").arg(items.join(QStringLiteral(", ")));
+    }
+    if (val.isObject()) {
+        const QJsonObject obj = val.toObject();
+        QStringList keys = obj.keys();
+        std::sort(keys.begin(), keys.end());
+        QStringList pairs;
+        pairs.reserve(keys.size());
+        for (const QString &k : keys)
+            pairs.append(QStringLiteral("%1: %2").arg(quoteJson(k), formatJsonInline(obj.value(k))));
+        return pairs.isEmpty()
+                   ? QStringLiteral("{}")
+                   : QStringLiteral("{ %1 }").arg(pairs.join(QStringLiteral(", ")));
+    }
+    return QStringLiteral("null");
+}
+
 QHash<QString, double> defaultParamsFor(const ModuleDefinition *def) {
     QHash<QString, double> defaults;
     if (!def)
@@ -45,6 +77,33 @@ QHash<QString, double> defaultParamsFor(const ModuleDefinition *def) {
     for (const ControlDef &b : def->ui.buttons)
         defaults.insert(b.param, b.defaultValue);
     return defaults;
+}
+
+QHash<QString, QJsonValue> defaultStateParamsFor(const ModuleDefinition *def) {
+    QHash<QString, QJsonValue> defaults;
+    if (!def)
+        return defaults;
+    for (const StateDef &st : def->ui.state)
+        defaults.insert(st.param, st.defaultValue);
+    return defaults;
+}
+
+bool mapSpacerStyleString(const QString &styleStr, double *outVal) {
+    const QString s = styleStr.trimmed().toLower();
+    if (s == QStringLiteral("contour") || s == QStringLiteral("topo") || s == QStringLiteral("waves")) {
+        *outVal = 0.0;
+        return true;
+    }
+    if (s == QStringLiteral("grid") || s == QStringLiteral("blueprint") || s == QStringLiteral("dots")) {
+        *outVal = 1.0;
+        return true;
+    }
+    if (s == QStringLiteral("flat") || s == QStringLiteral("plain") || s == QStringLiteral("solid")
+        || !s.isEmpty()) {
+        *outVal = 2.0;
+        return true;
+    }
+    return false;
 }
 
 QString formatEndpoint(const QString &moduleId, const QString &port) {
@@ -284,6 +343,7 @@ QString formatPatchScript(const RackTopology &topology, const PluginRegistry &re
     for (const ModulePlacement &mod : sortedMods) {
         const ModuleDefinition *def = registry.moduleDefinition(mod.type);
         const QHash<QString, double> defaults = defaultParamsFor(def);
+        const QHash<QString, QJsonValue> stateDefaults = defaultStateParamsFor(def);
 
         QStringList paramKeys = mod.params.keys();
         std::sort(paramKeys.begin(), paramKeys.end());
@@ -294,6 +354,14 @@ QString formatPatchScript(const RackTopology &topology, const PluginRegistry &re
             if (std::isfinite(defVal) && std::abs(val - defVal) < 1e-6)
                 continue;
             paramPairs.append(QStringLiteral("%1: %2").arg(quoteJson(key), formatNumber(val)));
+        }
+        QStringList stateKeys = mod.stateParams.keys();
+        std::sort(stateKeys.begin(), stateKeys.end());
+        for (const QString &key : stateKeys) {
+            const QJsonValue val = mod.stateParams.value(key);
+            if (stateDefaults.contains(key) && formatJsonInline(val) == formatJsonInline(stateDefaults.value(key)))
+                continue;
+            paramPairs.append(QStringLiteral("%1: %2").arg(quoteJson(key), formatJsonInline(val)));
         }
 
         const QString paramsStr = paramPairs.isEmpty()
@@ -413,9 +481,26 @@ PatchScriptResult evaluatePatchScript(const QString &source, const PluginRegistr
         placement.row = row;
         placement.index = index;
         placement.params = defaultParamsFor(def);
+        placement.stateParams = defaultStateParamsFor(def);
 
         const QJsonObject pObj = mObj.value(QStringLiteral("params")).toObject();
         for (auto it = pObj.begin(); it != pObj.end(); ++it) {
+            if (registry.isStateParam(type, it.key())) {
+                QString stateErr;
+                if (!registry.validateModuleStateParam(type, it.key(), it.value(), &stateErr)) {
+                    result.error = stateErr;
+                    return result;
+                }
+                placement.stateParams.insert(it.key(), it.value());
+                continue;
+            }
+            if (type == QStringLiteral("spacer") && it.key() == QStringLiteral("style") && it.value().isString()) {
+                double mapped = 0.0;
+                if (mapSpacerStyleString(it.value().toString(), &mapped)) {
+                    placement.params.insert(it.key(), mapped);
+                    continue;
+                }
+            }
             if (!it.value().isDouble()) {
                 result.error = QStringLiteral("Module \"%1\" parameter \"%2\" must be a finite number.")
                                    .arg(id, it.key());

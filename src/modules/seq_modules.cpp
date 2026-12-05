@@ -1,6 +1,9 @@
 #include "core_modules.h"
 #include "module_base.h"
 
+#include <QJsonArray>
+#include <QJsonObject>
+
 #include <array>
 #include <atomic>
 #include <vector>
@@ -327,21 +330,130 @@ private:
 // ---------------------------------------------------------------------------
 // PROB SEQ - Seeded Probability & Ratchet Trigger Sequencer
 // ---------------------------------------------------------------------------
+QJsonArray defaultProbSeqStepsJson() {
+    QJsonArray arr;
+    for (int i = 0; i < 8; ++i) {
+        QJsonObject step;
+        step.insert(QStringLiteral("condition"), 0);
+        step.insert(QStringLiteral("enabled"), 1);
+        step.insert(QStringLiteral("probability"), 100);
+        step.insert(QStringLiteral("ratchets"), 1);
+        arr.append(step);
+    }
+    return arr;
+}
+
+QJsonArray defaultGateSeqPatternJson() {
+    QJsonArray tracks;
+    for (int t = 0; t < 4; ++t) {
+        QJsonArray cells;
+        QJsonArray vels;
+        for (int s = 0; s < 64; ++s) {
+            cells.append(-1);
+            vels.append(10.0);
+        }
+        QJsonObject tr;
+        tr.insert(QStringLiteral("cells"), cells);
+        tr.insert(QStringLiteral("delay"), 0);
+        tr.insert(QStringLiteral("gateLength"), 25);
+        tr.insert(QStringLiteral("length"), 16);
+        tr.insert(QStringLiteral("mute"), 0);
+        tr.insert(QStringLiteral("probability"), 100);
+        tr.insert(QStringLiteral("ratio"), 1);
+        tr.insert(QStringLiteral("rotation"), 0);
+        tr.insert(QStringLiteral("swing"), 50);
+        tr.insert(QStringLiteral("velocities"), vels);
+        tracks.append(tr);
+    }
+    return tracks;
+}
+
+QJsonArray defaultGateSeqPresetsJson() {
+    QJsonArray presets;
+    for (int i = 0; i < 8; ++i)
+        presets.append(QJsonValue::Null);
+    return presets;
+}
+
 class ProbSeqModule : public CoreModuleBase {
 public:
+    static constexpr int kStepCount = 8;
+
+    struct StepCfg {
+        int enabled = 1;
+        int probability = 100;
+        int ratchets = 1;
+        int condition = 0;
+    };
+
     ProbSeqModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("prob-seq"), ui, false, sr, bs),
           m_rng(1),
-          m_pulseWidth(std::max(4, static_cast<int>(sr * 0.008))) {}
+          m_pulseWidth(std::max(1, static_cast<int>(std::lround(sr * 0.005)))),
+          m_activityWidth(std::max(1, static_cast<int>(std::lround(sr * 0.05)))),
+          m_maxMeasuredPeriod(sr * 10) {}
+
+    void setStateParam(const QString &id, const QJsonValue &value) override {
+        if (id != QStringLiteral("steps") || !value.isArray())
+            return;
+        const QJsonArray arr = value.toArray();
+        for (int i = 0; i < kStepCount; ++i) {
+            StepCfg cfg;
+            if (i < arr.size() && arr.at(i).isObject()) {
+                const QJsonObject obj = arr.at(i).toObject();
+                if (obj.contains(QStringLiteral("enabled")) && obj.value(QStringLiteral("enabled")).isDouble())
+                    cfg.enabled = obj.value(QStringLiteral("enabled")).toDouble() >= 0.5 ? 1 : 0;
+                if (obj.contains(QStringLiteral("probability")) && obj.value(QStringLiteral("probability")).isDouble())
+                    cfg.probability = static_cast<int>(clampVal(std::round(obj.value(QStringLiteral("probability")).toDouble()), 0.0, 100.0));
+                if (obj.contains(QStringLiteral("ratchets")) && obj.value(QStringLiteral("ratchets")).isDouble())
+                    cfg.ratchets = static_cast<int>(clampVal(std::round(obj.value(QStringLiteral("ratchets")).toDouble()), 1.0, 8.0));
+                if (obj.contains(QStringLiteral("condition")) && obj.value(QStringLiteral("condition")).isDouble())
+                    cfg.condition = static_cast<int>(clampVal(std::round(obj.value(QStringLiteral("condition")).toDouble()), 0.0, 10.0));
+            }
+            m_steps[static_cast<size_t>(i)] = cfg;
+        }
+    }
+
+    static bool conditionPasses(int condition, bool priorBaseResult, bool fillHigh, int cycleNumber) {
+        switch (condition) {
+        case 1: return priorBaseResult;
+        case 2: return !priorBaseResult;
+        case 3: return fillHigh;
+        case 4: return !fillHigh;
+        case 5: return ((cycleNumber - 1) % 2) == 0;
+        case 6: return ((cycleNumber - 1) % 2) == 1;
+        case 7: return cycleNumber == 1;
+        case 8: return cycleNumber == 2;
+        case 9: return cycleNumber == 3;
+        case 10: return cycleNumber == 4;
+        default: return true;
+        }
+    }
 
     void process() override {
-        const int seed = static_cast<int>(clampVal(std::round(param(QStringLiteral("seed"))), 0.0, 65535.0));
-        const int length = static_cast<int>(clampVal(std::round(param(QStringLiteral("length"))), 1.0, 8.0));
-        const double fallbackBpm = clampVal(param(QStringLiteral("fallbackBpm")), 30.0, 300.0);
+        const int requestedSeed = static_cast<int>(clampVal(std::round(param(QStringLiteral("seed"))), 0.0, 65535.0));
+        const int requestedLength = static_cast<int>(clampVal(std::round(param(QStringLiteral("length"))), 1.0, 8.0));
+        const double fallbackBpm = clampVal(std::round(param(QStringLiteral("fallbackBpm"))), 30.0, 300.0);
 
-        if (seed != m_lastSeed) {
-            m_lastSeed = seed;
-            m_rng.reseed(seed + 17);
+        if (!m_hydrated) {
+            m_activeSeed = requestedSeed;
+            m_activeLength = requestedLength;
+            m_rng.reseed(m_activeSeed);
+            m_cycleNumber = 1;
+            m_step = 0;
+            m_hasEvaluated = false;
+            m_priorBaseResult = false;
+            m_lastClock = false;
+            m_lastReset = false;
+            m_lastClockSample = -1;
+            m_gateLeft = 0;
+            m_eocLeft = 0;
+            m_hitHold = 0;
+            m_missHold = 0;
+            m_ratchetCount = 0;
+            m_ratchetIndex = 0;
+            m_lastGateHigh = false;
+            m_hydrated = true;
         }
 
         const float *clk = m_inputs[QStringLiteral("clock")].data();
@@ -352,99 +464,182 @@ public:
         float *eocOut = m_outputs[QStringLiteral("eoc")].data();
 
         const double sr = static_cast<double>(m_sampleRate);
-        const double fallbackPeriod = (60.0 / (fallbackBpm * 4.0)) * sr;
+        bool eocActivity = false;
 
         for (int i = 0; i < m_blockSize; ++i) {
-            ++m_sinceClock;
+            const bool cHigh = std::isfinite(clk[i]) && clk[i] > 2.5f;
             const bool rHigh = std::isfinite(rst[i]) && rst[i] >= 1.0f;
-            if (rHigh && !m_lastReset)
-                m_pendingReset = true;
-            m_lastReset = rHigh;
+            const bool cRising = cHigh && !m_lastClock;
+            const bool rRising = rHigh && !m_lastReset;
 
-            const bool cHigh = std::isfinite(clk[i]) && clk[i] >= 1.0f;
-            if (cHigh && !m_lastClock) {
-                if (m_hasClock && m_sinceClock > 16)
-                    m_period = static_cast<double>(m_sinceClock);
-                m_sinceClock = 0;
-                m_hasClock = true;
+            if (rRising) {
+                m_activeSeed = requestedSeed;
+                m_activeLength = requestedLength;
+                m_rng.reseed(m_activeSeed);
+                m_cycleNumber = 1;
+                m_step = 0;
+                m_hasEvaluated = false;
+                m_priorBaseResult = false;
+                m_lastClockSample = -1;
+                m_gateLeft = 0;
+                m_eocLeft = 0;
+                m_hitHold = 0;
+                m_missHold = 0;
+                m_ratchetCount = 0;
+                m_ratchetIndex = 0;
+                m_lastGateHigh = false;
+                eocActivity = false;
+            }
 
-                if (m_pendingReset) {
+            if (cRising) {
+                int64_t periodSamples = std::max<int64_t>(1, static_cast<int64_t>(std::llround(sr * 60.0 / fallbackBpm)));
+                if (m_lastClockSample >= 0) {
+                    const int64_t measured = m_sampleCursor - m_lastClockSample;
+                    if (measured >= 1 && measured <= m_maxMeasuredPeriod)
+                        periodSamples = measured;
+                }
+                m_lastClockSample = m_sampleCursor;
+
+                const bool interruptedHigh = m_gateLeft > 0 || m_lastGateHigh;
+                m_gateLeft = 0;
+                m_ratchetCount = 0;
+                m_ratchetIndex = 0;
+
+                if (!m_hasEvaluated) {
                     m_step = 0;
-                    m_pendingReset = false;
+                    m_hasEvaluated = true;
+                } else if (m_step + 1 >= m_activeLength) {
+                    m_eocLeft = m_pulseWidth;
+                    eocActivity = true;
+                    const bool seedChanged = requestedSeed != m_activeSeed;
+                    const bool lengthChanged = requestedLength != m_activeLength;
+                    m_activeSeed = requestedSeed;
+                    m_activeLength = requestedLength;
+                    if (seedChanged)
+                        m_rng.reseed(m_activeSeed);
+                    if (seedChanged || lengthChanged) {
+                        m_cycleNumber = 1;
+                        m_priorBaseResult = false;
+                    } else {
+                        m_cycleNumber = 1 + (m_cycleNumber % 4);
+                    }
+                    m_step = 0;
                 } else {
-                    m_step = (m_step + 1) % length;
+                    ++m_step;
                 }
 
-                if (m_step == 0)
-                    m_eocLeft = m_pulseWidth;
+                const StepCfg &cfg = m_steps[static_cast<size_t>(std::clamp(m_step, 0, kStepCount - 1))];
+                const double pCv = clampVal(finiteOr(probCv[i]), -5.0, 5.0);
+                const int effProb = static_cast<int>(clampVal(std::round(cfg.probability + pCv * 20.0), 0.0, 100.0));
+                const int roll = static_cast<int>(m_rng.nextUint32() % 100u);
+                const bool fillHigh = std::isfinite(fill[i]) && fill[i] >= 1.0f;
+                const bool condOk = conditionPasses(cfg.condition, m_priorBaseResult, fillHigh, m_cycleNumber);
+                const bool fired = (cfg.enabled != 0) && condOk && (roll < effProb);
+                if (cfg.condition != 1 && cfg.condition != 2)
+                    m_priorBaseResult = fired;
 
-                const bool fillActive = std::isfinite(fill[i]) && fill[i] >= 1.0f;
-                const double baseProb = fillActive ? 1.0 : clampVal(0.75 + finiteOr(probCv[i]) * 0.15, 0.0, 1.0);
-                const bool hit = m_rng.nextUnit() <= baseProb;
-                m_lastHit = hit;
-                if (hit) {
-                    m_gateLeft = m_pulseWidth;
-                    if (fillActive) {
-                        m_ratchetLeft = 1;
-                        m_ratchetCountdown = std::max(16.0, (m_hasClock ? m_period : fallbackPeriod) * 0.5);
+                if (fired) {
+                    m_hitHold = m_activityWidth;
+                    m_missHold = 0;
+                    const int ratchets = std::clamp(cfg.ratchets, 1, 8);
+                    const double subdiv = static_cast<double>(periodSamples) / static_cast<double>(ratchets);
+                    m_ratchetPulseWidth = std::max(1, std::min(m_pulseWidth, static_cast<int>(std::floor(subdiv * 0.5))));
+                    int64_t prevStart = -1;
+                    for (int r = 0; r < ratchets; ++r) {
+                        const int64_t offset = (r == 0)
+                                                   ? (interruptedHigh ? 1 : 0)
+                                                   : std::max<int64_t>(1, static_cast<int64_t>(std::llround(
+                                                                              static_cast<double>(r * periodSamples) / static_cast<double>(ratchets))));
+                        if (r > 0 && offset >= periodSamples)
+                            continue;
+                        const int64_t start = m_sampleCursor + offset;
+                        if (start <= prevStart)
+                            continue;
+                        if (m_ratchetCount < 8)
+                            m_ratchetStarts[static_cast<size_t>(m_ratchetCount++)] = start;
+                        prevStart = start;
                     }
+                } else {
+                    m_hitHold = 0;
+                    m_missHold = m_activityWidth;
                 }
             }
-            m_lastClock = cHigh;
 
-            if (m_ratchetLeft > 0) {
-                m_ratchetCountdown -= 1.0;
-                if (m_ratchetCountdown <= 0.0) {
-                    m_gateLeft = m_pulseWidth;
-                    --m_ratchetLeft;
-                }
+            while (m_ratchetIndex < m_ratchetCount && m_ratchetStarts[static_cast<size_t>(m_ratchetIndex)] <= m_sampleCursor) {
+                if (m_gateLeft == 0 && !m_lastGateHigh)
+                    m_gateLeft = m_ratchetPulseWidth;
+                ++m_ratchetIndex;
             }
 
             gateOut[i] = m_gateLeft > 0 ? 10.0f : 0.0f;
             eocOut[i] = m_eocLeft > 0 ? 10.0f : 0.0f;
-            if (m_gateLeft > 0)
-                --m_gateLeft;
-            if (m_eocLeft > 0)
-                --m_eocLeft;
+            if (m_gateLeft > 0) --m_gateLeft;
+            if (m_eocLeft > 0) --m_eocLeft;
+            if (m_hitHold > 0) --m_hitHold;
+            if (m_missHold > 0) --m_missHold;
+            m_lastGateHigh = gateOut[i] >= 5.0f;
+            m_lastClock = cHigh;
+            m_lastReset = rHigh;
+            ++m_sampleCursor;
         }
 
-        for (int s = 0; s < 8; ++s)
-            m_leds[QStringLiteral("step%1").arg(s + 1)] = (s == m_step) ? 1.0 : 0.0;
-        m_leds[QStringLiteral("hit")] = m_lastHit ? 1.0 : 0.0;
-        m_leds[QStringLiteral("miss")] = m_lastHit ? 0.0 : 1.0;
-        m_leds[QStringLiteral("eoc")] = m_eocLeft > 0 ? 1.0 : 0.0;
-        m_leds[QStringLiteral("pending")] = m_pendingReset ? 1.0 : 0.0;
+        for (int s = 0; s < kStepCount; ++s)
+            m_leds[QStringLiteral("step%1").arg(s + 1)] = (s == m_step && s < m_activeLength) ? 1.0 : 0.0;
+        m_leds[QStringLiteral("hit")] = m_hitHold > 0 ? 1.0 : 0.0;
+        m_leds[QStringLiteral("miss")] = m_missHold > 0 ? 1.0 : 0.0;
+        m_leds[QStringLiteral("eoc")] = (eocActivity || m_eocLeft > 0) ? 1.0 : 0.0;
+        m_leds[QStringLiteral("pending")] = (requestedSeed != m_activeSeed || requestedLength != m_activeLength) ? 1.0 : 0.0;
     }
 
     void reset() override {
         resetBaseBuffers();
-        m_step = -1;
-        m_pendingReset = false;
+        m_hydrated = false;
+        m_sampleCursor = 0;
+        m_activeSeed = 0;
+        m_activeLength = 8;
+        m_cycleNumber = 1;
+        m_step = 0;
+        m_hasEvaluated = false;
+        m_priorBaseResult = false;
         m_lastClock = false;
         m_lastReset = false;
-        m_hasClock = false;
-        m_sinceClock = 0;
+        m_lastClockSample = -1;
         m_gateLeft = 0;
         m_eocLeft = 0;
-        m_ratchetLeft = 0;
+        m_hitHold = 0;
+        m_missHold = 0;
+        m_ratchetCount = 0;
+        m_ratchetIndex = 0;
+        m_ratchetPulseWidth = 1;
+        m_lastGateHigh = false;
     }
 
 private:
     Pcg32 m_rng;
+    std::array<StepCfg, kStepCount> m_steps{};
+    std::array<int64_t, 8> m_ratchetStarts{};
     int m_pulseWidth;
-    int m_lastSeed = -1;
-    int m_step = -1;
-    bool m_pendingReset = false;
+    int m_activityWidth;
+    int64_t m_maxMeasuredPeriod;
+    bool m_hydrated = false;
+    int64_t m_sampleCursor = 0;
+    int m_activeSeed = 0;
+    int m_activeLength = 8;
+    int m_cycleNumber = 1;
+    int m_step = 0;
+    bool m_hasEvaluated = false;
+    bool m_priorBaseResult = false;
     bool m_lastClock = false;
     bool m_lastReset = false;
-    bool m_hasClock = false;
-    bool m_lastHit = false;
-    int m_sinceClock = 0;
-    double m_period = 12000.0;
+    int64_t m_lastClockSample = -1;
     int m_gateLeft = 0;
     int m_eocLeft = 0;
-    int m_ratchetLeft = 0;
-    double m_ratchetCountdown = 0.0;
+    int m_hitHold = 0;
+    int m_missHold = 0;
+    int m_ratchetCount = 0;
+    int m_ratchetIndex = 0;
+    int m_ratchetPulseWidth = 1;
+    bool m_lastGateHigh = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -470,6 +665,27 @@ public:
         m_cells[static_cast<size_t>(track * kSteps + step)].store(clamped > 0.0 ? 1 : 0,
                                                                   std::memory_order_relaxed);
         return true;
+    }
+
+    void setStateParam(const QString &id, const QJsonValue &value) override {
+        if (id != QStringLiteral("pattern") || !value.isArray())
+            return;
+        const QJsonArray arr = value.toArray();
+        for (int t = 0; t < kTracks && t < arr.size(); ++t) {
+            if (!arr.at(t).isObject())
+                continue;
+            const QJsonObject tr = arr.at(t).toObject();
+            const QJsonArray cells = tr.value(QStringLiteral("cells")).toArray();
+            const QJsonArray vels = tr.value(QStringLiteral("velocities")).toArray();
+            for (int s = 0; s < kSteps; ++s) {
+                const size_t idx = static_cast<size_t>(t * kSteps + s);
+                if (s < cells.size() && cells.at(s).isDouble())
+                    m_cells[idx].store(cells.at(s).toDouble() > 0.0 ? 1 : 0, std::memory_order_relaxed);
+                if (s < vels.size() && vels.at(s).isDouble())
+                    m_velocities[idx].store(static_cast<float>(clampVal(vels.at(s).toDouble(), 0.0, 10.0)),
+                                            std::memory_order_relaxed);
+            }
+        }
     }
 
     void process() override {
@@ -1012,6 +1228,9 @@ void appendSequencerModules(QList<ModuleDefinition> &out) {
             makeKnob(QStringLiteral("length"), QStringLiteral("Len"), 1.0, 8.0, 8.0, 1.0),
             makeKnob(QStringLiteral("fallbackBpm"), QStringLiteral("BPM"), 30.0, 300.0, 120.0, 1.0),
         };
+        ui.state = {
+            StateDef{QStringLiteral("steps"), defaultProbSeqStepsJson(), {}},
+        };
         ui.inputs = {
             makePort(QStringLiteral("clock"), QStringLiteral("Clk"), SignalType::Trigger, true, 0.0, 10.0, 0.0),
             makePort(QStringLiteral("reset"), QStringLiteral("Rst"), SignalType::Trigger, true, 0.0, 10.0, 0.0),
@@ -1045,6 +1264,10 @@ void appendSequencerModules(QList<ModuleDefinition> &out) {
         };
         ui.buttons = {
             makeButton(QStringLiteral("fill"), QStringLiteral("Fill"), 0.0, true, true),
+        };
+        ui.state = {
+            StateDef{QStringLiteral("pattern"), defaultGateSeqPatternJson(), {}},
+            StateDef{QStringLiteral("presets"), defaultGateSeqPresetsJson(), {}},
         };
         ui.inputs = {
             makePort(QStringLiteral("clock"), QStringLiteral("CLK"), SignalType::Trigger, true, 0.0, 10.0, 0.0),

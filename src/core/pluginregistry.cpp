@@ -1,6 +1,8 @@
 #include "pluginregistry.h"
 
 #include <QDir>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QLibrary>
 #include <QRegularExpression>
 #include <QSet>
@@ -461,6 +463,77 @@ bool PluginRegistry::validateModuleParam(const QString &moduleId, const QString 
     }
     if (error)
         *error = QStringLiteral("Module \"%1\" has no parameter \"%2\"").arg(moduleId, param);
+    return false;
+}
+
+namespace {
+
+bool hasOnlyFiniteJsonLeaves(const QJsonValue &value, int depth = 0) {
+    if (depth > 32)
+        return false;
+    if (value.isDouble())
+        return std::isfinite(value.toDouble());
+    if (value.isArray()) {
+        const QJsonArray arr = value.toArray();
+        for (const QJsonValue &item : arr) {
+            if (!hasOnlyFiniteJsonLeaves(item, depth + 1))
+                return false;
+        }
+        return true;
+    }
+    if (value.isObject()) {
+        const QJsonObject obj = value.toObject();
+        for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+            if (!hasOnlyFiniteJsonLeaves(it.value(), depth + 1))
+                return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+} // namespace
+
+bool PluginRegistry::isStateParam(const QString &moduleId, const QString &param) const {
+    const ModuleDefinition *def = moduleDefinition(moduleId);
+    if (!def)
+        return false;
+    for (const StateDef &st : def->ui.state) {
+        if (st.param == param)
+            return true;
+    }
+    return false;
+}
+
+bool PluginRegistry::validateModuleStateParam(const QString &moduleId, const QString &param,
+                                              const QJsonValue &value, QString *error) const {
+    const ModuleDefinition *def = moduleDefinition(moduleId);
+    if (!def) {
+        if (error)
+            *error = QStringLiteral("Unknown module type \"%1\"").arg(moduleId);
+        return false;
+    }
+    for (const StateDef &st : def->ui.state) {
+        if (st.param == param) {
+            if (!hasOnlyFiniteJsonLeaves(value)) {
+                if (error)
+                    *error = QStringLiteral("Module \"%1\" state parameter \"%2\" contains non-finite numbers.")
+                                 .arg(moduleId, param);
+                return false;
+            }
+            if (!st.allowedValues.isEmpty()) {
+                if (!value.isString() || !st.allowedValues.contains(value.toString())) {
+                    if (error)
+                        *error = QStringLiteral("Module \"%1\" state parameter \"%2\" has invalid value.")
+                                     .arg(moduleId, param);
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    if (error)
+        *error = QStringLiteral("Module \"%1\" has no state parameter \"%2\"").arg(moduleId, param);
     return false;
 }
 

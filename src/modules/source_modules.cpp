@@ -1,6 +1,8 @@
 #include "core_modules.h"
 #include "module_base.h"
 
+#include <QJsonObject>
+
 #include <array>
 #include <vector>
 
@@ -1066,6 +1068,9 @@ void appendSourceModules(QList<ModuleDefinition> &out) {
             makePort(QStringLiteral("mono"), QStringLiteral("Mono"), SignalType::Audio, false, -5.0, 5.0),
             makePort(QStringLiteral("outA"), QStringLiteral("A"), SignalType::Audio, false, -5.0, 5.0),
             makePort(QStringLiteral("outB"), QStringLiteral("B"), SignalType::Audio, false, -5.0, 5.0),
+        };
+        ui.state = {
+            StateDef{QStringLiteral("scaleMemory"), QJsonObject{}, {}},
         };
 
         ModuleDefinition def;

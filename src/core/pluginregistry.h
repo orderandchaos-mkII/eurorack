@@ -3,6 +3,7 @@
 #include "dsp_math.h"
 
 #include <QHash>
+#include <QJsonValue>
 #include <QList>
 #include <QObject>
 #include <QString>
@@ -76,11 +77,18 @@ struct SocketColumn {
     QStringList ports;
 };
 
+struct StateDef {
+    QString param;
+    QJsonValue defaultValue;
+    QStringList allowedValues;
+};
+
 struct UiContract {
     QStringList leds;
     QList<ControlDef> knobs;
     QList<ControlDef> switches;
     QList<ControlDef> buttons;
+    QList<StateDef> state;
     QList<PortDef> inputs;
     QList<PortDef> outputs;
     QList<SocketColumn> socketColumns;
@@ -116,6 +124,10 @@ public:
     virtual void flushBackgroundIo() {}
 
     virtual void setParam(const QString &id, double value) = 0;
+    virtual void setStateParam(const QString &id, const QJsonValue &value) {
+        Q_UNUSED(id);
+        Q_UNUSED(value);
+    }
     virtual double param(const QString &id) const = 0;
     virtual bool hasParam(const QString &id) const = 0;
     virtual QHash<QString, double> allParams() const = 0;
@@ -199,6 +211,9 @@ public:
                                    QString *error = nullptr) const;
     bool validateModuleParam(const QString &moduleId, const QString &param, double value,
                              QString *error = nullptr) const;
+    bool isStateParam(const QString &moduleId, const QString &param) const;
+    bool validateModuleStateParam(const QString &moduleId, const QString &param,
+                                  const QJsonValue &value, QString *error = nullptr) const;
     bool validateCablePorts(const QString &fromType, const QString &fromPort,
                             const QString &toType, const QString &toPort,
                             PortDef *outDestinationPort = nullptr,

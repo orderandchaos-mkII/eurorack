@@ -26,6 +26,7 @@ struct ModulePlacement {
     int row = 1;
     int index = 0;
     QHash<QString, double> params;
+    QHash<QString, QJsonValue> stateParams;
 };
 
 struct CableConnection {

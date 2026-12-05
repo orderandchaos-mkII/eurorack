@@ -181,6 +181,8 @@ bool RackEngine::applyTopology(const RackTopology &topology, QString *error, boo
         }
         for (auto it = spec.params.constBegin(); it != spec.params.constEnd(); ++it)
             mod->setParam(it.key(), it.value());
+        for (auto it = spec.stateParams.constBegin(); it != spec.stateParams.constEnd(); ++it)
+            mod->setStateParam(it.key(), it.value());
         mod->setMidiService(m_midi);
 
         const ModuleDefinition *def = m_registry->moduleDefinition(spec.type);
