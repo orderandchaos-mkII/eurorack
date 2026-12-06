@@ -425,7 +425,8 @@ public:
                     demand = m_compSlope * ((over <= -3.0) ? 0.0 : ((over >= 3.0) ? over : ((over + 3.0) * (over + 3.0) / 12.0)));
                 }
                 m_reduction += ((demand > m_reduction) ? m_compAtk : m_compRel) * (demand - m_reduction);
-                gain = (m_reduction == 0.0) ? m_makeupGain : std::pow(10.0, (6.0 * strength - m_reduction) / 20.0);
+                static constexpr double kLog2Of10Div20 = 0.16609640474436812; // log2(10) / 20
+                gain = (m_reduction == 0.0) ? m_makeupGain : fastExp2((6.0 * strength - m_reduction) * kLog2Of10Div20);
             }
             maxReduction = std::max(maxReduction, m_reduction);
 
@@ -497,12 +498,12 @@ private:
         double lastDrive = -1.0;
 
         double transfer(double x, int mode) const {
-            if (mode == 1) return std::tanh(x + kBias) - tubeIdle;
+            if (mode == 1) return fastTanh(x + kBias) - tubeIdle;
             if (mode == 2) {
                 const double sq = x * x;
                 return x / std::sqrt(std::sqrt(1.0 + sq * sq));
             }
-            return std::tanh(x);
+            return fastTanh(x);
         }
 
         void initTable() {

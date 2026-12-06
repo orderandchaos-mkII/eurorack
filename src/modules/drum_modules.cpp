@@ -954,7 +954,7 @@ public:
           m_fadeFrames(std::max(1, static_cast<int>(std::llround(0.0008 * sr)))) {}
 
     static double anvilWave(double phase, double inc, double morph) {
-        const double s = std::sin(kTwoPi * phase);
+        const double s = fastSinTurns(phase);
         const double bright = clampVal((0.46 - 2.0 * inc) * 10.0, 0.0, 1.0);
         if (morph == 0.0 || bright == 0.0)
             return s;
@@ -1034,10 +1034,12 @@ public:
                 const double harm = clampVal(m_smooth[2] + finiteOr(harmCvIn[i]) / 5.0, 0.0, 1.0);
                 const double fold = clampVal(m_smooth[3] + finiteOr(foldCvIn[i]) / 5.0, 0.0, 1.0);
                 const double decay = clampVal(m_smooth[5] + finiteOr(dcyCvIn[i]) / 5.0, 0.0, 1.0);
-                const double pitch = 32.70319566 * std::pow(2.0, 5.0 * m_smooth[0] + clampVal(finiteOr(vOctIn[i]), -5.0, 5.0));
+                static constexpr double kLog2Of34_44 = 5.106013250693965;
+                static constexpr double kLog2Of100 = 6.643856189774724;
+                const double pitch = 32.70319566 * fastExp2(5.0 * m_smooth[0] + clampVal(finiteOr(vOctIn[i]), -5.0, 5.0));
                 const double fundamental = pitch * (1.0 + ((m_mode == 1) ? 2.3 : ((m_mode == 0) ? 0.055 : 0.012)) * m_bend);
-                const double loss = 6.907755 / (sr * 0.045 * std::pow(34.44, decay));
-                const double attackStep = 4.60517 / (sr * 0.0005 * std::pow(100.0, m_smooth[4]));
+                const double loss = 6.907755 / (sr * 0.045 * fastExp2(decay * kLog2Of34_44));
+                const double attackStep = 4.60517 / (sr * 0.0005 * fastExp2(m_smooth[4] * kLog2Of100));
                 m_attack = std::min(1.0, m_attack + (1.0 - m_attack) * std::min(1.0, attackStep));
 
                 double body = 0.0;

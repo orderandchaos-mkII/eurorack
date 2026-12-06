@@ -4,7 +4,11 @@
 #include <sndfile.h>
 
 #include <QDateTime>
+#include <QDebug>
 #include <QDir>
+#include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QStandardPaths>
 
 #include <array>
@@ -712,115 +716,299 @@ private:
 // ---------------------------------------------------------------------------
 class RecModule : public CoreModuleBase {
 public:
-    static constexpr uint32_t kRingFrames = 65536; // ~1.36s at 48 kHz
+    static constexpr uint32_t kRingFrames = 262144; // ~5.46s at 48 kHz, ~2.73s at 96 kHz
     static constexpr uint32_t kRingMask = kRingFrames - 1;
+    static constexpr uint32_t kEndQueueCap = 64;
+    static constexpr uint32_t kEndQueueMask = kEndQueueCap - 1;
 
     RecModule(const UiContract &ui, int sr, int bs)
         : CoreModuleBase(QStringLiteral("rec"), ui, false, sr, bs),
-          m_ring(kRingFrames * 2, 0.0f) {}
+          m_ring(kRingFrames * 2, 0.0f),
+          m_recordParam(bindParam(QStringLiteral("record"))),
+          m_inL(bindInput(QStringLiteral("L"))),
+          m_inR(bindInput(QStringLiteral("R"))),
+          m_outL(bindOutput(QStringLiteral("outL"))),
+          m_outR(bindOutput(QStringLiteral("outR"))),
+          m_recLed(bindLed(QStringLiteral("recording"))) {}
 
-    ~RecModule() override { closeWavFile(); }
+    ~RecModule() override {
+        // Only drain if a real recording session already opened a file (never create
+        // stray files when temporary inspection engines like inspectAllModules tear down).
+        if (m_file) {
+            drainRange(m_readPos.load(std::memory_order_relaxed),
+                       m_writePos.load(std::memory_order_acquire));
+            closeWavFile();
+        }
+    }
 
     void onInputConnected(const QString &port) override {
         if (port == QStringLiteral("R"))
-            m_rConnected = true;
+            m_rConnected.store(true, std::memory_order_release);
     }
 
     void onInputDisconnected(const QString &port) override {
         if (port == QStringLiteral("R"))
-            m_rConnected = false;
+            m_rConnected.store(false, std::memory_order_release);
+    }
+
+    void setStateParam(const QString &id, const QJsonValue &value) override {
+        if (id == QStringLiteral("outputPath")) {
+            QMutexLocker locker(&m_pathMutex);
+            m_customOutputPath = value.toString().trimmed();
+            m_customTakeIndex = 0;
+        } else if (id == QStringLiteral("record")) {
+            const bool want = value.isBool() ? value.toBool() : (value.toDouble() >= 0.5);
+            if (!want)
+                m_wantRecord.store(false, std::memory_order_release);
+        }
     }
 
     void process() override {
-        const bool rec = param(QStringLiteral("record")) >= 0.5;
-        m_wantRecord.store(rec, std::memory_order_release);
+        const bool rec = m_recordParam && (*m_recordParam >= 0.5);
+        const bool rConn = m_rConnected.load(std::memory_order_acquire);
 
-        const float *inL = m_inputs[QStringLiteral("L")].data();
-        const float *inR = m_rConnected ? m_inputs[QStringLiteral("R")].data() : inL;
-        float *outL = m_outputs[QStringLiteral("outL")].data();
-        float *outR = m_outputs[QStringLiteral("outR")].data();
+        const float *inL = m_inL;
+        const float *inR = rConn ? m_inR : m_inL;
+        float *outL = m_outL;
+        float *outR = m_outR;
 
         uint32_t w = m_writePos.load(std::memory_order_relaxed);
         const uint32_t r = m_readPos.load(std::memory_order_acquire);
 
+        if (rec) {
+            if (!m_lastRec)
+                m_openFailed.store(false, std::memory_order_relaxed);
+            m_wantRecord.store(true, std::memory_order_release);
+            m_lastRec = true;
+        }
+
+        uint32_t dropped = 0;
         for (int i = 0; i < m_blockSize; ++i) {
-            const float l = static_cast<float>(finiteOr(inL[i]));
-            const float rSamp = static_cast<float>(finiteOr(inR[i]));
-            outL[i] = l;
-            outR[i] = rSamp;
-            if (rec && static_cast<uint32_t>(w - r) < kRingFrames) {
-                const uint32_t idx = (w & kRingMask) * 2;
-                m_ring[idx] = static_cast<float>(clampVal(l / 5.0, -1.0, 1.0));
-                m_ring[idx + 1] = static_cast<float>(clampVal(rSamp / 5.0, -1.0, 1.0));
-                ++w;
+            const float l = inL ? static_cast<float>(finiteOr(inL[i])) : 0.0f;
+            const float rSamp = inR ? static_cast<float>(finiteOr(inR[i])) : 0.0f;
+            if (outL)
+                outL[i] = l;
+            if (outR)
+                outR[i] = rSamp;
+            if (rec) {
+                if (static_cast<uint32_t>(w - r) < kRingFrames) {
+                    const uint32_t idx = (w & kRingMask) * 2;
+                    m_ring[idx] = static_cast<float>(clampVal(l * 0.2, -1.0, 1.0));
+                    m_ring[idx + 1] = static_cast<float>(clampVal(rSamp * 0.2, -1.0, 1.0));
+                    ++w;
+                } else {
+                    ++dropped;
+                }
             }
         }
         m_writePos.store(w, std::memory_order_release);
-        m_leds[QStringLiteral("recording")] = rec ? 1.0 : 0.0;
-    }
+        if (dropped > 0)
+            m_droppedFrames.fetch_add(dropped, std::memory_order_relaxed);
 
-    // Called from GUI thread timer: performs all libsndfile disk I/O off the RT thread.
-    void flushBackgroundIo() override {
-        const bool want = m_wantRecord.load(std::memory_order_acquire);
-        if (want && !m_file)
-            openWavFile();
-
-        if (m_file) {
-            uint32_t r = m_readPos.load(std::memory_order_relaxed);
-            const uint32_t w = m_writePos.load(std::memory_order_acquire);
-            std::array<float, 2048> chunk{};
-            while (r != w) {
-                uint32_t n = std::min<uint32_t>(w - r, 1024);
-                for (uint32_t k = 0; k < n; ++k) {
-                    const uint32_t idx = ((r + k) & kRingMask) * 2;
-                    chunk[k * 2] = m_ring[idx];
-                    chunk[k * 2 + 1] = m_ring[idx + 1];
-                }
-                sf_writef_float(m_file, chunk.data(), static_cast<sf_count_t>(n));
-                r += n;
+        if (!rec && m_lastRec) {
+            const uint32_t ew = m_endWrite.load(std::memory_order_relaxed);
+            const uint32_t er = m_endRead.load(std::memory_order_acquire);
+            if (static_cast<uint32_t>(ew - er) < kEndQueueCap) {
+                m_endQueue[ew & kEndQueueMask] = w;
+                m_endWrite.store(ew + 1, std::memory_order_release);
             }
-            m_readPos.store(r, std::memory_order_release);
+            m_lastRec = false;
+            m_wantRecord.store(false, std::memory_order_release);
         }
 
-        if (!want && m_file)
+        if (m_recLed)
+            *m_recLed = (rec && !m_openFailed.load(std::memory_order_relaxed)) ? 1.0 : 0.0;
+    }
+
+    // Called from GUI thread timer (or offline render): performs all libsndfile disk I/O off the RT thread.
+    void flushBackgroundIo() override {
+        uint32_t r = m_readPos.load(std::memory_order_relaxed);
+
+        // 1. Finalize any completed takes cleanly at their exact falling-edge frame boundary.
+        uint32_t er = m_endRead.load(std::memory_order_relaxed);
+        const uint32_t ew = m_endWrite.load(std::memory_order_acquire);
+        while (er != ew) {
+            const uint32_t endPos = m_endQueue[er & kEndQueueMask];
+            if (r != endPos && !m_file && !m_openFailed.load(std::memory_order_relaxed))
+                openWavFile();
+            if (r != endPos) {
+                if (m_file)
+                    drainRange(r, endPos);
+                r = endPos;
+                m_readPos.store(r, std::memory_order_release);
+            }
             closeWavFile();
+            ++er;
+        }
+        m_endRead.store(er, std::memory_order_release);
+
+        // 2. Stream frames for the active take (or close if stopped while audio is paused).
+        const uint32_t w = m_writePos.load(std::memory_order_acquire);
+        const bool want = m_wantRecord.load(std::memory_order_acquire);
+        const bool failed = m_openFailed.load(std::memory_order_relaxed);
+
+        if (want && !m_file && !failed)
+            openWavFile();
+
+        if (r != w) {
+            if (m_file) {
+                const uint32_t written = drainRange(r, w);
+                m_framesSinceSync += written;
+            }
+            // Advance read cursor even if file failed to open (or stale unowned frames remain)
+            // so the ring buffer never stalls permanently or leaks prior take audio.
+            if (m_file || failed || !want) {
+                r = w;
+                m_readPos.store(r, std::memory_order_release);
+            }
+        }
+
+        if (!want && m_file) {
+            closeWavFile();
+        } else if (m_file && m_framesSinceSync >= static_cast<uint64_t>(std::max(1, m_sampleRate))) {
+            sf_write_sync(m_file);
+            m_framesSinceSync = 0;
+        }
     }
 
     void reset() override {
         resetBaseBuffers();
+        closeWavFile();
+        const uint32_t w = m_writePos.load(std::memory_order_acquire);
+        m_readPos.store(w, std::memory_order_release);
+        const uint32_t ew = m_endWrite.load(std::memory_order_acquire);
+        m_endRead.store(ew, std::memory_order_release);
         m_wantRecord.store(false, std::memory_order_release);
+        m_openFailed.store(false, std::memory_order_relaxed);
+        m_droppedFrames.store(0, std::memory_order_relaxed);
+        m_lastRec = false;
+        m_framesSinceSync = 0;
     }
 
 private:
-    void openWavFile() {
-        QString baseDir = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
-        if (baseDir.isEmpty())
-            baseDir = QDir::homePath();
-        const QString outDir = baseDir + QStringLiteral("/Eurorack");
+    uint32_t drainRange(uint32_t startPos, uint32_t endPos) {
+        if (!m_file || startPos == endPos)
+            return 0;
+        std::array<float, 2048> chunk{};
+        uint32_t r = startPos;
+        uint32_t total = 0;
+        while (r != endPos) {
+            const uint32_t n = std::min<uint32_t>(endPos - r, 1024);
+            for (uint32_t k = 0; k < n; ++k) {
+                const uint32_t idx = ((r + k) & kRingMask) * 2;
+                chunk[k * 2] = m_ring[idx];
+                chunk[k * 2 + 1] = m_ring[idx + 1];
+            }
+            const sf_count_t wrote = sf_writef_float(m_file, chunk.data(), static_cast<sf_count_t>(n));
+            if (wrote != static_cast<sf_count_t>(n)) {
+                qWarning("RecModule: short write (%lld/%u frames): %s",
+                         static_cast<long long>(wrote), n, sf_strerror(m_file));
+                m_openFailed.store(true, std::memory_order_relaxed);
+                closeWavFile();
+                return total;
+            }
+            r += n;
+            total += n;
+        }
+        return total;
+    }
+
+    QString resolveNextFilePath() {
+        QString custom;
+        int takeIdx = 0;
+        {
+            QMutexLocker locker(&m_pathMutex);
+            custom = m_customOutputPath;
+            takeIdx = m_customTakeIndex++;
+        }
+
+        if (!custom.isEmpty()) {
+            const QFileInfo fi(custom);
+            QDir().mkpath(fi.absolutePath());
+            if (takeIdx == 0)
+                return custom;
+            const QString suffix = fi.suffix().isEmpty() ? QStringLiteral("wav") : fi.suffix();
+            const QString stem = fi.absolutePath() + QLatin1Char('/') + fi.completeBaseName();
+            QString candidate = QStringLiteral("%1_%2.%3").arg(stem).arg(takeIdx + 1, 2, 10, QLatin1Char('0')).arg(suffix);
+            for (int n = takeIdx + 2; QFileInfo::exists(candidate) && n < 10000; ++n)
+                candidate = QStringLiteral("%1_%2.%3").arg(stem).arg(n, 2, 10, QLatin1Char('0')).arg(suffix);
+            return candidate;
+        }
+
+        QString outDir = qEnvironmentVariable("EURORACK_REC_DIR").trimmed();
+        if (outDir.isEmpty()) {
+            QString baseDir = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
+            if (baseDir.isEmpty())
+                baseDir = QDir::homePath();
+            outDir = baseDir + QStringLiteral("/Eurorack");
+        }
         QDir().mkpath(outDir);
-        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
-        const QString filePath = QStringLiteral("%1/eurorack-%2.wav").arg(outDir, stamp);
+        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+        QString filePath = QStringLiteral("%1/eurorack-%2.wav").arg(outDir, stamp);
+        for (int n = 1; QFileInfo::exists(filePath) && n < 10000; ++n)
+            filePath = QStringLiteral("%1/eurorack-%2_%3.wav").arg(outDir, stamp).arg(n, 2, 10, QLatin1Char('0'));
+        return filePath;
+    }
+
+    void openWavFile() {
+        const QString filePath = resolveNextFilePath();
 
         SF_INFO info{};
         info.samplerate = m_sampleRate;
         info.channels = 2;
         info.format = SF_FORMAT_WAV | SF_FORMAT_PCM_24;
         m_file = sf_open(filePath.toUtf8().constData(), SFM_WRITE, &info);
+        if (!m_file) {
+            qWarning("RecModule: failed to open '%s' for writing: %s",
+                     qPrintable(filePath), sf_strerror(nullptr));
+            m_openFailed.store(true, std::memory_order_relaxed);
+            return;
+        }
+        sf_command(m_file, SFC_SET_CLIPPING, nullptr, SF_TRUE);
+        m_framesSinceSync = 0;
+        m_droppedFrames.store(0, std::memory_order_relaxed);
+        m_activeFilePath = filePath;
     }
 
     void closeWavFile() {
         if (m_file) {
+            const uint64_t dropped = m_droppedFrames.exchange(0, std::memory_order_relaxed);
+            if (dropped > 0) {
+                qWarning("RecModule: '%s' dropped %llu frames due to ring buffer overflow",
+                         qPrintable(m_activeFilePath), static_cast<unsigned long long>(dropped));
+            }
             sf_close(m_file);
             m_file = nullptr;
+            m_framesSinceSync = 0;
+            m_activeFilePath.clear();
         }
     }
 
     std::vector<float> m_ring;
+    std::array<uint32_t, kEndQueueCap> m_endQueue{};
     std::atomic<uint32_t> m_writePos{0};
     std::atomic<uint32_t> m_readPos{0};
+    std::atomic<uint32_t> m_endWrite{0};
+    std::atomic<uint32_t> m_endRead{0};
     std::atomic<bool> m_wantRecord{false};
+    std::atomic<bool> m_openFailed{false};
+    std::atomic<bool> m_rConnected{false};
+    std::atomic<uint64_t> m_droppedFrames{0};
+
+    const double *m_recordParam = nullptr;
+    const float *m_inL = nullptr;
+    const float *m_inR = nullptr;
+    float *m_outL = nullptr;
+    float *m_outR = nullptr;
+    double *m_recLed = nullptr;
+    bool m_lastRec = false;
+
+    QMutex m_pathMutex;
+    QString m_customOutputPath;
+    int m_customTakeIndex = 0;
+    QString m_activeFilePath;
+    uint64_t m_framesSinceSync = 0;
     SNDFILE *m_file = nullptr;
-    bool m_rConnected = false;
 };
 
 // ---------------------------------------------------------------------------

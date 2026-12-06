@@ -7,12 +7,17 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QObject>
+#include <QPointer>
 #include <QString>
+#include <QThread>
 #include <QTimer>
 
+#include <functional>
+#include <memory>
 #include <vector>
 
 class Backend;
+class QLocalSocket;
 
 // Local Desktop MCP server (JSON-RPC 2.0 over Unix domain socket + stdio bridge `eurorack --mcp`).
 // Exposes eurorack-js's live rack tools directly to local AI agents (Antigravity, Claude Code, Codex, etc.):
@@ -88,6 +93,19 @@ private:
     QJsonObject toolLoadPatch(const QJsonObject &args, bool *isError);
     QJsonObject toolInspectModules(const QJsonObject &args, bool *isError);
 
+    struct ClientState {
+        QByteArray buf;
+        QList<QByteArray> pending;
+        bool busy = false;
+    };
+
+    void drainClientQueue(const QPointer<QLocalSocket> &safeSock, const std::shared_ptr<ClientState> &state);
+    void dispatchJsonRpcAsync(const QJsonObject &request, const std::function<void(const QJsonObject &)> &onDone);
+    void trackWorkerThread(QThread *thread);
+    void waitForWorkers();
+    QJsonObject playbackHealthJson() const;
+    static QJsonObject wrapToolResponse(const QJsonValue &idVal, const QJsonObject &payload, bool isError);
+
     static double applyEasing(double t, const QString &easing);
     static QJsonObject errorPayload(const QString &code, const QString &message);
 
@@ -95,6 +113,7 @@ private:
     QString m_socketPath;
     QLocalServer m_server;
     QList<RetainedDraft> m_drafts;
+    QList<QPointer<QThread>> m_workerThreads;
 
     QTimer m_perfTimer;
     qint64 m_perfStartedMs = 0;

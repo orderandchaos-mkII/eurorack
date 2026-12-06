@@ -370,8 +370,8 @@ private:
                            double fbOrDenom, double gain, double response) const {
         ch.inputLow = quietVal(ch.inputLow + m_inputTracking * (x - ch.inputLow));
         if (mode == 2)
-            return std::tanh(stepSem(ch, std::tanh(ch.inputLow), g, fbOrDenom, response) * gain);
-        return std::tanh(stepLadder(ch, ch.inputLow, pole, firstPole, fbOrDenom, mode == 0) * gain);
+            return fastTanh(stepSem(ch, fastTanh(ch.inputLow), g, fbOrDenom, response) * gain);
+        return fastTanh(stepLadder(ch, ch.inputLow, pole, firstPole, fbOrDenom, mode == 0) * gain);
     }
 
     double processHalf(Channel &ch, double x, int mode, double g, double pole, double firstPole,

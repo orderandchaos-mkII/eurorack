@@ -216,6 +216,7 @@ public:
     Q_INVOKABLE void cancelAudioAnalysis();
     Q_INVOKABLE void copyAnalysisJsonToClipboard();
     Q_INVOKABLE QVariantMap analyzeOfflineAudio(double durationSeconds = 1.0);
+    void applyAudioAnalysisReport(const eurorack::AudioAnalysisReport &rep);
 
     // MCP / Agent presentation & activity hooks (reused by Analysis -> Activity tab & MCP server).
     void recordAgentActivity(const QString &tool, const QString &status,
@@ -250,6 +251,8 @@ public:
 
     // Useful in tests for offline rendering without audio hardware.
     void renderOfflineFrames(float *stereoOut, int frameCount);
+    void flushBackgroundIo();
+    bool setRecorderOutputPath(const QString &moduleId, const QString &filePath);
     void refreshTelemetryNow();
 
 signals:
@@ -412,6 +415,7 @@ private:
     QVariantMap m_leds;
     QVariantMap m_moduleTraces;
     bool m_hasAnalyzerModules = false;
+    bool m_hasBackgroundIoModules = false;
     int m_lastRenderLoadPercent = -1;
     int m_lastXrunCount = -1;
     double m_masterPeakL = 0.0;

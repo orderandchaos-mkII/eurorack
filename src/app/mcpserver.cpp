@@ -75,6 +75,54 @@ McpServer::McpServer(Backend *backend, const QString &socketPath, QObject *paren
 
 McpServer::~McpServer() {
     stopListening();
+    waitForWorkers();
+}
+
+void McpServer::trackWorkerThread(QThread *thread) {
+    m_workerThreads.append(QPointer<QThread>(thread));
+    connect(thread, &QThread::finished, this, [this, thread]() {
+        m_workerThreads.removeAll(QPointer<QThread>(thread));
+        thread->deleteLater();
+    });
+}
+
+void McpServer::waitForWorkers() {
+    const QList<QPointer<QThread>> threads = m_workerThreads;
+    m_workerThreads.clear();
+    for (const QPointer<QThread> &t : threads) {
+        if (!t)
+            continue;
+        t->disconnect(this);
+        t->wait();
+        delete t.data();
+    }
+}
+
+QJsonObject McpServer::playbackHealthJson() const {
+    return QJsonObject{
+        {QStringLiteral("sampleRate"), m_backend->sampleRate()},
+        {QStringLiteral("audioBackend"), m_backend->audioBackendName()},
+        {QStringLiteral("renderLoadPercent"), m_backend->renderLoadPercent()},
+        {QStringLiteral("xrunCount"), m_backend->xrunCount()}
+    };
+}
+
+QJsonObject McpServer::wrapToolResponse(const QJsonValue &idVal, const QJsonObject &payload, bool isError) {
+    QJsonObject resp;
+    resp.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+    resp.insert(QStringLiteral("id"), idVal);
+    QJsonArray content;
+    content.append(QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("text")},
+        {QStringLiteral("text"), QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact))}
+    });
+    QJsonObject result;
+    result.insert(QStringLiteral("content"), content);
+    result.insert(QStringLiteral("structuredContent"), payload);
+    if (isError)
+        result.insert(QStringLiteral("isError"), true);
+    resp.insert(QStringLiteral("result"), result);
+    return resp;
 }
 
 bool McpServer::startListening() {
@@ -92,44 +140,184 @@ void McpServer::stopListening() {
 
 void McpServer::acceptClient() {
     while (QLocalSocket *sock = m_server.nextPendingConnection()) {
-        auto buf = std::make_shared<QByteArray>();
+        auto state = std::make_shared<ClientState>();
         QPointer<QLocalSocket> safeSock(sock);
-        connect(sock, &QLocalSocket::readyRead, this, [this, safeSock, buf] {
+        connect(sock, &QLocalSocket::readyRead, this, [this, safeSock, state] {
             if (!safeSock)
                 return;
-            buf->append(safeSock->readAll());
-            while (safeSock) {
-                const qsizetype nl = buf->indexOf('\n');
+            state->buf.append(safeSock->readAll());
+            while (true) {
+                const qsizetype nl = state->buf.indexOf('\n');
                 if (nl < 0)
                     break;
-                const QByteArray line = buf->left(nl).trimmed();
-                buf->remove(0, nl + 1);
-                if (line.isEmpty())
-                    continue;
-                QJsonParseError err;
-                const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
-                QJsonObject response;
-                if (err.error != QJsonParseError::NoError || !doc.isObject()) {
-                    response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
-                    response.insert(QStringLiteral("id"), QJsonValue::Null);
-                    QJsonObject e;
-                    e.insert(QStringLiteral("code"), -32700);
-                    e.insert(QStringLiteral("message"), QStringLiteral("Parse error"));
-                    response.insert(QStringLiteral("error"), e);
-                } else {
-                    response = handleJsonRpc(doc.object());
-                }
-                if (!response.isEmpty() && safeSock && safeSock->state() == QLocalSocket::ConnectedState) {
-                    safeSock->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + "\n");
-                    safeSock->flush();
-                }
+                const QByteArray line = state->buf.left(nl).trimmed();
+                state->buf.remove(0, nl + 1);
+                if (!line.isEmpty())
+                    state->pending.append(line);
             }
+            drainClientQueue(safeSock, state);
         });
-        connect(sock, &QLocalSocket::disconnected, sock, [safeSock] {
+        connect(sock, &QLocalSocket::disconnected, sock, [safeSock, state] {
+            state->pending.clear();
             if (safeSock)
                 safeSock->deleteLater();
         });
     }
+}
+
+void McpServer::drainClientQueue(const QPointer<QLocalSocket> &safeSock, const std::shared_ptr<ClientState> &state) {
+    while (safeSock && !state->busy && !state->pending.isEmpty()) {
+        const QByteArray line = state->pending.takeFirst();
+        QJsonParseError err;
+        const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), QJsonValue::Null);
+            response.insert(QStringLiteral("error"), QJsonObject{
+                {QStringLiteral("code"), -32700},
+                {QStringLiteral("message"), QStringLiteral("Parse error")}
+            });
+            if (safeSock->state() == QLocalSocket::ConnectedState) {
+                safeSock->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + "\n");
+                safeSock->flush();
+            }
+            continue;
+        }
+
+        auto settled = std::make_shared<bool>(false);
+        auto inSync = std::make_shared<bool>(true);
+        QPointer<McpServer> self(this);
+        state->busy = true;
+        dispatchJsonRpcAsync(doc.object(), [self, safeSock, state, settled, inSync](const QJsonObject &response) {
+            if (*settled)
+                return;
+            *settled = true;
+            if (!response.isEmpty() && safeSock && safeSock->state() == QLocalSocket::ConnectedState) {
+                safeSock->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + "\n");
+                safeSock->flush();
+            }
+            state->busy = false;
+            if (!*inSync && self && safeSock && !state->pending.isEmpty())
+                self->drainClientQueue(safeSock, state);
+        });
+        *inSync = false;
+    }
+}
+
+void McpServer::dispatchJsonRpcAsync(const QJsonObject &request,
+                                     const std::function<void(const QJsonObject &)> &onDone) {
+    const QString method = request.value(QStringLiteral("method")).toString();
+    const bool hasId = request.contains(QStringLiteral("id"));
+    if (m_backend && hasId && method == QStringLiteral("tools/call")) {
+        const QJsonValue idVal = request.value(QStringLiteral("id"));
+        const QJsonObject params = request.value(QStringLiteral("params")).toObject();
+        const QString toolName = params.value(QStringLiteral("name")).toString();
+        const QJsonObject args = params.value(QStringLiteral("arguments")).toObject();
+
+        // Offload multi-second offline DSP renders off the Qt/Wayland GUI thread so the
+        // window stays responsive to compositor pings and user input (no ANR dialogs).
+        if (toolName == QStringLiteral("inspect_modules")) {
+            const double dur = std::clamp(args.value(QStringLiteral("durationSeconds")).toDouble(12.0), 1.0, 30.0);
+            const int windows = std::clamp(args.value(QStringLiteral("windows")).toInt(3), 1, 6);
+            const eurorack::RackTopology snapshot = m_backend->topology();
+            eurorack::PluginRegistry *reg = &m_backend->pluginRegistry();
+            const int sr = m_backend->sampleRate();
+            const int startRev = m_backend->rackRevision();
+            const qint64 startedMs = QDateTime::currentMSecsSinceEpoch();
+            QPointer<McpServer> self(this);
+
+            QThread *thread = QThread::create([self, reg, snapshot, sr, dur, windows, startRev, startedMs, idVal, onDone]() {
+                QJsonObject res = eurorack::RackEngine::inspectAllModules(
+                    reg, nullptr, snapshot, sr, dur, windows);
+                QMetaObject::invokeMethod(
+                    self.data(),
+                    [self, res = std::move(res), startRev, startedMs, idVal, onDone]() mutable {
+                        if (!self || !self->m_backend)
+                            return;
+                        const bool isError = res.contains(QStringLiteral("error"));
+                        if (!isError) {
+                            if (self->m_backend->rackRevision() == startRev)
+                                self->m_backend->applySocketInspectionReport(res);
+                            res.insert(QStringLiteral("revision"), self->m_backend->rackRevision());
+                            res.insert(QStringLiteral("playbackHealth"), self->playbackHealthJson());
+                        }
+                        const int elapsedMs = static_cast<int>(
+                            std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedMs));
+                        self->m_backend->recordAgentActivity(
+                            QStringLiteral("inspect_modules"),
+                            isError ? QStringLiteral("error") : QStringLiteral("ok"),
+                            res.toVariantMap(),
+                            elapsedMs);
+                        onDone(wrapToolResponse(idVal, res, isError));
+                    },
+                    Qt::QueuedConnection);
+            });
+            trackWorkerThread(thread);
+            thread->start();
+            return;
+        }
+
+        if (toolName == QStringLiteral("measure_audio")) {
+            const int expectedRev = args.value(QStringLiteral("expectedRevision")).toInt(-1);
+            if (expectedRev != m_backend->rackRevision()) {
+                const QJsonObject payload = errorPayload(
+                    QStringLiteral("rack-changed"), QStringLiteral("Rack revision mismatch."));
+                m_backend->recordAgentActivity(
+                    QStringLiteral("measure_audio"), QStringLiteral("error"), payload.toVariantMap(), 0);
+                onDone(wrapToolResponse(idVal, payload, true));
+                return;
+            }
+            const double dur = std::clamp(args.value(QStringLiteral("durationSeconds")).toDouble(2.0), 0.5, 10.0);
+            const eurorack::RackTopology snapshot = m_backend->topology();
+            eurorack::PluginRegistry *reg = &m_backend->pluginRegistry();
+            const int sr = m_backend->sampleRate();
+            const int bs = m_backend->engine().blockSize();
+            const int startRev = m_backend->rackRevision();
+            const qint64 startedMs = QDateTime::currentMSecsSinceEpoch();
+            QPointer<McpServer> self(this);
+
+            QThread *thread = QThread::create([self, reg, snapshot, sr, bs, dur, startRev, startedMs, idVal, onDone]() {
+                const int frames = static_cast<int>(std::round(dur * sr));
+                std::vector<float> interleaved(static_cast<size_t>(frames) * 2, 0.0f);
+                eurorack::RackEngine offline(reg, nullptr, sr, bs);
+                QString err;
+                if (offline.applyTopology(snapshot, &err, true))
+                    offline.renderInterleaved(interleaved.data(), frames);
+                std::vector<float> left(static_cast<size_t>(frames));
+                std::vector<float> right(static_cast<size_t>(frames));
+                for (int i = 0; i < frames; ++i) {
+                    left[static_cast<size_t>(i)] = interleaved[static_cast<size_t>(i * 2)];
+                    right[static_cast<size_t>(i)] = interleaved[static_cast<size_t>(i * 2 + 1)];
+                }
+                const eurorack::AudioAnalysisReport rep =
+                    eurorack::analyzeStereoAudio(left.data(), right.data(), frames, sr);
+                QMetaObject::invokeMethod(
+                    self.data(),
+                    [self, rep, startRev, startedMs, idVal, onDone]() {
+                        if (!self || !self->m_backend)
+                            return;
+                        if (self->m_backend->rackRevision() == startRev)
+                            self->m_backend->applyAudioAnalysisReport(rep);
+                        QJsonObject out;
+                        out.insert(QStringLiteral("revision"), self->m_backend->rackRevision());
+                        out.insert(QStringLiteral("report"), QJsonObject::fromVariantMap(rep.toVariantMap()));
+                        out.insert(QStringLiteral("playbackHealth"), self->playbackHealthJson());
+                        const int elapsedMs = static_cast<int>(
+                            std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedMs));
+                        self->m_backend->recordAgentActivity(
+                            QStringLiteral("measure_audio"), QStringLiteral("ok"), out.toVariantMap(), elapsedMs);
+                        onDone(wrapToolResponse(idVal, out, false));
+                    },
+                    Qt::QueuedConnection);
+            });
+            trackWorkerThread(thread);
+            thread->start();
+            return;
+        }
+    }
+
+    onDone(handleJsonRpc(request));
 }
 
 QJsonArray McpServer::toolSchemas() const {
@@ -378,18 +566,7 @@ QJsonObject McpServer::handleJsonRpc(const QJsonObject &request) {
                 payload.toVariantMap(),
                 elapsedMs);
         }
-        QJsonArray content;
-        content.append(QJsonObject{
-            {QStringLiteral("type"), QStringLiteral("text")},
-            {QStringLiteral("text"), QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact))}
-        });
-        QJsonObject result;
-        result.insert(QStringLiteral("content"), content);
-        result.insert(QStringLiteral("structuredContent"), payload);
-        if (isError)
-            result.insert(QStringLiteral("isError"), true);
-        resp.insert(QStringLiteral("result"), result);
-        return resp;
+        return wrapToolResponse(idVal, payload, isError);
     }
 
     QJsonObject errObj;
@@ -1305,7 +1482,7 @@ int McpServer::runStdioBridge(const QString &socketPath) {
                 break;
             QByteArray resp;
             while (!resp.contains('\n')) {
-                if (sock.state() != QLocalSocket::ConnectedState || !sock.waitForReadyRead(10000))
+                if (sock.state() != QLocalSocket::ConnectedState || !sock.waitForReadyRead(60000))
                     break;
                 resp.append(sock.readAll());
             }

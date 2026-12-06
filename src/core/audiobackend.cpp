@@ -98,7 +98,13 @@ bool AudioOutputBackend::start(int sampleRate, QString *error) {
     m_renderLoadPercent.store(0, std::memory_order_relaxed);
     m_xrunCount.store(0, std::memory_order_relaxed);
     m_smoothedLoadPct = 0.0;
-    m_lastPwDelayCount = 0;
+    m_hasLastPwTime.store(false, std::memory_order_release);
+    m_wantsHigherQuantum.store(false, std::memory_order_relaxed);
+    m_explicitLatencyEnv = qEnvironmentVariableIsSet("PIPEWIRE_LATENCY");
+    m_raisedQuantum = false;
+    m_lastPwTicks = 0;
+    m_lastPwStep = 0;
+    m_lastPwRateDenom = 0;
 
     QString pwErr;
     if (startPipeWire(m_sampleRate, &pwErr)) {
@@ -137,7 +143,12 @@ bool AudioOutputBackend::startPipeWire(int sampleRate, QString *error) {
         return false;
     }
 
-    const QByteArray latencyProp = QStringLiteral("256/%1").arg(sampleRate).toUtf8();
+    // Match PipeWire's default ~21.3 ms quantum (1024 @ 48 kHz, 2048 @ 96 kHz)
+    // so heavy multi-row patches and network/AirPlay (RAOP) or Bluetooth sinks
+    // never starve on forced 5.3 ms wakeups. Respect explicit PIPEWIRE_LATENCY
+    // overrides and lower graph quanta requested by PipeWire / JACK settings.
+    const int defaultQuantum = sampleRate >= 88200 ? 2048 : 1024;
+    const QByteArray latencyProp = QStringLiteral("%1/%2").arg(defaultQuantum).arg(sampleRate).toUtf8();
     const QByteArray rateProp = QStringLiteral("1/%1").arg(sampleRate).toUtf8();
     pw_properties *props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio",
@@ -146,9 +157,10 @@ bool AudioOutputBackend::startPipeWire(int sampleRate, QString *error) {
         PW_KEY_APP_NAME, "Eurorack",
         PW_KEY_NODE_NAME, "eurorack",
         PW_KEY_NODE_DESCRIPTION, "Eurorack Modular Synthesizer",
-        PW_KEY_NODE_LATENCY, latencyProp.constData(),
         PW_KEY_NODE_RATE, rateProp.constData(),
         nullptr);
+    if (!m_explicitLatencyEnv)
+        pw_properties_set(props, PW_KEY_NODE_LATENCY, latencyProp.constData());
 
     state->stream = pw_stream_new_simple(
         pw_thread_loop_get_loop(state->loop),
@@ -254,20 +266,87 @@ void AudioOutputBackend::onPipeWireProcess() {
 
     pw_stream_queue_buffer(m_pw->stream, b);
 
+    bool cycleXrun = false;
+    pw_time pwTime{};
+    if (pw_stream_get_time_n(m_pw->stream, &pwTime, sizeof(pwTime)) == 0 && pwTime.rate.denom > 0) {
+        const uint64_t rawStep =
+#if PW_CHECK_VERSION(1, 1, 0)
+            pwTime.size > 0 ? pwTime.size :
+#endif
+            static_cast<uint64_t>(std::max<uint32_t>(1, nFrames));
+        const uint64_t step = (m_sampleRate > 0 && pwTime.rate.denom != static_cast<uint32_t>(m_sampleRate))
+                                  ? std::max<uint64_t>(1, (rawStep * pwTime.rate.denom + static_cast<uint32_t>(m_sampleRate) / 2)
+                                                              / static_cast<uint32_t>(m_sampleRate))
+                                  : rawStep;
+        if (m_hasLastPwTime.load(std::memory_order_acquire)
+            && pwTime.rate.denom == m_lastPwRateDenom
+            && m_lastPwTicks > 0
+            && pwTime.ticks > m_lastPwTicks) {
+            const uint64_t delta = pwTime.ticks - m_lastPwTicks;
+            const uint64_t expected = std::max(m_lastPwStep, step);
+            // Allow 50% tolerance for resampler rounding / dynamic quantum changes.
+            if (delta > expected + (expected >> 1))
+                cycleXrun = true;
+        }
+        m_lastPwTicks = pwTime.ticks;
+        m_lastPwStep = step;
+        m_lastPwRateDenom = pwTime.rate.denom;
+        m_hasLastPwTime.store(true, std::memory_order_release);
+
+        // High-latency sinks (e.g. AirPlay RAOP ~250 ms, Bluetooth A2DP ~150 ms) gain
+        // nothing from a smaller quantum and benefit from a 2048-frame buffer on battery.
+        const double delaySec = static_cast<double>(pwTime.delay) / static_cast<double>(pwTime.rate.denom);
+        const uint32_t hiQuantum = m_sampleRate >= 88200 ? 4096u : 2048u;
+        if (delaySec > 0.06 && nFrames < hiQuantum)
+            m_wantsHigherQuantum.store(true, std::memory_order_relaxed);
+    }
+
     if (nFrames > 0 && m_sampleRate > 0) {
         const double elapsedUs =
             std::chrono::duration<double, std::micro>(t1 - t0).count();
         const double budgetUs =
             (static_cast<double>(nFrames) * 1000000.0) / static_cast<double>(m_sampleRate);
         const double pct = budgetUs > 0.0 ? (elapsedUs / budgetUs) * 100.0 : 0.0;
+        if (budgetUs > 0.0 && elapsedUs > budgetUs)
+            cycleXrun = true;
         m_smoothedLoadPct = m_smoothedLoadPct * 0.88 + pct * 0.12;
         m_renderLoadPercent.store(
             static_cast<int>(std::clamp(std::round(m_smoothedLoadPct), 0.0, 999.0)),
             std::memory_order_relaxed);
     }
+    if (cycleXrun) {
+        const int total = m_xrunCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint32_t hiQuantum = m_sampleRate >= 88200 ? 4096u : 2048u;
+        if (total >= 2 && nFrames < hiQuantum)
+            m_wantsHigherQuantum.store(true, std::memory_order_relaxed);
+    }
+}
+
+void AudioOutputBackend::adaptLatencyIfNeeded() {
+    if (m_explicitLatencyEnv || m_raisedQuantum || !m_pw || !m_pw->loop || !m_pw->stream)
+        return;
+    if (!m_wantsHigherQuantum.load(std::memory_order_relaxed))
+        return;
+
+    m_raisedQuantum = true;
+    const int hiQuantum = m_sampleRate >= 88200 ? 4096 : 2048;
+    const QByteArray latencyProp = QStringLiteral("%1/%2").arg(hiQuantum).arg(m_sampleRate).toUtf8();
+    const spa_dict_item items[1] = {
+        SPA_DICT_ITEM_INIT(PW_KEY_NODE_LATENCY, latencyProp.constData()),
+    };
+    const spa_dict dict = SPA_DICT_INIT(items, 1);
+
+    pw_thread_loop_lock(m_pw->loop);
+    if (m_pw->stream) {
+        m_hasLastPwTime.store(false, std::memory_order_release);
+        pw_stream_update_properties(m_pw->stream, &dict);
+    }
+    pw_thread_loop_unlock(m_pw->loop);
 }
 
 void AudioOutputBackend::onPipeWireStateChanged(int, int newState, const char *) {
+    if (newState != static_cast<int>(PW_STREAM_STATE_STREAMING))
+        m_hasLastPwTime.store(false, std::memory_order_release);
     if (newState == static_cast<int>(PW_STREAM_STATE_ERROR))
         m_xrunCount.fetch_add(1, std::memory_order_relaxed);
 }

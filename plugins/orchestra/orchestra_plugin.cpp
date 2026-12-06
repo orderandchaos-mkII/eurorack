@@ -228,13 +228,13 @@ public:
 
             // Update bow brightness filter smoothly per block start / every 16 samples.
             if ((i & 15) == 0) {
-                const double cutoff = clampVal(baseHz * (2.4 + bow * 11.5) * std::pow(2.0, clampVal(static_cast<double>(vOctIn[i]), -4.0, 4.0) * 0.65),
+                const double cutoff = clampVal(baseHz * (2.4 + bow * 11.5) * fastExp2(clampVal(static_cast<double>(vOctIn[i]), -4.0, 4.0) * 0.65),
                                                220.0, sr * 0.40);
                 m_toneLp[0].setLowpass(cutoff, 0.72, sr);
                 m_toneLp[1].setLowpass(cutoff * 1.03, 0.72, sr);
             }
 
-            const double pitchMult = std::pow(2.0, clampVal(static_cast<double>(vOctIn[i]), -5.0, 5.0));
+            const double pitchMult = fastExp2(clampVal(static_cast<double>(vOctIn[i]), -5.0, 5.0));
             const double rosinRaw = m_noise.next();
             m_rosinLp += (rosinRaw - m_rosinLp) * rosinCoeff;
             const double rosin = (rosinRaw - m_rosinLp) * (0.04 + bow * 0.07);
@@ -243,9 +243,9 @@ public:
             double sumR = 0.0;
             for (int v = 0; v < 4; ++v) {
                 m_vibPhases[v] = wrapPhase(m_vibPhases[v] + kVibRates[v] / sr);
-                const double vibSemi = std::sin(kTwoPi * m_vibPhases[v]) * vib * m_vibEnv * 0.35;
+                const double vibSemi = fastSinTurns(m_vibPhases[v]) * vib * m_vibEnv * 0.35;
                 const double detuneSemi = (kDetuneCents[v] * ensKnob) / 100.0;
-                const double freq = clampVal(baseHz * pitchMult * std::pow(2.0, (detuneSemi + vibSemi) / 12.0),
+                const double freq = clampVal(baseHz * pitchMult * fastExp2((detuneSemi + vibSemi) / 12.0),
                                              20.0, sr * 0.42);
                 const double dt = freq / sr;
                 m_phases[v] = wrapPhase(m_phases[v] + dt);
@@ -253,7 +253,7 @@ public:
                 // Bowed Helmholtz sawtooth + subtle sub-harmonic slip-stick warmth.
                 double saw = (2.0 * m_phases[v] - 1.0) - polyBlep(m_phases[v], dt);
                 const double drive = 1.0 + bow * 1.35;
-                saw = std::tanh(saw * drive + rosin * (v & 1 ? 1.0 : -1.0));
+                saw = fastTanh(saw * drive + rosin * (v & 1 ? 1.0 : -1.0));
 
                 const double pL = 0.5 + (kPanL[v] - 0.5) * ensKnob;
                 const double pR = 1.0 - pL;
@@ -395,6 +395,11 @@ public:
 
         static constexpr double kDetuneCents[3] = {-7.5, 0.0, 7.8};
         static constexpr double kPanL[3] = {0.78, 0.50, 0.22};
+        const double detuneRatio[3] = {
+            fastExp2((kDetuneCents[0] * ensKnob) / 1200.0),
+            fastExp2((kDetuneCents[1] * ensKnob) / 1200.0),
+            fastExp2((kDetuneCents[2] * ensKnob) / 1200.0),
+        };
 
         double peakEnv = 0.0;
         for (int i = 0; i < m_blockSize; ++i) {
@@ -416,8 +421,8 @@ public:
                 continue;
             }
 
-            const double pitchMult = std::pow(2.0, clampVal(static_cast<double>(vOctIn[i]), -5.0, 5.0));
-            const double scoopRatio = std::pow(2.0, (-0.18 * m_scoopEnv) / 12.0);
+            const double pitchMult = fastExp2(clampVal(static_cast<double>(vOctIn[i]), -5.0, 5.0));
+            const double scoopRatio = fastExp2((-0.18 * m_scoopEnv) / 12.0);
 
             if ((i & 15) == 0) {
                 const double tracked = baseHz * pitchMult;
@@ -431,10 +436,9 @@ public:
             double sumL = 0.0;
             double sumR = 0.0;
             const double lipDrive = 1.15 + m_bloomEnv * 2.4;
+            const double trackedScooped = baseHz * pitchMult * scoopRatio;
             for (int v = 0; v < 3; ++v) {
-                const double detuneSemi = (kDetuneCents[v] * ensKnob) / 100.0;
-                const double freq = clampVal(baseHz * pitchMult * scoopRatio * std::pow(2.0, detuneSemi / 12.0),
-                                             20.0, sr * 0.42);
+                const double freq = clampVal(trackedScooped * detuneRatio[v], 20.0, sr * 0.42);
                 const double dt = freq / sr;
                 m_phases[v] = wrapPhase(m_phases[v] + dt);
 
@@ -442,7 +446,7 @@ public:
                 const double saw = (2.0 * m_phases[v] - 1.0) - polyBlep(m_phases[v], dt);
                 const double pulse = (m_phases[v] < 0.38 ? 1.0 : -1.0) + polyBlep(m_phases[v], dt)
                                      - polyBlep(wrapPhase(m_phases[v] + 0.62), dt);
-                const double exc = std::tanh((saw * 0.68 + pulse * 0.32 + 0.12 * m_bloomEnv) * lipDrive);
+                const double exc = fastTanh((saw * 0.68 + pulse * 0.32 + 0.12 * m_bloomEnv) * lipDrive);
 
                 const double pL = 0.5 + (kPanL[v] - 0.5) * ensKnob;
                 sumL += exc * pL;
@@ -571,10 +575,10 @@ public:
             }
 
             m_vibPhase = wrapPhase(m_vibPhase + 5.2 / sr);
-            const double vibSin = std::sin(kTwoPi * m_vibPhase);
+            const double vibSin = fastSinTurns(m_vibPhase);
             const double freq = clampVal(
-                baseHz * std::pow(2.0, clampVal(static_cast<double>(vOctIn[i]), -5.0, 5.0)
-                                           + (vibSin * vibKnob * 0.28) / 12.0),
+                baseHz * fastExp2(clampVal(static_cast<double>(vOctIn[i]), -5.0, 5.0)
+                                  + (vibSin * vibKnob * 0.28) / 12.0),
                 40.0, sr * 0.42);
             const double dt = freq / sr;
             m_phase = wrapPhase(m_phase + dt);
@@ -588,15 +592,15 @@ public:
             double voice = 0.0;
             if (bore == 0) {
                 // Concert Flute: pure fundamental + soft jet-driven 2nd & 3rd harmonics + airy chiff.
-                const double s1 = std::sin(kTwoPi * m_phase);
-                const double s2 = std::sin(2.0 * kTwoPi * m_phase);
-                const double s3 = std::sin(3.0 * kTwoPi * m_phase);
+                const double s1 = fastSinTurns(m_phase);
+                const double s2 = fastSinTurns(2.0 * m_phase);
+                const double s3 = fastSinTurns(3.0 * m_phase);
                 voice = s1 * 0.78 + s2 * (0.12 + breath * 0.22) + s3 * (0.04 + breath * 0.10) + jetNoise * 1.1;
             } else if (bore == 1) {
                 // Clarinet: odd-harmonic cylindrical bore (50% PolyBLEP square) + warm reed filter.
                 const double sq = (m_phase < 0.5 ? 1.0 : -1.0) + polyBlep(m_phase, dt)
                                   - polyBlep(wrapPhase(m_phase + 0.5), dt);
-                voice = m_reedLp.process(std::tanh(sq * (0.8 + breath * 0.9))) + jetNoise * 0.45;
+                voice = m_reedLp.process(fastTanh(sq * (0.8 + breath * 0.9))) + jetNoise * 0.45;
             } else {
                 // Oboe: conical double-reed sawtooth sculpted by dual nasal vocal/bore formants.
                 const double saw = (2.0 * m_phase - 1.0) - polyBlep(m_phase, dt);
@@ -704,6 +708,10 @@ public:
         const double dropDecay = std::exp(-1.0 / (0.055 * sr));
         const double malletTau = 0.009 - malletKnob * 0.007;         // 9 ms felt -> 2 ms wood
         const double malletDecay = std::exp(-1.0 / (std::max(0.0015, malletTau) * sr));
+        const double modeDecayDamped = std::exp(-1.0 / (0.032 * sr));
+        double modeDecayOpen[6];
+        for (int m = 0; m < 6; ++m)
+            modeDecayOpen[m] = std::exp(-1.0 / (std::max(0.015, mainDecay * kDecayScale[m]) * sr));
         m_malletLp.setLowpass(240.0 + malletKnob * 2400.0, 0.85, sr);
 
         double peakLed = 0.0;
@@ -727,7 +735,7 @@ public:
             }
 
             const bool damped = dampIn[i] >= 1.0f;
-            const double pedalHz = clampVal(baseHz * std::pow(2.0, clampVal(static_cast<double>(vOctIn[i]), -3.0, 4.0)),
+            const double pedalHz = clampVal(baseHz * fastExp2(clampVal(static_cast<double>(vOctIn[i]), -3.0, 4.0)),
                                             30.0, 880.0);
             const double bend = 1.0 + 0.085 * m_pitchDrop;
             m_pitchDrop *= dropDecay;
@@ -739,9 +747,8 @@ public:
                     continue;
                 const double freq = clampVal(pedalHz * kRatios[m] * bend, 24.0, sr * 0.42);
                 m_modePhases[m] = wrapPhase(m_modePhases[m] + freq / sr);
-                const double tau = damped ? 0.032 : (mainDecay * kDecayScale[m]);
-                m_modeAmps[m] *= std::exp(-1.0 / (std::max(0.015, tau) * sr));
-                sum += std::sin(kTwoPi * m_modePhases[m]) * m_modeAmps[m];
+                m_modeAmps[m] *= damped ? modeDecayDamped : modeDecayOpen[m];
+                sum += fastSinTurns(m_modePhases[m]) * m_modeAmps[m];
                 energy = std::max(energy, m_modeAmps[m]);
             }
 
@@ -1098,23 +1105,23 @@ public:
                 }
             }
 
-            const double pitchMult = std::pow(2.0, clampVal(static_cast<double>(vOctIn[i]), -5.0, 5.0));
+            const double pitchMult = fastExp2(clampVal(static_cast<double>(vOctIn[i]), -5.0, 5.0));
             const double asp = m_noise.next() * breathKnob * 0.22;
 
             double glotL = 0.0;
             double glotR = 0.0;
             for (int s = 0; s < 4; ++s) {
                 m_vibPhases[s] = wrapPhase(m_vibPhases[s] + kVibRates[s] / sr);
-                const double vibSemi = std::sin(kTwoPi * m_vibPhases[s]) * (0.14 + ensKnob * 0.16);
+                const double vibSemi = fastSinTurns(m_vibPhases[s]) * (0.14 + ensKnob * 0.16);
                 const double detuneSemi = (kDetuneCents[s] * ensKnob) / 100.0;
-                const double freq = clampVal(baseHz * pitchMult * std::pow(2.0, (detuneSemi + vibSemi) / 12.0),
+                const double freq = clampVal(baseHz * pitchMult * fastExp2((detuneSemi + vibSemi) / 12.0),
                                              35.0, sr * 0.40);
                 const double dt = freq / sr;
                 m_phases[s] = wrapPhase(m_phases[s] + dt);
 
                 // Soft glottal pulse source (sawtooth + gentle fundamental reinforcement).
                 const double saw = (2.0 * m_phases[s] - 1.0) - polyBlep(m_phases[s], dt);
-                const double glot = saw * 0.72 + std::sin(kTwoPi * m_phases[s]) * 0.28;
+                const double glot = saw * 0.72 + fastSinTurns(m_phases[s]) * 0.28;
                 const double pL = 0.5 + (kPanL[s] - 0.5) * ensKnob;
                 glotL += glot * pL;
                 glotR += glot * (1.0 - pL);

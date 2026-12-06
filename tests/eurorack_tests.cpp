@@ -1,3 +1,5 @@
+#include <sndfile.h>
+
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -3323,6 +3325,307 @@ private slots:
         QVERIFY(pr.overrunSamples > 0);
         QCOMPARE(pr.clipReason, QStringLiteral("rail-overrun"));
         QVERIFY(pr.headroomDb < 0.0);
+    }
+
+    void testMcpAsyncOfflineToolsKeepEventLoopResponsive() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString sockPath = dir.filePath(QStringLiteral("mcp-async.sock"));
+
+        Backend backend(nullptr, false);
+        McpServer server(&backend, sockPath);
+        QVERIFY(server.startListening());
+
+        QLocalSocket client;
+        client.connectToServer(sockPath);
+        QVERIFY(client.waitForConnected(2000));
+
+        QList<QJsonObject> responses;
+        QByteArray rxBuf;
+        QObject::connect(&client, &QLocalSocket::readyRead, &client, [&]() {
+            rxBuf.append(client.readAll());
+            while (true) {
+                const qsizetype nl = rxBuf.indexOf('\n');
+                if (nl < 0)
+                    break;
+                const QByteArray line = rxBuf.left(nl).trimmed();
+                rxBuf.remove(0, nl + 1);
+                if (!line.isEmpty())
+                    responses.append(QJsonDocument::fromJson(line).object());
+            }
+        });
+
+        int timerTicks = 0;
+        QTimer heartbeat;
+        heartbeat.setInterval(5);
+        QObject::connect(&heartbeat, &QTimer::timeout, &heartbeat, [&]() { ++timerTicks; });
+        heartbeat.start();
+
+        // Pipeline heavy offline inspect_modules + follow-up ping + measure_audio to verify
+        // both non-blocking worker offload and strict per-socket FIFO ordering.
+        const int rev = backend.rackRevision();
+        const QJsonObject reqInspect{
+            {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+            {QStringLiteral("id"), 1},
+            {QStringLiteral("method"), QStringLiteral("tools/call")},
+            {QStringLiteral("params"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("inspect_modules")},
+                {QStringLiteral("arguments"), QJsonObject{
+                    {QStringLiteral("durationSeconds"), 4.0},
+                    {QStringLiteral("windows"), 2}
+                }}
+            }}
+        };
+        const QJsonObject reqPing{
+            {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+            {QStringLiteral("id"), 2},
+            {QStringLiteral("method"), QStringLiteral("ping")}
+        };
+        const QJsonObject reqMeasure{
+            {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+            {QStringLiteral("id"), 3},
+            {QStringLiteral("method"), QStringLiteral("tools/call")},
+            {QStringLiteral("params"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("measure_audio")},
+                {QStringLiteral("arguments"), QJsonObject{
+                    {QStringLiteral("expectedRevision"), rev},
+                    {QStringLiteral("durationSeconds"), 1.0}
+                }}
+            }}
+        };
+
+        client.write(QJsonDocument(reqInspect).toJson(QJsonDocument::Compact) + "\n"
+                     + QJsonDocument(reqPing).toJson(QJsonDocument::Compact) + "\n"
+                     + QJsonDocument(reqMeasure).toJson(QJsonDocument::Compact) + "\n");
+        client.flush();
+
+        QTRY_VERIFY_WITH_TIMEOUT(responses.size() == 3, 15000);
+        heartbeat.stop();
+
+        // Strict FIFO order preserved across async worker replies.
+        QCOMPARE(responses[0].value(QStringLiteral("id")).toInt(), 1);
+        QCOMPARE(responses[1].value(QStringLiteral("id")).toInt(), 2);
+        QCOMPARE(responses[2].value(QStringLiteral("id")).toInt(), 3);
+
+        const QJsonObject inspectSc =
+            responses[0].value(QStringLiteral("result")).toObject().value(QStringLiteral("structuredContent")).toObject();
+        QVERIFY(!inspectSc.contains(QStringLiteral("error")));
+        QCOMPARE(inspectSc.value(QStringLiteral("revision")).toInt(), rev);
+        QVERIFY(inspectSc.contains(QStringLiteral("fullReport")));
+
+        const QJsonObject measureSc =
+            responses[2].value(QStringLiteral("result")).toObject().value(QStringLiteral("structuredContent")).toObject();
+        QVERIFY(!measureSc.contains(QStringLiteral("error")));
+        QCOMPARE(measureSc.value(QStringLiteral("revision")).toInt(), rev);
+        QVERIFY(measureSc.contains(QStringLiteral("report")));
+
+        // Main event loop stayed responsive during the offline worker renders.
+        QVERIFY2(timerTicks >= 2, qPrintable(QStringLiteral("Expected heartbeat ticks during async render, got %1").arg(timerTicks)));
+    }
+
+    void recModuleRecordsLosslessSeparatedTakesAndFlushesSafely() {
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+        const QByteArray prevRecDir = qgetenv("EURORACK_REC_DIR");
+        qputenv("EURORACK_REC_DIR", tmpDir.path().toUtf8());
+        auto restoreEnv = qScopeGuard([&]() {
+            if (prevRecDir.isEmpty())
+                qunsetenv("EURORACK_REC_DIR");
+            else
+                qputenv("EURORACK_REC_DIR", prevRecDir);
+        });
+
+        auto readWav = [](const QString &path, SF_INFO &info) -> std::vector<float> {
+            info = {};
+            SNDFILE *sf = sf_open(path.toUtf8().constData(), SFM_READ, &info);
+            if (!sf)
+                return {};
+            std::vector<float> data(static_cast<size_t>(info.frames * info.channels), 0.0f);
+            const sf_count_t got = sf_readf_float(sf, data.data(), info.frames);
+            sf_close(sf);
+            data.resize(static_cast<size_t>(got * info.channels));
+            return data;
+        };
+
+        // 1. Offline stereo render exceeding RecModule's ring capacity (zero dropped frames, exact 24-bit WAV).
+        {
+            Backend backend(nullptr, true);
+            const QByteArray patch = R"json({
+              "version": 3,
+              "plugins": {"core": 1},
+              "modules": [
+                {"id": "vco_l", "type": "vco", "row": 1, "index": 0},
+                {"id": "vco_r", "type": "vco", "row": 1, "index": 1},
+                {"id": "rec_1", "type": "rec", "row": 1, "index": 2},
+                {"id": "out_1", "type": "out", "row": 1, "index": 3}
+              ],
+              "cables": [
+                {"fromModule": "vco_l", "fromPort": "triangle", "toModule": "rec_1", "toPort": "L"},
+                {"fromModule": "vco_r", "fromPort": "ramp", "toModule": "rec_1", "toPort": "R"},
+                {"fromModule": "rec_1", "fromPort": "outL", "toModule": "out_1", "toPort": "L"},
+                {"fromModule": "rec_1", "fromPort": "outR", "toModule": "out_1", "toPort": "R"}
+              ],
+              "params": {
+                "vco_l": {"coarse": 0.45},
+                "vco_r": {"coarse": 0.62},
+                "rec_1": {"record": 1.0},
+                "out_1": {"volume": 1.0}
+              }
+            })json";
+            QString err;
+            QVERIFY2(backend.loadPatchJson(patch, QStringLiteral("RecTest"), {}, &err), qPrintable(err));
+            const QString outPath = tmpDir.filePath(QStringLiteral("stereo_long.wav"));
+            QVERIFY(backend.setRecorderOutputPath(QStringLiteral("rec_1"), outPath));
+
+            // 300,032 frames (> 262,144 ring size) must stream losslessly with zero drops.
+            constexpr int kFrames = 300032; // multiple of 128 block size
+            std::vector<float> buf(static_cast<size_t>(kFrames) * 2, 0.0f);
+            backend.renderOfflineFrames(buf.data(), kFrames);
+
+            // Toggling record=0 while paused (!m_playing) must finalize & close the WAV immediately.
+            QVERIFY(backend.setModuleParam(QStringLiteral("rec_1"), QStringLiteral("record"), 0.0, false));
+            QVERIFY(QFileInfo::exists(outPath));
+
+            SF_INFO info{};
+            const std::vector<float> wav = readWav(outPath, info);
+            QCOMPARE(info.samplerate, 48000);
+            QCOMPARE(info.channels, 2);
+            QCOMPARE(info.format, SF_FORMAT_WAV | SF_FORMAT_PCM_24);
+            QCOMPARE(info.frames, static_cast<sf_count_t>(kFrames));
+
+            double maxErr = 0.0;
+            double diffLR = 0.0;
+            // Skip block 0 (out_1 ramps lastVolume 0.8 -> 1.0) and > 0.97 soft-knee limiter region.
+            for (size_t i = static_cast<size_t>(eurorack::kBlockSize) * 2; i < wav.size(); i += 2) {
+                if (std::abs(wav[i]) < 0.97f)
+                    maxErr = std::max(maxErr, std::abs(double(wav[i]) - double(buf[i])));
+                if (std::abs(wav[i + 1]) < 0.97f)
+                    maxErr = std::max(maxErr, std::abs(double(wav[i + 1]) - double(buf[i + 1])));
+                diffLR = std::max(diffLR, std::abs(double(wav[i]) - double(wav[i + 1])));
+            }
+            QVERIFY2(maxErr < 1e-6, qPrintable(QString::number(maxErr)));
+            QVERIFY2(diffLR > 0.2, "Expected distinct stereo L/R channels");
+        }
+
+        // 2. Two takes within the same second using default timestamp naming + mono normalization
+        //    + verify inspectAllModules never creates stray WAV files when record=1.
+        {
+            const QString takesDir = tmpDir.filePath(QStringLiteral("takes"));
+            qputenv("EURORACK_REC_DIR", takesDir.toUtf8());
+
+            Backend backend(nullptr, true);
+            const QByteArray patch = R"json({
+              "version": 3,
+              "plugins": {"core": 1},
+              "modules": [
+                {"id": "vco_1", "type": "vco", "row": 1, "index": 0},
+                {"id": "rec_1", "type": "rec", "row": 1, "index": 1},
+                {"id": "out_1", "type": "out", "row": 1, "index": 2}
+              ],
+              "cables": [
+                {"fromModule": "vco_1", "fromPort": "triangle", "toModule": "rec_1", "toPort": "L"},
+                {"fromModule": "rec_1", "fromPort": "outL", "toModule": "out_1", "toPort": "L"}
+              ],
+              "params": {
+                "vco_1": {"coarse": 0.50},
+                "rec_1": {"record": 1.0},
+                "out_1": {"volume": 1.0}
+              }
+            })json";
+            QString err;
+            QVERIFY2(backend.loadPatchJson(patch, QStringLiteral("MonoTakes"), {}, &err), qPrintable(err));
+
+            // Temporary inspectAllModules must NOT create stray WAV files even when record=1.
+            const QJsonObject insp = eurorack::RackEngine::inspectAllModules(
+                &backend.pluginRegistry(), nullptr, backend.topology(), 48000, 0.2, 1);
+            QVERIFY(insp.contains(QStringLiteral("fullReport")));
+            QVERIFY(!QDir(takesDir).exists() || QDir(takesDir).entryList({QStringLiteral("*.wav")}, QDir::Files).isEmpty());
+
+            std::vector<float> tmp(1024 * 2, 0.0f);
+            backend.renderOfflineFrames(tmp.data(), 1024);
+            QVERIFY(backend.setModuleParam(QStringLiteral("rec_1"), QStringLiteral("record"), 0.0, false));
+            backend.renderOfflineFrames(tmp.data(), 256);
+            QVERIFY(backend.setModuleParam(QStringLiteral("rec_1"), QStringLiteral("record"), 1.0, false));
+            backend.renderOfflineFrames(tmp.data(), 512);
+            QVERIFY(backend.setModuleParam(QStringLiteral("rec_1"), QStringLiteral("record"), 0.0, false));
+
+            const QStringList wavs = QDir(takesDir).entryList({QStringLiteral("*.wav")}, QDir::Files, QDir::Name);
+            QCOMPARE(wavs.size(), 2);
+
+            SF_INFO i1{}, i2{};
+            const auto d1 = readWav(takesDir + QLatin1Char('/') + wavs[0], i1);
+            const auto d2 = readWav(takesDir + QLatin1Char('/') + wavs[1], i2);
+            QCOMPARE(i1.frames, sf_count_t(1024));
+            QCOMPARE(i2.frames, sf_count_t(512));
+            for (size_t k = 0; k < d1.size(); k += 2)
+                QCOMPARE(d1[k], d1[k + 1]);
+        }
+
+        // 3. Direct DSP check: reset() discards stale unread ring samples, rapid sub-flush 1->0->1->0
+        //    splits cleanly into two separate WAVs, and destructor drains remaining active take frames.
+        {
+            const QString subDir = tmpDir.filePath(QStringLiteral("subflush"));
+            qputenv("EURORACK_REC_DIR", subDir.toUtf8());
+
+            Backend backend(nullptr, true);
+            auto def = backend.pluginRegistry().moduleDefinition(QStringLiteral("rec"));
+            QVERIFY(def != nullptr);
+            auto rec = def->createDsp(48000, eurorack::kBlockSize);
+            QVERIFY(rec != nullptr);
+            float *inL = rec->inputBuffer(QStringLiteral("L"));
+
+            // Stale samples before reset must never leak into the next take.
+            const QString stalePath = tmpDir.filePath(QStringLiteral("after_reset.wav"));
+            rec->setStateParam(QStringLiteral("outputPath"), stalePath);
+            rec->setParam(QStringLiteral("record"), 1.0);
+            std::fill(inL, inL + eurorack::kBlockSize, 4.0f); // +0.8 FS stale signal
+            rec->process();
+            rec->reset();
+
+            std::fill(inL, inL + eurorack::kBlockSize, -2.5f); // -0.5 FS fresh signal
+            rec->setParam(QStringLiteral("record"), 1.0);
+            rec->process();
+            rec->flushBackgroundIo();
+            // Queue one more block and destroy via reset/close vs destructor test below.
+            std::fill(inL, inL + eurorack::kBlockSize, 1.5f); // +0.3 FS tail
+            rec->process();
+            rec.reset(); // ~RecModule must drain the buffered tail into open file!
+
+            SF_INFO info{};
+            const auto d = readWav(stalePath, info);
+            QCOMPARE(info.frames, sf_count_t(eurorack::kBlockSize * 2));
+            QVERIFY2(std::abs(d[0] - (-0.5f)) < 1e-4f, qPrintable(QString::number(d[0])));
+            QVERIFY2(std::abs(d[eurorack::kBlockSize * 2] - 0.3f) < 1e-4f,
+                     qPrintable(QString::number(d[eurorack::kBlockSize * 2])));
+
+            // Rapid sub-flush 1->0->1->0 inside a single flush interval.
+            auto rec2 = def->createDsp(96000, eurorack::kBlockSize);
+            float *inL2 = rec2->inputBuffer(QStringLiteral("L"));
+            std::fill(inL2, inL2 + eurorack::kBlockSize, 2.0f); // +0.4 FS
+            rec2->setParam(QStringLiteral("record"), 1.0);
+            rec2->process();
+            rec2->setParam(QStringLiteral("record"), 0.0);
+            rec2->process();
+            std::fill(inL2, inL2 + eurorack::kBlockSize, -3.5f); // -0.7 FS
+            rec2->setParam(QStringLiteral("record"), 1.0);
+            rec2->process();
+            rec2->process();
+            rec2->setParam(QStringLiteral("record"), 0.0);
+            rec2->process();
+            rec2->flushBackgroundIo();
+
+            const QStringList sw = QDir(subDir).entryList({QStringLiteral("*.wav")}, QDir::Files, QDir::Name);
+            QCOMPARE(sw.size(), 2);
+            SF_INFO s1{}, s2{};
+            const auto sd1 = readWav(subDir + QLatin1Char('/') + sw[0], s1);
+            const auto sd2 = readWav(subDir + QLatin1Char('/') + sw[1], s2);
+            QCOMPARE(s1.samplerate, 96000);
+            QCOMPARE(s2.samplerate, 96000);
+            QCOMPARE(s1.frames, sf_count_t(eurorack::kBlockSize));
+            QCOMPARE(s2.frames, sf_count_t(eurorack::kBlockSize * 2));
+            QVERIFY(std::abs(sd1[0] - 0.4f) < 1e-4f);
+            QVERIFY(std::abs(sd2[0] - (-0.7f)) < 1e-4f);
+        }
     }
 };
 

@@ -260,7 +260,13 @@ Backend::Backend(FilePicker *filePicker, bool loadUserPlugins, QObject *parent,
         m_masterWave.append(0.0);
 
     m_telemetryTimer.setInterval(40);
-    connect(&m_telemetryTimer, &QTimer::timeout, this, &Backend::refreshTelemetryNow);
+    connect(&m_telemetryTimer, &QTimer::timeout, this, [this]() {
+        if (!m_windowActive) {
+            m_engine.flushBackgroundIo();
+            return;
+        }
+        refreshTelemetryNow();
+    });
 
     initFactoryPatches();
     if (!m_settingsPath.isEmpty())
@@ -1455,7 +1461,7 @@ void Backend::setWindowActive(bool active) {
 }
 
 void Backend::updateTelemetryTimer() {
-    if (m_playing && m_windowActive) {
+    if (m_playing && (m_windowActive || m_hasBackgroundIoModules)) {
         if (!m_telemetryTimer.isActive())
             m_telemetryTimer.start();
     } else {
@@ -1492,6 +1498,7 @@ void Backend::stopAudio() {
     if (m_analysisRunning)
         cancelAudioAnalysis();
     m_audio.stop();
+    m_engine.flushBackgroundIo();
     if (m_playing) {
         m_playing = false;
         emit playingChanged();
@@ -1925,6 +1932,12 @@ bool Backend::setModuleParam(const QString &moduleId, const QString &paramId, do
             return true;
         m.params.insert(paramId, value);
         m_engine.setParam(moduleId, paramId, value);
+        if (m.type == QLatin1String("rec") && paramId == QLatin1String("record")
+            && value < 0.5 && !m_playing) {
+            // Audio thread isn't running while paused; finalize any open WAV immediately.
+            m_engine.setStateParam(moduleId, QStringLiteral("record"), false);
+            m_engine.flushBackgroundIo();
+        }
 
         // Update only the live params map so QML controls update in place without
         // recreating module panels mid-drag.
@@ -2630,17 +2643,20 @@ void Backend::invalidateTopologyCaches() {
     m_cablesCacheDirty = true;
     m_diagnosticsDirty = true;
     m_hasAnalyzerModules = false;
+    m_hasBackgroundIoModules = false;
     for (const eurorack::ModulePlacement &m : m_topology.modules) {
         if (m.type == QLatin1String("scope") || m.type == QLatin1String("spectrum")
             || m.type == QLatin1String("spectrogram") || m.type == QLatin1String("plot")) {
             m_hasAnalyzerModules = true;
-            break;
+        } else if (m.type == QLatin1String("rec") || m.type == QLatin1String("midi-out")) {
+            m_hasBackgroundIoModules = true;
         }
     }
 }
 
 void Backend::notifyRackChanged() {
     invalidateTopologyCaches();
+    updateTelemetryTimer();
     emit rackChanged();
 }
 
@@ -2886,7 +2902,31 @@ QVariantMap Backend::editSpacer(const QString &action, const QString &moduleId,
 }
 
 void Backend::renderOfflineFrames(float *stereoOut, int frameCount) {
-    m_engine.renderInterleaved(stereoOut, frameCount);
+    if (!m_hasBackgroundIoModules) {
+        m_engine.renderInterleaved(stereoOut, frameCount);
+        return;
+    }
+    // Chunk renders well below RecModule's ring capacity so offline recording never drops frames.
+    constexpr int kChunkFrames = 32768;
+    int rendered = 0;
+    while (rendered < frameCount) {
+        const int n = std::min(kChunkFrames, frameCount - rendered);
+        m_engine.renderInterleaved(stereoOut + static_cast<size_t>(rendered) * 2, n);
+        m_engine.flushBackgroundIo();
+        rendered += n;
+    }
+}
+
+void Backend::flushBackgroundIo() {
+    m_engine.flushBackgroundIo();
+}
+
+bool Backend::setRecorderOutputPath(const QString &moduleId, const QString &filePath) {
+    for (const eurorack::ModulePlacement &m : m_topology.modules) {
+        if (m.id == moduleId && m.type == QLatin1String("rec"))
+            return m_engine.setStateParam(moduleId, QStringLiteral("outputPath"), filePath);
+    }
+    return false;
 }
 
 void Backend::setSocketTooltipsEnabled(bool enabled) {
@@ -3119,11 +3159,15 @@ QVariantMap Backend::analyzeOfflineAudio(double durationSeconds) {
     }
     const eurorack::AudioAnalysisReport rep =
         eurorack::analyzeStereoAudio(left.data(), right.data(), frames, m_engine.sampleRate());
+    applyAudioAnalysisReport(rep);
+    return m_analysisReport;
+}
+
+void Backend::applyAudioAnalysisReport(const eurorack::AudioAnalysisReport &rep) {
     m_analysisReport = rep.toVariantMap();
     m_analysisJson = QString::fromUtf8(QJsonDocument(rep.toJson()).toJson(QJsonDocument::Indented));
     m_analysisStatus = tr("Measured %1 s (%2 kHz).").arg(rep.durationSeconds, 0, 'f', 1).arg(rep.sampleRate / 1000.0, 0, 'f', 0);
     emit analysisChanged();
-    return m_analysisReport;
 }
 
 void Backend::recordAgentActivity(const QString &tool, const QString &status,
@@ -3182,6 +3226,7 @@ void Backend::refreshTelemetryNow() {
 
     const double peakL = std::round(snap.masterPeakL * 100.0) / 100.0;
     const double peakR = std::round(snap.masterPeakR * 100.0) / 100.0;
+    m_audio.adaptLatencyIfNeeded();
     const int loadPct = m_audio.renderLoadPercent();
     const int xruns = m_audio.xrunCount();
     const bool metaChanged = (peakL != m_masterPeakL || peakR != m_masterPeakR
